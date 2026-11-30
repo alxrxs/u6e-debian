@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Mon, 30 Nov 2026 20:07:04 +0200
+Subject: [PATCH] wifi: ath11k: have the radio pad a VLAN station's frames for
+ multipass
+
+With multipass on, NSS expects every MSDU received from a station in a
+VLAN to carry a C-tag (0x8100, TCI 0) for it to fill in with the VLAN,
+and drops one without ("multipass packets without a VLAN header"). The
+radio inserts that padding only once told to with WMI_PEER_CONFIG_VLAN,
+per peer; nothing sent it, so an AP whose stations were in VLANs
+received next to nothing from them while transmitting to them as usual.
+
+Add the command (WMI_PEER_CONFIG_VLAN_CMDID, the peer group's 29th
+command, TLV tag 0x350, both as Qualcomm's WMI headers number them) and
+send it, RX settings with the C-tag padding, before NSS learns the
+station's VLAN; a station moved out of every VLAN gets the RX settings
+without the padding.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/ath/ath11k/mac.c | 13 +++++++++--
+ drivers/net/wireless/ath/ath11k/wmi.c | 32 +++++++++++++++++++++++++++
+ drivers/net/wireless/ath/ath11k/wmi.h | 22 ++++++++++++++++++
+ 3 files changed, 65 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
+index 1d4a359..ed1cfdd 100644
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -5718,14 +5718,17 @@ out:
+ 	return ret;
+ }
+ 
+-/* NSS learns a station's VLAN once the station is authorized: until then it
+- * only exchanges EAPOL, untagged.
++/* A station's VLAN takes effect once it is authorized: until then it only
++ * exchanges EAPOL, untagged. The radio first pads each MSDU it receives from
++ * a station in a VLAN with a zero C-tag, which NSS multipass fills in with
++ * the VLAN (and drops an MSDU without); then NSS learns the VLAN.
+  */
+ static int ath11k_mac_nss_peer_vlan(struct ath11k *ar, struct ath11k_vif *arvif,
+ 				    const u8 *addr, u16 vlan_id)
+ {
+ 	struct ath11k_peer *peer;
+ 	u16 peer_id;
++	int ret;
+ 
+ 	spin_lock_bh(&ar->ab->base_lock);
+ 	peer = ath11k_peer_find(ar, arvif->vdev_id, addr);
+@@ -5736,6 +5739,12 @@ static int ath11k_mac_nss_peer_vlan(struct ath11k *ar, struct ath11k_vif *arvif,
+ 	peer_id = peer->peer_id;
+ 	spin_unlock_bh(&ar->ab->base_lock);
+ 
++	ret = ath11k_wmi_peer_config_vlan(ar, addr, arvif->vdev_id,
++					  WMI_PEER_VLAN_RX_CONFIG |
++					  (vlan_id ? WMI_PEER_VLAN_RX_INSERT_C_TAG_PADDING : 0));
++	if (ret)
++		return ret;
++
+ 	return ath11k_nss_peer_set_vlan(ar, peer_id, vlan_id);
+ }
+ 
+diff --git a/drivers/net/wireless/ath/ath11k/wmi.c b/drivers/net/wireless/ath/ath11k/wmi.c
+index c493c2e..1544581 100644
+--- a/drivers/net/wireless/ath/ath11k/wmi.c
++++ b/drivers/net/wireless/ath/ath11k/wmi.c
+@@ -1315,6 +1315,38 @@ int ath11k_wmi_send_pdev_pkt_route(struct ath11k *ar, struct ath11k_wmi_pkt_rout
+ 	return ret;
+ }
+ 
++int ath11k_wmi_peer_config_vlan(struct ath11k *ar, const u8 *peer_addr,
++				u32 vdev_id, u32 mask)
++{
++	struct ath11k_pdev_wmi *wmi = ar->wmi;
++	struct wmi_peer_config_vlan_cmd *cmd;
++	struct sk_buff *skb;
++	int ret;
++
++	skb = ath11k_wmi_alloc_skb(wmi->wmi_ab, sizeof(*cmd));
++	if (!skb)
++		return -ENOMEM;
++
++	cmd = (struct wmi_peer_config_vlan_cmd *)skb->data;
++	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_PEER_CONFIG_VLAN_CMD) |
++			  FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
++	ether_addr_copy(cmd->peer_macaddr.addr, peer_addr);
++	cmd->peer_vlan_config_mask = mask;
++	cmd->vdev_id = vdev_id;
++
++	ret = ath11k_wmi_cmd_send(wmi, skb, WMI_PEER_CONFIG_VLAN_CMDID);
++	if (ret) {
++		ath11k_warn(ar->ab, "failed to send WMI_PEER_CONFIG_VLAN cmd\n");
++		dev_kfree_skb(skb);
++	}
++
++	ath11k_dbg(ar->ab, ATH11K_DBG_WMI,
++		   "cmd peer config vlan vdev %d peer %pM mask 0x%x\n",
++		   vdev_id, peer_addr, mask);
++
++	return ret;
++}
++
+ int ath11k_wmi_set_peer_param(struct ath11k *ar, const u8 *peer_addr,
+ 			      u32 vdev_id, u32 param_id, u32 param_val)
+ {
+diff --git a/drivers/net/wireless/ath/ath11k/wmi.h b/drivers/net/wireless/ath/ath11k/wmi.h
+index 8868e9d..33d47e3 100644
+--- a/drivers/net/wireless/ath/ath11k/wmi.h
++++ b/drivers/net/wireless/ath/ath11k/wmi.h
+@@ -367,6 +367,10 @@ enum wmi_tlv_cmd_id {
+ 	WMI_PEER_TID_MSDUQ_QDEPTH_THRESH_UPDATE_CMDID,
+ 	WMI_PEER_TID_CONFIGURATIONS_CMDID,
+ 	WMI_PEER_CFR_CAPTURE_CMDID,
++	WMI_PEER_CHAN_WIDTH_SWITCH_CMDID,
++	WMI_PEER_TX_PN_REQUEST_CMDID,
++	WMI_PEER_UNMAP_RESPONSE_CMDID,
++	WMI_PEER_CONFIG_VLAN_CMDID,
+ 	WMI_BCN_TX_CMDID = WMI_TLV_CMD(WMI_GRP_MGMT),
+ 	WMI_PDEV_SEND_BCN_CMDID,
+ 	WMI_BCN_TMPL_CMDID,
+@@ -1899,6 +1903,7 @@ enum wmi_tlv_tag {
+ 	WMI_TAG_FILS_DISCOVERY_TMPL_CMD = 0x344,
+ 	WMI_TAG_ATF_SSID_GRP_REQUEST = 0x346,
+ 	WMI_TAG_ATF_GROUP_INFO,
++	WMI_TAG_PEER_CONFIG_VLAN_CMD = 0x350,
+ 	WMI_TAG_PDEV_SRG_BSS_COLOR_BITMAP_CMD = 0x37b,
+ 	WMI_TAG_PDEV_SRG_PARTIAL_BSSID_BITMAP_CMD,
+ 	WMI_TAG_PDEV_SRG_OBSS_COLOR_ENABLE_BITMAP_CMD = 0x381,
+@@ -3221,6 +3226,21 @@ struct wmi_peer_set_param_cmd {
+ 	u32 param_value;
+ } __packed;
+ 
++/* peer_vlan_config_mask: the RX settings are given; the RX peer inserts a
++ * zero C-tag (0x8100, TCI 0) into each received MSDU, whose VID the data
++ * path (NSS multipass) fills in.
++ */
++#define WMI_PEER_VLAN_RX_CONFIG			BIT(1)
++#define WMI_PEER_VLAN_RX_INSERT_C_TAG_PADDING	BIT(7)
++
++struct wmi_peer_config_vlan_cmd {
++	u32 tlv_header;
++	struct wmi_mac_addr peer_macaddr;
++	u32 peer_vlan_config_mask;
++	u32 insert_vlan_tci;
++	u32 vdev_id;
++} __packed;
++
+ struct wmi_peer_flush_tids_cmd {
+ 	u32 tlv_header;
+ 	u32 vdev_id;
+@@ -6639,6 +6659,8 @@ int ath11k_wmi_vdev_start(struct ath11k *ar, struct wmi_vdev_start_req_arg *arg,
+ 			  bool restart);
+ int ath11k_wmi_set_peer_param(struct ath11k *ar, const u8 *peer_addr,
+ 			      u32 vdev_id, u32 param_id, u32 param_val);
++int ath11k_wmi_peer_config_vlan(struct ath11k *ar, const u8 *peer_addr,
++				u32 vdev_id, u32 mask);
+ int ath11k_wmi_send_atf_group(struct ath11k *ar, u32 group_id, u32 units);
+ int ath11k_wmi_send_peer_atf_request(struct ath11k *ar,
+ 				     const struct ath11k_wmi_atf_peer_arg *peers,
