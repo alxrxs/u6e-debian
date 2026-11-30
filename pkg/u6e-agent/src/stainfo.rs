@@ -3,7 +3,9 @@
 //! whether hostapd authorized it, and, over 802.1X, the identity it gave EAP,
 //! the EAP method it used and the reauthentication period RADIUS set; and
 //! what it said it supports when it associated (its newest PHY mode, its
-//! streams, highest MCS and widest channel). The collector asks once per
+//! streams, highest MCS and widest channel); and the VLAN hostapd put it in,
+//! which is the only record of it once the driver offloads VLANs and keeps
+//! every station on its BSS's interface. The collector asks once per
 //! association (see `collect`).
 //!
 //! The identity is the client's own text, and hostapd prints it as it came,
@@ -25,15 +27,15 @@ const USER_NAME: &str = "dot1xAuthSessionUserName";
 /// The longest hex value read: an HE capabilities element is 54 bytes.
 const HEX_MAX: usize = 128;
 
-/// The authentication of the station `mac`, and what it supports on `band`
-/// when the answer says; `None` for an answer that is not about it
-/// (hostapd's `FAIL`, nothing, or a late answer to an earlier question about
-/// another station).
+/// The authentication of the station `mac`, what it supports on `band` when
+/// the answer says, and its VLAN (0 for none); `None` for an answer that is
+/// not about it (hostapd's `FAIL`, nothing, or a late answer to an earlier
+/// question about another station).
 pub fn parse(
     answer: &str,
     mac: [u8; 6],
     band: Option<Band>,
-) -> Option<(StationAuth, Option<StationCaps>)> {
+) -> Option<(StationAuth, Option<StationCaps>, u16)> {
     let mut lines = answer.lines();
     (u6e_proto::mac::parse(lines.next()?.trim())? == mac).then_some(())?;
     let mut before: HashMap<&str, &str> = HashMap::new();
@@ -67,7 +69,8 @@ pub fn parse(
             0
         },
     };
-    Some((auth, band.and_then(|b| caps(get, b))))
+    let vlan = number("vlan_id").and_then(|n| u16::try_from(n).ok());
+    Some((auth, band.and_then(|b| caps(get, b)), vlan.unwrap_or(0)))
 }
 
 /// What the station supports on `band`, by the newest mode its flags name
@@ -205,7 +208,7 @@ mod tests {
     const EAP_MAC: [u8; 6] = [2, 0, 0, 0, 0, 0x22];
 
     fn eap(answer: &str) -> Option<StationAuth> {
-        parse(answer, EAP_MAC, None).map(|(a, _)| a)
+        parse(answer, EAP_MAC, None).map(|(a, _, _)| a)
     }
 
     fn caps(answer: &str, last: u8, band: Band) -> Option<StationCaps> {
@@ -223,7 +226,8 @@ mod tests {
 
     #[test]
     fn a_passphrase_client_is_mac_authenticated() {
-        let (a, _) = parse(PSK, PSK_MAC, None).unwrap();
+        let (a, _, vlan) = parse(PSK, PSK_MAC, None).unwrap();
+        assert_eq!(vlan, 43);
         assert_eq!(
             a,
             StationAuth {
@@ -288,6 +292,13 @@ mod tests {
         let a = eap(&forged).unwrap();
         assert_eq!(a.identity, "evil");
         assert_eq!((a.auth_alg, a.authorized, a.eap_method), (2, true, 13));
+        assert_eq!(parse(&forged, EAP_MAC, None).unwrap().2, 42);
+    }
+
+    #[test]
+    fn a_station_in_no_vlan_is_in_vlan_0() {
+        let none = PSK.replace("vlan_id=43\n", "");
+        assert_eq!(parse(&none, PSK_MAC, None).unwrap().2, 0);
     }
 
     #[test]

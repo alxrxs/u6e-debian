@@ -246,6 +246,7 @@ struct Known {
     connected_s: u32,
     auth: StationAuth,
     caps: Option<StationCaps>,
+    vlan: u16,
 }
 
 /// The stations' authentications and capabilities, by MAC, sorted.
@@ -377,6 +378,7 @@ impl Collector {
         };
         let (auth, caps) =
             authentications(&mut self.auth, &stations, &mut self.ask_from, band, ask);
+        vlans(&self.auth, &mut stations);
         let mut radios = radios;
         let asked = wificonf::read_asked(&self.paths.wifi);
         let mut power_limits = Vec::new();
@@ -496,12 +498,13 @@ fn authentications(
                 Err(_) => String::new(),
             };
             asked += 1;
-            if let Some((auth, caps)) = stainfo::parse(&answer, st.mac, band(st.bss)) {
+            if let Some((auth, caps, vlan)) = stainfo::parse(&answer, st.mac, band(st.bss)) {
                 let k = Known {
                     bss: st.bss,
                     connected_s: st.connected_s,
                     auth,
                     caps,
+                    vlan,
                 };
                 known.insert(st.mac, k);
             }
@@ -516,6 +519,16 @@ fn authentications(
     let auth = held().map(|(m, k)| (m, k.auth.clone())).collect();
     let caps = held().filter_map(|(m, k)| Some((m, k.caps?))).collect();
     (auth, caps)
+}
+
+/// The VLAN hostapd put each station in, where it says: with VLAN offload a
+/// station stays on its BSS's interface, which is in no VLAN's bridge.
+fn vlans(known: &HashMap<[u8; 6], Known>, stations: &mut [Station]) {
+    for st in stations {
+        if let Some(k) = known.get(&st.mac).filter(|k| k.vlan != 0) {
+            st.vlan = k.vlan;
+        }
+    }
 }
 
 /// Whether a radio serves, from its hostapd's answer to STATUS. A hostapd
@@ -1068,6 +1081,28 @@ mod tests {
         let no_answer = |_, _| Ok(String::new());
         let (auth, caps) = authentications(&mut known, &again, &mut from, five, no_answer);
         assert!(auth.is_empty() && caps.is_empty());
+    }
+
+    /// With VLAN offload a station sits on its BSS's interface, in no
+    /// bridge: its VLAN is the one hostapd names; a station hostapd puts in
+    /// none keeps its interface's.
+    #[test]
+    fn a_station_is_in_the_vlan_hostapd_names() {
+        let psk = include_str!("../tests/fixtures/sta-psk.txt");
+        let mut known = HashMap::new();
+        let mut stations = vec![on(0x21, 0, 5), on(0x30, 0, 5)];
+        stations[1].vlan = 42;
+        let mut from = 0;
+        let answer = |_, mac: [u8; 6]| {
+            Ok(if mac[5] == 0x21 {
+                psk.into()
+            } else {
+                String::new()
+            })
+        };
+        authentications(&mut known, &stations, &mut from, five, answer);
+        vlans(&known, &mut stations);
+        assert_eq!((stations[0].vlan, stations[1].vlan), (43, 42));
     }
 
     /// Stations that stay unauthorized (a client stuck in EAP) take turns:
