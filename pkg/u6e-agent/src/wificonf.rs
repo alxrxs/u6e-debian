@@ -639,7 +639,7 @@ pub mod tests {
             )
             .contains("not allowed")
         );
-        assert!(refused("bridge=", "bridge=lan").contains("not allowed"));
+        assert!(refused("vlan_file=", "bridge=lan").contains("not allowed"));
         assert!(refused("bssid=", "bssid=@LA1;reboot@").contains("not allowed"));
         assert!(refused("ssid=", "eap_sim_db=unix:/tmp/sim").contains("not allowed"));
         assert_eq!(
@@ -857,10 +857,10 @@ pub mod tests {
                 moved: true
             })
         );
-        let bad = edit(WLAN5, "bridge=", "bridge=lan");
+        let bad = edit(WLAN5, "vlan_file=", "bridge=lan");
         assert_eq!(
             class(old, &with(&bad, 23)),
-            Err("wlan5: line 161: bridge is not allowed so".into())
+            Err("wlan5: line 54: bridge is not allowed so".into())
         );
     }
 

@@ -6,11 +6,12 @@
 #            TLS, RFC 6614) to the site's RADIUS server
 #   psk-mab  WPA2-Personal plus RADIUS MAC authentication, for clients that can
 #            do nothing newer
-# on the bands named (24 5 6). An sae SSID is bridged into br<VLAN>; an ent or
-# psk-mab client goes into the one of WIFI_VLANS that RADIUS assigns, and
-# without one it is refused: each VLAN is an 802.1Q interface on the BSS,
-# bridged into br<its VLAN>, and the NSS offload hands a client only frames of
-# its own VLAN (multipass). Passphrases, keys and
+# on the bands named (24 5 6). An sae client goes into the SSID's VLAN; an ent
+# or psk-mab client into the one of WIFI_VLANS that RADIUS assigns, and
+# without one it is refused. Each VLAN is an 802.1Q interface on the BSS,
+# bridged into br<its VLAN>, which floods no unicast to it and knows each of
+# its clients by a static entry (hostapd), and the NSS offload keeps every
+# client's VLAN itself (multipass). Passphrases, keys and
 # certificates come from the site's functions. With --print it prints the AP
 # side (u6e-wifi, which prep-rootfs.sh builds into the image); without, it
 # installs that on the running AP, drops any configuration installed live
@@ -147,16 +148,17 @@ kind() { # <name> <kind> <VLAN> <iface>
 	echo "ssid=$1"
 	case $2 in
 	sae)
-		echo "bridge=br$3"
 		# WPA3-Personal on every band: 6 GHz admits nothing else, and clients
 		# (iOS) only treat the 6 GHz BSS as the same network when 2.4/5 GHz
 		# offer the same security. SAE-EXT-KEY (AKMs 24/25, WPA3 3.5) with
 		# GCMP-256 and SAE groups 20/21 next to SAE/CCMP: clients that support
 		# it use it, the rest keep SAE; group traffic stays CCMP-128 and
 		# BIP-CMAC-128, which every client supports. Hash-to-element only
-		# (sae_pwe=1): 6 GHz admits no hunting-and-pecking.
+		# (sae_pwe=1): 6 GHz admits no hunting-and-pecking. The password puts
+		# every client in the SSID's VLAN, tagged like a RADIUS-assigned one.
 		cat <<SAE
-sae_password=$(wifi_psk "$1")
+sae_password=$(wifi_psk "$1")|vlanid=$3
+vlan_file=/run/hostapd-u6e/$4.vlan
 mobility_domain=$(mdid "$1")
 transition_disable=0x01
 wpa_key_mgmt=SAE SAE-EXT-KEY FT-SAE FT-SAE-EXT-KEY
