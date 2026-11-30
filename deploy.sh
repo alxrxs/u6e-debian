@@ -51,8 +51,8 @@ pkg_version() { sed -n "s/.*\b$2=\([^ ]*\).*/\1/p" "pkg/$1/build.sh" | head -1; 
 # arm64 <result> <command> <input>...: run a build that needs arm64 userland
 # and leaves <result>. When NATIVE_BUILD ("<ssh login> <OrbStack machine>", an
 # Apple silicon Mac) answers, it runs in that machine (OrbStack started and the
-# machine created first if need be) with the inputs sent and the result
-# fetched; else here, under qemu-user, several times slower.
+# machine created first if need be, within 5 minutes) with the inputs sent and
+# the result fetched; else here, under qemu-user, several times slower.
 arm64() {
 	local result=$1 cmd=$2 mac vm job
 	shift 2
@@ -66,10 +66,16 @@ arm64() {
 	local orb='PATH=$PATH:$HOME/.orbstack/bin:/usr/local/bin:/opt/homebrew/bin orb'
 	local deps='command -v mmdebstrap > /dev/null || { apt-get update -qq &&
 		DEBIAN_FRONTEND=noninteractive apt-get install -qq -y git curl xz-utils ca-certificates dpkg-dev mmdebstrap > /dev/null; }'
-	ssh -o BatchMode=yes "$mac" "$orb status | grep -qx Running || open -ga OrbStack
+	# A machine that does not come up in time (OrbStack can wedge one in
+	# "starting") is no builder: the build runs here instead of hanging.
+	if ! timeout 300 ssh -o BatchMode=yes "$mac" "$orb status | grep -qx Running || open -ga OrbStack
 		for _ in \$(seq 60); do $orb status | grep -qx Running && break; sleep 2; done
 		$orb list -q | grep -qx $vm || $orb create -a arm64 debian:trixie $vm
-		$orb start $vm && $orb -m $vm -u root sh -c $(printf %q "$deps")" || return
+		$orb start $vm && $orb -m $vm -u root sh -c $(printf %q "$deps")"; then
+		echo "arm64: $vm on $mac did not come up, building under emulation"
+		sh -c "$cmd"
+		return
+	fi
 	job="rm -rf /root/u6e && mkdir /root/u6e && cd /root/u6e && tar -xf - &&
 		{ $cmd; } >&2 && tar --xattrs --numeric-owner -cf - $result"
 	rm -rf -- "./$result"
