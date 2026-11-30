@@ -17,8 +17,11 @@ does: every AP vdev has multipass enabled, NSS learns each station's
 VLAN (NSS_WIFILI_PEER_SET_VLAN_ID) once the station is authorized and
 again when mac80211 reports it moved, and each VLAN's group key gets its
 own firmware slot, which NSS maps to the VLAN (NSS_WIFI_VDEV_SET_GROUP_KEY).
-Frames cross between host and NSS with an 802.1Q tag on the BSS netdev,
-and NSS hands a station only frames of its own VLAN.
+Frames cross between host and NSS with an 802.1Q tag on the BSS netdev.
+NSS still hands a unicast frame to whichever station has its destination
+address, a frame of another VLAN keeping its foreign tag, so the bridges
+must not send a VLAN's unicast out where its station is not (hostapd
+pins each station to its VLAN's interface).
 
 The slot of a VLAN group key is now picked before the key is installed:
 ath11k_install_key() passes it as group_key_idx, and it used to be
