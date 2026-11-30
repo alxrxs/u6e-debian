@@ -1,0 +1,62 @@
+From 77d1229c5db32055228527a2d68d49936d657f5a Mon Sep 17 00:00:00 2001
+From: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+Date: Mon, 26 Oct 2026 00:33:24 +0200
+Subject: [PATCH] Restart EAPOL authenticator on association after EAPOL-Logoff
+
+It is possible for an unexpected EAPOL-Logoff followed by new
+association before the STA entry has been fully cleared to end up in
+state where the EAPOL authenticator state machine does not restart due
+to sm->stopped = true. Avoid this by explicitly clearing sm->stopped on
+association.
+
+Signed-off-by: Jouni Malinen <jouni.malinen@oss.qualcomm.com>
+---
+ src/ap/ieee802_1x.c            | 5 +++++
+ src/eapol_auth/eapol_auth_sm.c | 6 ++++++
+ src/eapol_auth/eapol_auth_sm.h | 1 +
+ 3 files changed, 12 insertions(+)
+
+diff --git a/src/ap/ieee802_1x.c b/src/ap/ieee802_1x.c
+index 91e501ef3..af397c6f7 100644
+--- a/src/ap/ieee802_1x.c
++++ b/src/ap/ieee802_1x.c
+@@ -1417,6 +1417,11 @@ void ieee802_1x_new_station(struct hostapd_data *hapd, struct sta_info *sta)
+ 			return;
+ 		}
+ 		reassoc = 0;
++	} else {
++		hostapd_logger(hapd, sta->addr, HOSTAPD_MODULE_IEEE8021X,
++			       HOSTAPD_LEVEL_DEBUG, "restart authentication");
++		eapol_auth_restart_sm(sta->eapol_sm);
++
+ 	}
+ 
+ #ifdef CONFIG_WPS
+diff --git a/src/eapol_auth/eapol_auth_sm.c b/src/eapol_auth/eapol_auth_sm.c
+index 5e702aeff..688561112 100644
+--- a/src/eapol_auth/eapol_auth_sm.c
++++ b/src/eapol_auth/eapol_auth_sm.c
+@@ -1274,3 +1274,9 @@ void eapol_auth_deinit(struct eapol_authenticator *eapol)
+ #endif /* CONFIG_WEP */
+ 	os_free(eapol);
+ }
++
++
++void eapol_auth_restart_sm(struct eapol_state_machine *sm)
++{
++	sm->stopped = false;
++}
+diff --git a/src/eapol_auth/eapol_auth_sm.h b/src/eapol_auth/eapol_auth_sm.h
+index 83f5c5d0b..345ec6d41 100644
+--- a/src/eapol_auth/eapol_auth_sm.h
++++ b/src/eapol_auth/eapol_auth_sm.h
+@@ -79,5 +79,6 @@ int eapol_auth_eap_pending_cb(struct eapol_state_machine *sm, void *ctx);
+ void eapol_auth_reauthenticate(struct eapol_state_machine *sm);
+ int eapol_auth_set_conf(struct eapol_state_machine *sm, const char *param,
+ 			const char *value);
++void eapol_auth_restart_sm(struct eapol_state_machine *sm);
+ 
+ #endif /* EAPOL_AUTH_SM_H */
+-- 
+2.47.3
+
