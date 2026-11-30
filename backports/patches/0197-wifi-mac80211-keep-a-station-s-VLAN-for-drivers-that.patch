@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Mon, 30 Nov 2026 19:08:22 +0200
+Subject: [PATCH] wifi: mac80211: keep a station's VLAN for drivers that
+ offload VLANs
+
+A driver that sets NL80211_EXT_FEATURE_VLAN_OFFLOAD keeps every station
+on the BSS netdev and separates VLANs itself; hostapd then binds a
+station with NL80211_ATTR_STA_VLAN naming the BSS netdev and passes the
+VLAN as NL80211_ATTR_VLAN_ID. cfg80211 parses that ID into
+station_parameters.vlan_id, but mac80211 dropped it, so such a driver
+never learned which VLAN a station is in.
+
+Keep it in ieee80211_sta.vlan_id: a new station takes it from
+NEW_STATION, an existing one from SET_STATION whenever STA_VLAN is
+given (that is how hostapd binds and rebinds), and the new
+sta_set_vlan op tells the driver when an uploaded station moves.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/net/mac80211.h    | 10 ++++++++++
+ net/mac80211/cfg.c        | 32 ++++++++++++++++++++++++++++++++
+ net/mac80211/driver-ops.h | 16 ++++++++++++++++
+ 3 files changed, 58 insertions(+)
+
+diff --git a/include/net/mac80211.h b/include/net/mac80211.h
+index 4e0928d..2b2be23 100644
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -2742,6 +2742,9 @@ struct ieee80211_link_sta {
+  *	For non MLO STA it will point to the deflink data. For MLO STA
+  *	ieee80211_sta_recalc_aggregates() must be called to update it.
+  * @support_p2p_ps: indicates whether the STA supports P2P PS mechanism or not.
++ * @vlan_id: the VLAN the station belongs to, or 0, when the driver offloads
++ *	VLANs (%NL80211_EXT_FEATURE_VLAN_OFFLOAD) and the station stays on the
++ *	BSS netdev; changes are announced with @sta_set_vlan.
+  * @txq: per-TID data TX queues; note that the last entry (%IEEE80211_NUM_TIDS)
+  *	is used for non-data frames
+  * @deflink: This holds the default link STA information, for non MLO STA all link
+@@ -2782,6 +2785,7 @@ struct ieee80211_sta {
+ 	struct ieee80211_sta_aggregates *cur;
+ 
+ 	bool support_p2p_ps;
++	u16 vlan_id;
+ 
+ 	struct ieee80211_txq *txq[IEEE80211_NUM_TIDS + 1];
+ 
+@@ -4734,6 +4738,10 @@ struct ieee80211_prep_tx_info {
+  *	This callback may sleep.
+  * @sta_set_4addr: Called to notify the driver when a station starts/stops using
+  *	4-address mode
++ * @sta_set_vlan: Called with VLAN offload when an existing station moves to
++ *	another VLAN; the driver must stop delivering the station's frames to
++ *	and from its old VLAN before returning success. @sta->vlan_id still
++ *	holds the old VLAN during the call.
+  * @set_sar_specs: Update the SAR (TX power) settings.
+  * @sta_set_decap_offload: Called to notify the driver when a station is allowed
+  *	to use rx decapsulation offload
+@@ -5153,6 +5161,8 @@ struct ieee80211_ops {
+ 				   struct ieee80211_vif *vif);
+ 	void (*sta_set_4addr)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			      struct ieee80211_sta *sta, bool enabled);
++	int (*sta_set_vlan)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++			    struct ieee80211_sta *sta, u16 vlan_id);
+ 	int (*set_sar_specs)(struct ieee80211_hw *hw,
+ 			     const struct cfg80211_sar_specs *sar);
+ 	void (*sta_set_decap_offload)(struct ieee80211_hw *hw,
+diff --git a/net/mac80211/cfg.c b/net/mac80211/cfg.c
+index 54ee52b..4516560 100644
+--- a/net/mac80211/cfg.c
++++ b/net/mac80211/cfg.c
+@@ -2634,6 +2634,28 @@ static int sta_apply_parameters(struct ieee80211_local *local,
+ 	return 0;
+ }
+ 
++/* With VLAN offload a station never moves to an AP_VLAN netdev: hostapd binds
++ * it with STA_VLAN naming its BSS netdev plus the VLAN ID, and the driver
++ * keeps its frames inside that VLAN.
++ */
++static int ieee80211_sta_set_vlan_id(struct ieee80211_local *local,
++				     struct sta_info *sta, u16 vlan_id)
++{
++	int err;
++
++	if (sta->sta.vlan_id == vlan_id)
++		return 0;
++
++	if (sta->uploaded) {
++		err = drv_sta_set_vlan(local, sta->sdata, &sta->sta, vlan_id);
++		if (err)
++			return err;
++	}
++
++	sta->sta.vlan_id = vlan_id;
++	return 0;
++}
++
+ static int ieee80211_add_station(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 				 const u8 *mac,
+ 				 struct station_parameters *params)
+@@ -2684,6 +2706,9 @@ static int ieee80211_add_station(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 	if (params->sta_flags_set & BIT(NL80211_STA_FLAG_TDLS_PEER))
+ 		sta->sta.tdls = true;
+ 
++	if (wiphy_ext_feature_isset(wiphy, NL80211_EXT_FEATURE_VLAN_OFFLOAD))
++		sta->sta.vlan_id = params->vlan_id;
++
+ 	/* Though the mutex is not needed here (since the station is not
+ 	 * visible yet), sta_apply_parameters (and inner functions) require
+ 	 * the mutex due to other paths.
+@@ -2877,6 +2902,13 @@ static int ieee80211_change_station(struct wiphy *wiphy,
+ 		}
+ 	}
+ 
++	if (params->vlan &&
++	    wiphy_ext_feature_isset(wiphy, NL80211_EXT_FEATURE_VLAN_OFFLOAD)) {
++		err = ieee80211_sta_set_vlan_id(local, sta, params->vlan_id);
++		if (err)
++			return err;
++	}
++
+ 	/* NAN capabilties should not change */
+ 	if (statype == CFG80211_STA_NAN_DATA &&
+ 	    sta->deflink.pub->ht_cap.ht_supported &&
+diff --git a/net/mac80211/driver-ops.h b/net/mac80211/driver-ops.h
+index db987a9..7cc35d0 100644
+--- a/net/mac80211/driver-ops.h
++++ b/net/mac80211/driver-ops.h
+@@ -1621,6 +1621,22 @@ static inline void drv_update_vif_offload(struct ieee80211_local *local,
+ 	trace_drv_return_void(local);
+ }
+ 
++static inline int drv_sta_set_vlan(struct ieee80211_local *local,
++				   struct ieee80211_sub_if_data *sdata,
++				   struct ieee80211_sta *sta, u16 vlan_id)
++{
++	sdata = get_bss_sdata(sdata);
++
++	might_sleep();
++	lockdep_assert_wiphy(local->hw.wiphy);
++	if (!check_sdata_in_driver(sdata))
++		return -EIO;
++
++	if (!local->ops->sta_set_vlan)
++		return -EOPNOTSUPP;
++	return local->ops->sta_set_vlan(&local->hw, &sdata->vif, sta, vlan_id);
++}
++
+ static inline void drv_sta_set_4addr(struct ieee80211_local *local,
+ 				     struct ieee80211_sub_if_data *sdata,
+ 				     struct ieee80211_sta *sta, bool enabled)

@@ -1,0 +1,407 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Mon, 30 Nov 2026 19:08:22 +0200
+Subject: [PATCH] wifi: ath11k: separate an offloaded AP's VLANs with NSS
+ multipass
+
+With NSS offload, dynamic VLANs ran on NSS extended vdevs, one per
+AP_VLAN netdev, a station bound to its VLAN's vdev with a 4addr-allow
+message. That binding only decides where a station's received frames go
+up to the host: wifili's intra-BSS forwarding and its transmit lookup by
+destination address ignore it. A station in one VLAN reached a station
+in another directly through the radio, and a frame the host sent on one
+VLAN's netdev reached a station of another VLAN by its MAC address.
+
+Use the NSS firmware's multipass mode instead, as Qualcomm's own driver
+does: every AP vdev has multipass enabled, NSS learns each station's
+VLAN (NSS_WIFILI_PEER_SET_VLAN_ID) once the station is authorized and
+again when mac80211 reports it moved, and each VLAN's group key gets its
+own firmware slot, which NSS maps to the VLAN (NSS_WIFI_VDEV_SET_GROUP_KEY).
+Frames cross between host and NSS with an 802.1Q tag on the BSS netdev,
+and NSS hands a station only frames of its own VLAN.
+
+The slot of a VLAN group key is now picked before the key is installed:
+ath11k_install_key() passes it as group_key_idx, and it used to be
+chosen only afterwards, so the first install of a VLAN's key named the
+key index instead.
+
+EAPOL from a station in a VLAN arrives tagged; the tag is removed with
+the PAE group readdressing, so hostapd still receives it on the BSS
+netdev.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/ath/ath11k/mac.c | 126 ++++++++++++++++++--------
+ drivers/net/wireless/ath/ath11k/nss.c |  79 +++++++++++++++-
+ drivers/net/wireless/ath/ath11k/nss.h |  14 +++
+ 3 files changed, 176 insertions(+), 43 deletions(-)
+
+diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
+index 28f1812..1d4a359 100644
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -4686,7 +4686,7 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	struct ath11k_vif *ap_vlan_arvif = NULL;
+ 	struct ath11k_peer *peer;
+ 	struct ath11k_sta *arsta = NULL;
+-	bool is_ap_with_no_sta;
++	bool is_ap_with_no_sta, vlan_gtk;
+ 	const u8 *peer_addr;
+ 	int ret = 0;
+ 	u32 flags = 0;
+@@ -4800,52 +4800,23 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	 * allowing firmware to recover from the race if it had occurred.
+ 	 */
+ 
+-	is_ap_with_no_sta = (vif->type == NL80211_IFTYPE_AP &&
+-			     !arvif->num_stations);
+-	if (flags == WMI_KEY_PAIRWISE || cmd == SET_KEY || is_ap_with_no_sta) {
+-		ret = ath11k_install_key(arvif, key, cmd, peer_addr, flags);
+-		if (ret) {
+-			ath11k_warn(ab, "ath11k_install_key failed (%d)\n", ret);
+-			goto exit;
+-		}
+-
+-		ret = ath11k_dp_peer_rx_pn_replay_config(arvif, peer_addr, cmd, key);
+-		if (ret) {
+-			ath11k_warn(ab, "failed to offload PN replay detection %d\n",
+-				    ret);
+-			goto exit;
+-		}
+-
+-		if (flags == WMI_KEY_GROUP && cmd == SET_KEY && is_ap_with_no_sta)
+-			arvif->reinstall_group_keys = true;
+-		if (flags == WMI_KEY_GROUP && cmd == SET_KEY && key->keyidx >= 6)
+-			arvif->bigtk_keyidx = key->keyidx;
+-	}
+-
+-	/* VLAN ID is updated non-zero only for AP_VLAN vif */
+-	if (key->vlan_id && !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
+-	    ap_vlan_arvif) {
+-		if (arvif->vlan_keyid_map)
+-			key->hw_key_idx = arvif->vlan_keyid_map[key->vlan_id];
+-		else
+-			key->hw_key_idx = 0;
++	/* A VLAN's group key (vlan_id is non-zero only for those) lives in
++	 * its own firmware slot, which the install below must already name.
++	 */
++	vlan_gtk = key->vlan_id && !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
++		   (ap_vlan_arvif || ath11k_nss_multipass(arvif));
++	if (vlan_gtk) {
++		key->hw_key_idx = arvif->vlan_keyid_map ?
++				  arvif->vlan_keyid_map[key->vlan_id] : 0;
+ 		switch (cmd) {
+ 		case SET_KEY:
+-			/* If the group key idx is already available,
+-			 * no need to find the free index again.
+-			 * This happens during GTK rekey. It uses
+-			 * the same index after rekey also.
+-			 */
++			/* A GTK rekey keeps the VLAN's slot */
+ 			if (!key->hw_key_idx)
+ 				ret = ath11k_get_vlan_groupkey_index(arvif, key);
+ 			break;
+ 		case DISABLE_KEY:
+-			/* If the group key idx is already 0,
+-			 * no need of freeing the index.
+-			 */
+ 			if (key->hw_key_idx) {
+ 				spin_lock_bh(&ar->data_lock);
+-				/* make the group index as available */
+ 				set_bit(key->hw_key_idx, arvif->free_groupidx_map);
+ 				spin_unlock_bh(&ar->data_lock);
+ 			}
+@@ -4859,7 +4830,31 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 				    key->vlan_id, ret);
+ 			goto exit;
+ 		}
++	}
++
++	is_ap_with_no_sta = (vif->type == NL80211_IFTYPE_AP &&
++			     !arvif->num_stations);
++	if (flags == WMI_KEY_PAIRWISE || cmd == SET_KEY || is_ap_with_no_sta) {
++		ret = ath11k_install_key(arvif, key, cmd, peer_addr, flags);
++		if (ret) {
++			ath11k_warn(ab, "ath11k_install_key failed (%d)\n", ret);
++			goto exit;
++		}
++
++		ret = ath11k_dp_peer_rx_pn_replay_config(arvif, peer_addr, cmd, key);
++		if (ret) {
++			ath11k_warn(ab, "failed to offload PN replay detection %d\n",
++				    ret);
++			goto exit;
++		}
+ 
++		if (flags == WMI_KEY_GROUP && cmd == SET_KEY && is_ap_with_no_sta)
++			arvif->reinstall_group_keys = true;
++		if (flags == WMI_KEY_GROUP && cmd == SET_KEY && key->keyidx >= 6)
++			arvif->bigtk_keyidx = key->keyidx;
++	}
++
++	if (vlan_gtk && ap_vlan_arvif) {
+ 		ret = ath11k_nss_ext_vdev_configure(ap_vlan_arvif);
+ 		if (ret) {
+ 			ath11k_warn(ab, "failed to nss cfg ext vdev %pM: %d\n",
+@@ -4888,6 +4883,14 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 			ath11k_warn(ab, "failed to set dyn vlan UP %d\n", ret);
+ 			goto exit;
+ 		}
++	} else if (vlan_gtk && cmd == SET_KEY) {
++		ret = ath11k_nss_dyn_vlan_set_group_key(arvif, key->vlan_id,
++							key->hw_key_idx);
++		if (ret) {
++			ath11k_warn(ab, "failed to set multipass vlan %u group key %d\n",
++				    key->vlan_id, ret);
++			goto exit;
++		}
+ 	}
+ 
+ 	spin_lock_bh(&ab->base_lock);
+@@ -5715,6 +5718,44 @@ out:
+ 	return ret;
+ }
+ 
++/* NSS learns a station's VLAN once the station is authorized: until then it
++ * only exchanges EAPOL, untagged.
++ */
++static int ath11k_mac_nss_peer_vlan(struct ath11k *ar, struct ath11k_vif *arvif,
++				    const u8 *addr, u16 vlan_id)
++{
++	struct ath11k_peer *peer;
++	u16 peer_id;
++
++	spin_lock_bh(&ar->ab->base_lock);
++	peer = ath11k_peer_find(ar, arvif->vdev_id, addr);
++	if (!peer || !peer->is_authorized) {
++		spin_unlock_bh(&ar->ab->base_lock);
++		return 0;
++	}
++	peer_id = peer->peer_id;
++	spin_unlock_bh(&ar->ab->base_lock);
++
++	return ath11k_nss_peer_set_vlan(ar, peer_id, vlan_id);
++}
++
++static int ath11k_mac_op_sta_set_vlan(struct ieee80211_hw *hw,
++				      struct ieee80211_vif *vif,
++				      struct ieee80211_sta *sta, u16 vlan_id)
++{
++	struct ath11k *ar = hw->priv;
++	struct ath11k_vif *arvif = ath11k_vif_to_arvif(vif);
++	int ret;
++
++	if (!ath11k_nss_multipass(arvif))
++		return -EOPNOTSUPP;
++
++	mutex_lock(&ar->conf_mutex);
++	ret = ath11k_mac_nss_peer_vlan(ar, arvif, sta->addr, vlan_id);
++	mutex_unlock(&ar->conf_mutex);
++	return ret;
++}
++
+ static void ath11k_mac_op_sta_set_4addr(struct ieee80211_hw *hw,
+ 					struct ieee80211_vif *vif,
+ 					struct ieee80211_sta *sta, bool enabled)
+@@ -10832,6 +10873,12 @@ static int ath11k_mac_op_sta_state(struct ieee80211_hw *hw,
+ 					ath11k_warn(ar->ab, "failed to cfg dyn vlan for peer %pM: %d\n",
+ 						    sta->addr, ret);
+ 			}
++		} else if (ath11k_nss_multipass(arvif) && sta->vlan_id) {
++			ret = ath11k_mac_nss_peer_vlan(ar, arvif, sta->addr,
++						       sta->vlan_id);
++			if (ret)
++				ath11k_warn(ar->ab, "failed to set vlan %u for peer %pM: %d\n",
++					    sta->vlan_id, sta->addr, ret);
+ 		}
+ 
+ 		if (!ret &&
+@@ -10929,6 +10976,7 @@ static const struct ieee80211_ops ath11k_ops = {
+ 	.set_rekey_data	                = ath11k_mac_op_set_rekey_data,
+ 	.sta_state                      = ath11k_mac_op_sta_state,
+ 	.sta_set_4addr                  = ath11k_mac_op_sta_set_4addr,
++	.sta_set_vlan                   = ath11k_mac_op_sta_set_vlan,
+ 	.sta_set_txpwr			= ath11k_mac_op_sta_set_txpwr,
+ 	.sta_set_airtime_weight		= ath11k_mac_op_sta_set_airtime_weight,
+ 	.link_sta_rc_update		= ath11k_mac_op_sta_rc_update,
+diff --git a/drivers/net/wireless/ath/ath11k/nss.c b/drivers/net/wireless/ath/ath11k/nss.c
+index ef2a503..7c7b131 100644
+--- a/drivers/net/wireless/ath/ath11k/nss.c
++++ b/drivers/net/wireless/ath/ath11k/nss.c
+@@ -2,6 +2,7 @@
+ /*
+  * Copyright (c) 2020 The Linux Foundation. All rights reserved.
+  */
++#include <linux/if_vlan.h>
+ #include <linux/of.h>
+ 
+ #include "ahb.h"
+@@ -349,6 +350,12 @@ static void ath11k_nss_wifili_event_receive(void *context, struct nss_wifili_msg
+ 		/* free peer memory allocated during peer create due to failure */
+ 		ath11k_nss_peer_mem_free(ab, peer_id);
+ 		break;
++	case NSS_WIFILI_PEER_SET_VLAN_ID:
++		if (response == NSS_CMN_RESPONSE_EMSG)
++			ath11k_warn(ab, "nss peer %u vlan %u set failed: %u\n",
++				    msg->msg.peervlan.peer_id,
++				    msg->msg.peervlan.vlan_id, error);
++		break;
+ 	case NSS_WIFILI_PEER_DELETE_MSG:
+ 		peer_id = (&msg->msg.peermsg)->peer_id;
+ 
+@@ -562,6 +569,8 @@ static void ath11k_nss_vdev_event_receive(void *dev, struct nss_cmn_msg *vdev_ms
+  * bridge does not forward 01:80:c2:00:00:03 (unless group_fwd_mask asks it
+  * to) and returns RX_HANDLER_PASS, so the frame is delivered on the VAP
+  * netdev itself, which hostapd always listens on, independent of VLANs.
++ * Multipass tags a station's EAPOL with its VLAN; the tag goes too, or the
++ * frame would be steered to the VLAN's 802.1Q netdev instead.
+  */
+ static void ath11k_nss_rx_eapol_to_pae_group(struct ieee80211_vif *vif,
+ 					     struct sk_buff *skb)
+@@ -569,20 +578,28 @@ static void ath11k_nss_rx_eapol_to_pae_group(struct ieee80211_vif *vif,
+ 	static const u8 pae_group_addr[ETH_ALEN] __aligned(2) = {
+ 		0x01, 0x80, 0xc2, 0x00, 0x00, 0x03
+ 	};
++	struct vlan_ethhdr *vhdr = (struct vlan_ethhdr *)skb->data;
++	bool tagged = vhdr->h_vlan_proto == cpu_to_be16(ETH_P_8021Q);
+ 	struct ethhdr *ehdr;
+ 
+ 	if (vif->type != NL80211_IFTYPE_AP &&
+ 	    vif->type != NL80211_IFTYPE_AP_VLAN)
+ 		return;
+ 
+-	if (skb_ensure_writable(skb, ETH_HLEN))
++	if ((tagged ? vhdr->h_vlan_encapsulated_proto : vhdr->h_vlan_proto) !=
++	    cpu_to_be16(ETH_P_PAE) ||
++	    !ether_addr_equal(vhdr->h_dest, vif->addr))
+ 		return;
+ 
+-	ehdr = (struct ethhdr *)skb->data;
+-	if (ehdr->h_proto != cpu_to_be16(ETH_P_PAE) ||
+-	    !ether_addr_equal(ehdr->h_dest, vif->addr))
++	if (skb_ensure_writable(skb, tagged ? VLAN_ETH_HLEN : ETH_HLEN))
+ 		return;
+ 
++	if (tagged) {
++		memmove(skb->data + VLAN_HLEN, skb->data, 2 * ETH_ALEN);
++		skb_pull(skb, VLAN_HLEN);
++	}
++
++	ehdr = (struct ethhdr *)skb->data;
+ 	ether_addr_copy(ehdr->h_dest, pae_group_addr);
+ }
+ 
+@@ -2324,6 +2341,9 @@ int ath11k_nss_vdev_set_cmd(struct ath11k_vif *arvif, enum ath11k_nss_vdev_cmd n
+ 	case ATH11K_NSS_WIFI_VDEV_CFG_MCBC_EXC_TO_HOST_CMD:
+ 		cmd = NSS_WIFI_VDEV_CFG_MCBC_EXC_TO_HOST_CMD;
+ 		break;
++	case ATH11K_NSS_WIFI_VDEV_CFG_MULTIPASS_CMD:
++		cmd = NSS_WIFI_VDEV_CFG_MULTIPASS_CMD;
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -2871,6 +2891,14 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif)
+ 			ath11k_warn(ab, "failed to cfg wds backhaul in nss %d\n", ret);
+ 			goto unregister_vdev;
+ 		}
++
++		ret = ath11k_nss_vdev_set_cmd(arvif,
++					      ATH11K_NSS_WIFI_VDEV_CFG_MULTIPASS_CMD,
++					      true);
++		if (ret) {
++			ath11k_warn(ab, "failed to enable multipass in nss %d\n", ret);
++			goto unregister_vdev;
++		}
+ 		break;
+ #ifdef CPTCFG_ATH11K_NSS_MESH_SUPPORT
+ 	case NL80211_IFTYPE_MESH_POINT:
+@@ -3451,6 +3479,49 @@ free:
+ 	return ret;
+ }
+ 
++/* An offloaded AP keeps every station's VLAN in the NSS data path itself
++ * (multipass): frames carry an 802.1Q tag between host and NSS, and NSS only
++ * hands a station frames of its own VLAN.
++ */
++bool ath11k_nss_multipass(struct ath11k_vif *arvif)
++{
++	return arvif->ar->ab->nss.enabled &&
++	       arvif->vif->type == NL80211_IFTYPE_AP;
++}
++
++int ath11k_nss_peer_set_vlan(struct ath11k *ar, u16 peer_id, u16 vlan_id)
++{
++	struct nss_wifili_msg *wlmsg;
++	nss_tx_status_t status;
++
++	if (!ar->ab->nss.enabled)
++		return 0;
++
++	wlmsg = kzalloc(sizeof(*wlmsg), GFP_ATOMIC);
++	if (!wlmsg)
++		return -ENOMEM;
++
++	wlmsg->msg.peervlan.peer_id = peer_id;
++	wlmsg->msg.peervlan.vlan_id = vlan_id;
++
++	nss_cmn_msg_init(&wlmsg->cm, ar->ab->nss.if_num,
++			 NSS_WIFILI_PEER_SET_VLAN_ID,
++			 sizeof(struct nss_wifili_peer_vlan_id_msg),
++			 ath11k_nss_wifili_event_receive, ar->ab);
++
++	status = nss_wifili_tx_msg(ar->nss.ctx, wlmsg);
++	kfree(wlmsg);
++	if (status != NSS_TX_SUCCESS) {
++		ath11k_warn(ar->ab, "nss peer %u vlan %u tx msg failed: %d\n",
++			    peer_id, vlan_id, status);
++		return -EIO;
++	}
++
++	ath11k_dbg(ar->ab, ATH11K_DBG_NSS, "nss peer %u vlan %u\n",
++		   peer_id, vlan_id);
++	return 0;
++}
++
+ int ath11k_nss_dyn_vlan_set_group_key(struct ath11k_vif *arvif, u16 vlan_id,
+ 				      u16 group_key)
+ {
+diff --git a/drivers/net/wireless/ath/ath11k/nss.h b/drivers/net/wireless/ath/ath11k/nss.h
+index 9d4940c..6fb1208 100644
+--- a/drivers/net/wireless/ath/ath11k/nss.h
++++ b/drivers/net/wireless/ath/ath11k/nss.h
+@@ -119,6 +119,7 @@ enum ath11k_nss_vdev_cmd {
+ 	ATH11K_NSS_WIFI_VDEV_DECAP_TYPE_CMD,
+ 	ATH11K_NSS_WIFI_VDEV_CFG_WDS_BACKHAUL_CMD,
+ 	ATH11K_NSS_WIFI_VDEV_CFG_MCBC_EXC_TO_HOST_CMD,
++	ATH11K_NSS_WIFI_VDEV_CFG_MULTIPASS_CMD,
+ };
+ 
+ /* Enables the MCBC exception in NSS fw, 1 = enable */
+@@ -312,6 +313,8 @@ void ath11k_nss_ext_vdev_delete(struct ath11k_vif *arvif);
+ int ath11k_nss_ext_vdev_cfg_dyn_vlan(struct ath11k_vif *arvif, u16 vlan_id);
+ int ath11k_nss_dyn_vlan_set_group_key(struct ath11k_vif *arvif, u16 vlan_id,
+ 				      u16 group_key);
++int ath11k_nss_peer_set_vlan(struct ath11k *ar, u16 peer_id, u16 vlan_id);
++bool ath11k_nss_multipass(struct ath11k_vif *arvif);
+ int ath11k_nss_set_peer_sec_type(struct ath11k *ar, struct ath11k_peer *peer,
+ 				 struct ieee80211_key_conf *key_conf);
+ void ath11k_nss_update_sta_stats(struct ath11k_vif *arvif,
+@@ -481,6 +484,17 @@ static inline int ath11k_nss_dyn_vlan_set_group_key(struct ath11k_vif *arvif,
+ 	return 0;
+ }
+ 
++static inline int ath11k_nss_peer_set_vlan(struct ath11k *ar, u16 peer_id,
++					   u16 vlan_id)
++{
++	return 0;
++}
++
++static inline bool ath11k_nss_multipass(struct ath11k_vif *arvif)
++{
++	return false;
++}
++
+ static inline void ath11k_nss_peer_stats_enable(struct ath11k *ar)
+ {
+ 	return;
