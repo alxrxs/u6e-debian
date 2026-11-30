@@ -91,14 +91,16 @@ hostapd=$(sed -n 's/.* VER=2:\([^ ]*\).*/\1/p' pkg/hostapd/build.sh)
 iproute2=$(pkg_version iproute2-nss VER)-$(pkg_version iproute2-nss DEB)+nss1
 netlogd=$(pkg_version netlogd VER)-$(pkg_version netlogd DEB)+u6e1
 [ -n "$hostapd" ] && [ "$iproute2" != -+nss1 ] && [ "$netlogd" != -+u6e1 ] || fail "no package versions in pkg/*/build.sh"
-deb=pkg/hostapd/out/hostapd_${hostapd}_arm64.deb
-[ -f "$deb" ] || step hostapd "$hostapd" arm64 "$deb" 'rm -rf pkg/hostapd/work && pkg/hostapd/build.sh' pkg/hostapd pkg/fetch-debian.sh
-deb=pkg/iproute2-nss/out/iproute2_${iproute2}_arm64.deb
-[ -f "$deb" ] || step iproute2 "$iproute2" arm64 "$deb" 'rm -rf pkg/iproute2-nss/work && pkg/iproute2-nss/build.sh' pkg/iproute2-nss pkg/fetch-debian.sh
-deb=pkg/netlogd/out/systemd-netlogd_${netlogd}_arm64.deb
-[ -f "$deb" ] || step netlogd "$netlogd" arm64 "$deb" 'rm -rf pkg/netlogd/work && pkg/netlogd/build.sh' pkg/netlogd pkg/fetch-debian.sh
-step rootfs "$hostapd/$iproute2/$netlogd/$(head_of . HEAD:mkrootfs.sh)" arm64 rootfs 'rm -rf rootfs && ./mkrootfs.sh' \
-	mkrootfs.sh pkg/hostapd/out pkg/iproute2-nss/out pkg/netlogd/out
+ap_deb=pkg/hostapd/out/hostapd_${hostapd}_arm64.deb
+[ -f "$ap_deb" ] || step hostapd "$hostapd" arm64 "$ap_deb" 'rm -rf pkg/hostapd/work && pkg/hostapd/build.sh' pkg/hostapd pkg/fetch-debian.sh
+tc_deb=pkg/iproute2-nss/out/iproute2_${iproute2}_arm64.deb
+[ -f "$tc_deb" ] || step iproute2 "$iproute2" arm64 "$tc_deb" 'rm -rf pkg/iproute2-nss/work && pkg/iproute2-nss/build.sh' pkg/iproute2-nss pkg/fetch-debian.sh
+nl_deb=pkg/netlogd/out/systemd-netlogd_${netlogd}_arm64.deb
+[ -f "$nl_deb" ] || step netlogd "$netlogd" arm64 "$nl_deb" 'rm -rf pkg/netlogd/work && pkg/netlogd/build.sh' pkg/netlogd pkg/fetch-debian.sh
+# The rootfs gets exactly the builds pkg/*/build.sh pin: out/ keeps older and
+# newer ones (another checkout's), so only these three are sent and named.
+step rootfs "$hostapd/$iproute2/$netlogd/$(head_of . HEAD:mkrootfs.sh)" arm64 rootfs \
+	"rm -rf rootfs && ./mkrootfs.sh $tc_deb $ap_deb $nl_deb" mkrootfs.sh "$tc_deb" "$ap_deb" "$nl_deb"
 # u6e-agent and its helpers (u6e-spectral, u6e-guard, u6e-shaper, u6e-capture):
 # static arm64 binaries from the cargo workspace,
 # cross-built here (cargo-zigbuild: zig is the C toolchain for musl crates such

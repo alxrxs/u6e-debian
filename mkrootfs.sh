@@ -1,6 +1,8 @@
 #!/bin/bash
 # Bootstrap the Debian trixie (arm64) root filesystem the images are built
-# from: mkrootfs.sh -> rootfs/. Run as root, on arm64 or with qemu-user binfmt.
+# from: mkrootfs.sh <iproute2.deb> <hostapd.deb> <systemd-netlogd.deb> ->
+# rootfs/ (deploy.sh names the builds pkg/*/build.sh pin). Run as root, on
+# arm64 or with qemu-user binfmt.
 # prep-rootfs.sh then adds the kernel, the firmware and the AP's configuration.
 # iproute2 comes from pkg/iproute2-nss (tc with the NSS qdiscs), hostapd from
 # pkg/hostapd (pinned upstream main, every feature) and systemd-netlogd from
@@ -12,10 +14,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 [ ! -e rootfs ] || { echo "rootfs exists; remove it first" >&2; exit 1; }
-# out/ keeps every build; take the newest.
-tc=$(printf '%s\n' pkg/iproute2-nss/out/iproute2_*+nss*_arm64.deb | sort -V | tail -1)
-ap=$(printf '%s\n' pkg/hostapd/out/hostapd_*+u6e*_arm64.deb | sort -V | tail -1)
-nl=$(printf '%s\n' pkg/netlogd/out/systemd-netlogd_*+u6e*_arm64.deb | sort -V | tail -1)
+[ $# = 3 ] && [ -f "$1" ] && [ -f "$2" ] && [ -f "$3" ] ||
+	{ echo "usage: $0 <iproute2.deb> <hostapd.deb> <systemd-netlogd.deb>" >&2; exit 2; }
+tc=$1 ap=$2 nl=$3
 # apt inside the chroot cannot see host paths: copy the packages in.
 mmdebstrap --variant=minbase --architectures=arm64 --components=main,non-free-firmware \
 	--dpkgopt='path-exclude=/usr/share/doc/*' --dpkgopt='path-include=/usr/share/doc/*/copyright' \
