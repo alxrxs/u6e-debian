@@ -57,7 +57,6 @@ rrm_neighbor_report=1
 rrm_link_measurement_report=1
 bss_transition=1
 wnm_sleep_mode=1
-multicast_to_unicast=1
 bridge_hairpin=1
 prune_roamed_sta=1
 wpa_deny_ptk0_rekey=2
@@ -72,12 +71,11 @@ qos_map_set=8,1,18,3,20,3,22,3,24,4,26,4,28,4,30,4,32,4,34,4,36,4,38,4,40,5,44,6
 # Parameters, so clients can estimate their throughput. qos_map_set: RFC
 # 8325's DSCP to user priority mapping (CS6/CS7 stay best effort), so clients
 # mark their uplink the way the network does.
-# multicast_to_unicast: group frames (ARP, IPv6 neighbor discovery, mDNS)
-# reach each client as unicast; with NSS offload, group frames sent on a
-# RADIUS-assigned VLAN's interface never reach its clients. bridge_hairpin:
-# the bridge sends a client's group frames back out its own interface to the
-# other clients there (the offload does not relay them), so clients on one
-# BSS find each other; unicast between them stays in NSS (no ap_isolate). No
+# Each VLAN's group frames reach its clients under that VLAN's group key; no
+# multicast_to_unicast, which converts only untagged frames, and every
+# client's frames are tagged on its BSS. bridge_hairpin: the bridge sends a
+# client's group frames back out its own interface to the other clients
+# there, so clients on one BSS find each other (no ap_isolate). No
 # proxy_arp: it needs ap_isolate. No wpa_strict_rekey: a group rekey on every
 # departure (dozens an hour) has to wake every client, and sleeping phones
 # that miss hostapd's ~3.5 s of retries are disconnected.
