@@ -1,7 +1,8 @@
 //! The bridge ports the guards watch, from sysfs: each VLAN's bridge is
 //! `br<vid>` (`boot/wifi-up.sh`), its Wi-Fi ports the BSSs and the per-VLAN
-//! interfaces hostapd makes for its RADIUS-assigned clients (each with a
-//! `phy80211`), its other port the uplink's VLAN interface, where the DHCP
+//! interfaces hostapd makes for its RADIUS-assigned clients (a BSS has a
+//! `phy80211`; a per-VLAN interface is an 802.1Q one on its BSS, its lower
+//! device), its other port the uplink's VLAN interface, where the DHCP
 //! servers' answers come in. Interfaces come and go with clients and Wi-Fi
 //! restarts, so they are looked at again every few seconds.
 
@@ -44,11 +45,22 @@ pub fn scan(net: &Path) -> io::Result<Vec<Port>> {
             ifindex,
             name: name.to_owned(),
             vlan,
-            wifi: fs::symlink_metadata(dir.join("phy80211")).is_ok(),
+            wifi: wifi(&dir),
         });
     }
     ports.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(ports)
+}
+
+/// Whether the netdev at `dir` is a BSS's, or an 802.1Q interface on one.
+fn wifi(dir: &Path) -> bool {
+    let bss = |d: &Path| fs::symlink_metadata(d.join("phy80211")).is_ok();
+    bss(dir)
+        || fs::read_dir(dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("lower_") && bss(&e.path()))
+        })
 }
 
 #[cfg(test)]
@@ -79,6 +91,9 @@ mod tests {
         netdev(net, "wlan5", 10, Some("br42"), true);
         netdev(net, "wlan5.43", 20, Some("br43"), true);
         netdev(net, "wlan24", 8, None, true);
+        netdev(net, "wlan24.43", 21, Some("br43"), false);
+        symlink("../wlan24", net.join("wlan24.43/lower_wlan24")).unwrap();
+        symlink("../lan", net.join("vlan42/lower_lan")).unwrap();
         netdev(net, "tap0", 30, Some("bridge"), false);
         let port = |name: &str, ifindex, vlan, wifi| Port {
             ifindex,
@@ -90,6 +105,7 @@ mod tests {
             scan(net).unwrap(),
             [
                 port("vlan42", 7, 42, false),
+                port("wlan24.43", 21, 43, true),
                 port("wlan5", 10, 42, true),
                 port("wlan5.43", 20, 43, true),
             ]
