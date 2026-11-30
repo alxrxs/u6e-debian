@@ -860,7 +860,7 @@ pub mod tests {
         let bad = edit(WLAN5, "bridge=", "bridge=lan");
         assert_eq!(
             class(old, &with(&bad, 23)),
-            Err("wlan5: line 47: bridge is not allowed so".into())
+            Err("wlan5: line 161: bridge is not allowed so".into())
         );
     }
 
