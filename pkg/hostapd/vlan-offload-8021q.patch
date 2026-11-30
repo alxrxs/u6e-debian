@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Mon, 30 Nov 2026 21:00:00 +0200
+Subject: [PATCH] VLAN: 802.1Q interfaces on the BSS with VLAN offload
+
+A driver that sets NL80211_EXT_FEATURE_VLAN_OFFLOAD keeps every STA on
+the BSS interface and exchanges a VLAN's frames 802.1Q-tagged on it,
+separating the VLANs itself. hostapd still created an AP_VLAN interface
+for each VLAN, bound a STA by naming that interface in
+NL80211_ATTR_STA_VLAN and installed a VLAN's group key on it, so such a
+driver ran the VLANs the AP_VLAN way and its own separation never
+started.
+
+With VLAN offload, create a VLAN's interface (vlan_file, or the
+wildcard's) as an 802.1Q interface on the BSS interface, bridged as
+before; bind a STA with NL80211_ATTR_STA_VLAN naming the BSS interface
+and its VLAN in NL80211_ATTR_VLAN_ID; and install a VLAN's group key on
+the BSS interface with its VLAN ID.
+
+Assisted-by: LLM
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+--- a/src/ap/vlan_init.c
++++ b/src/ap/vlan_init.c
+@@ -19,6 +19,44 @@
+ #include "vlan_util.h"
+ 
+ 
++/*
++ * A driver that offloads VLANs keeps every STA on the BSS interface and
++ * exchanges a VLAN's frames 802.1Q-tagged on it, so the VLAN's interface is
++ * a VLAN device on the BSS interface instead of an AP_VLAN interface.
++ */
++static int vlan_offloaded(struct hostapd_data *hapd)
++{
++	return !!(hapd->iface->drv_flags & WPA_DRIVER_FLAGS_VLAN_OFFLOAD);
++}
++
++
++static int vlan_if_create(struct hostapd_data *hapd, struct hostapd_vlan *vlan)
++{
++	if (!vlan_offloaded(hapd))
++		return hostapd_vlan_if_add(hapd, vlan->ifname);
++#ifdef CONFIG_FULL_DYNAMIC_VLAN
++	return vlan_add(hapd->conf->iface, vlan->vlan_id, vlan->ifname) < 0 ?
++		-1 : 0;
++#else /* CONFIG_FULL_DYNAMIC_VLAN */
++	wpa_printf(MSG_ERROR, "VLAN: %s needs CONFIG_FULL_DYNAMIC_VLAN",
++		   vlan->ifname);
++	return -1;
++#endif /* CONFIG_FULL_DYNAMIC_VLAN */
++}
++
++
++static int vlan_if_destroy(struct hostapd_data *hapd, const char *ifname)
++{
++	if (!vlan_offloaded(hapd))
++		return hostapd_vlan_if_remove(hapd, ifname);
++#ifdef CONFIG_FULL_DYNAMIC_VLAN
++	return vlan_rem(ifname);
++#else /* CONFIG_FULL_DYNAMIC_VLAN */
++	return -1;
++#endif /* CONFIG_FULL_DYNAMIC_VLAN */
++}
++
++
+ static int vlan_if_add(struct hostapd_data *hapd, struct hostapd_vlan *vlan,
+ 		       int existsok)
+ {
+@@ -37,7 +75,7 @@
+ #endif /* CONFIG_WEP */
+ 
+ 	if (!iface_exists(vlan->ifname))
+-		ret = hostapd_vlan_if_add(hapd, vlan->ifname);
++		ret = vlan_if_create(hapd, vlan);
+ 	else if (!existsok)
+ 		return -1;
+ 	else
+@@ -60,7 +98,7 @@
+ 		wpa_printf(MSG_ERROR, "WPA deinit of %s failed", vlan->ifname);
+ 
+ 	/* group state machine setup failed */
+-	if (hostapd_vlan_if_remove(hapd, vlan->ifname))
++	if (vlan_if_destroy(hapd, vlan->ifname))
+ 		wpa_printf(MSG_ERROR, "Removal of %s failed", vlan->ifname);
+ 
+ 	return ret;
+@@ -77,7 +115,7 @@
+ 			   "WPA deinitialization for VLAN %d failed (%d)",
+ 			   vlan->vlan_id, ret);
+ 
+-	return hostapd_vlan_if_remove(hapd, vlan->ifname);
++	return vlan_if_destroy(hapd, vlan->ifname);
+ }
+ 
+ 
+--- a/src/ap/sta_info.c
++++ b/src/ap/sta_info.c
+@@ -1578,7 +1578,12 @@
+ 				  sta->vlan_id) < 0)
+ 		wpa_printf(MSG_INFO, "Failed to update VLAN-ID for WPA");
+ 
+-	ret = hostapd_drv_set_sta_vlan(iface, hapd, sta->addr, sta->vlan_id,
++	/* With VLAN offload the STA stays on the BSS interface; the driver
++	 * takes its VLAN from the VLAN ID instead. */
++	ret = hostapd_drv_set_sta_vlan((hapd->iface->drv_flags &
++					WPA_DRIVER_FLAGS_VLAN_OFFLOAD) ?
++				       hapd->conf->iface : iface,
++				       hapd, sta->addr, sta->vlan_id,
+ 				       mld_link_id);
+ 	if (ret < 0) {
+ 		hostapd_logger(vlan_bss, sta->addr, HOSTAPD_MODULE_IEEE80211,
+--- a/src/ap/wpa_auth_glue.c
++++ b/src/ap/wpa_auth_glue.c
+@@ -616,15 +616,14 @@
+ 			link_bss = hapd;
+ 	}
+ #endif /* CONFIG_IEEE80211BE */
+-	if (vlan_id > 0) {
++	/* With VLAN offload a VLAN's group key goes to the BSS interface with
++	 * its VLAN ID; its VLAN interface is not a wireless one. */
++	if (vlan_id > 0 &&
++	    !(hapd->iface->drv_flags & WPA_DRIVER_FLAGS_VLAN_OFFLOAD)) {
+ 		ifname = hostapd_get_vlan_id_ifname(link_bss->conf->vlan,
+ 						    vlan_id);
+-		if (!ifname) {
+-			if (!(hapd->iface->drv_flags &
+-			      WPA_DRIVER_FLAGS_VLAN_OFFLOAD))
+-				return -1;
+-			ifname = hapd->conf->iface;
+-		}
++		if (!ifname)
++			return -1;
+ 	}
+ 
+ #ifdef CONFIG_TESTING_OPTIONS
