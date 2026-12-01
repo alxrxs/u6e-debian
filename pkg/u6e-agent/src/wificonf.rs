@@ -199,13 +199,16 @@ pub fn parse(band: Band, text: &str) -> Result<Conf, String> {
 /// What keeps a configuration from making root (hostapd, u6e-wifi's render)
 /// touch anything but hostapd's own files: the control sockets and their
 /// group are fixed, a VLAN file is its BSS's, a bridge and FT's interface
-/// are a client VLAN's, and any other path lies in [`FILES`].
+/// are a client VLAN's, an OWE transition partner is another of the AP's
+/// BSSs, and any other path lies in [`FILES`].
 fn allowed(bss: &str, k: &str, v: &str) -> bool {
     match k {
         "ctrl_interface" => v == CTRL_INTERFACE,
         "ctrl_interface_group" => v == CTRL_GROUP,
         "vlan_file" => v == format!("{FILES}{bss}.vlan"),
         "bridge" | "ft_iface" => v.strip_prefix("br").is_some_and(digits),
+        "default_vlanid" => digits(v),
+        "owe_transition_ifname" => v != bss && bss_iface(v),
         "bssid" => placeholder(v) || mac::parse(v).is_some(),
         // Names a database hostapd writes, in a form of its own.
         "eap_sim_db" => false,
@@ -216,6 +219,12 @@ fn allowed(bss: &str, k: &str, v: &str) -> bool {
 
 fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A BSS interface of the AP: a radio's own, or its further BSS `-<n>`.
+fn bss_iface(v: &str) -> bool {
+    let (radio, n) = v.split_once('-').map_or((v, None), |(r, n)| (r, Some(n)));
+    BANDS.iter().any(|&b| iface(b) == radio) && n.is_none_or(digits)
 }
 
 /// u6e-wifi's BSSID placeholders: `@LA<n>@`, `@MB<n>@`.
@@ -643,6 +652,13 @@ pub mod tests {
         assert!(refused("ft_iface=", "ft_iface=lan").contains("not allowed"));
         assert!(refused("bssid=", "bssid=@LA1;reboot@").contains("not allowed"));
         assert!(refused("ssid=", "eap_sim_db=unix:/tmp/sim").contains("not allowed"));
+        assert!(refused("ssid=", "default_vlanid=42 x").contains("not allowed"));
+        for partner in ["wlan5-1", "eth0", "wlan5-x", "wlan7"] {
+            let line = format!("owe_transition_ifname={partner}");
+            assert!(
+                refused("bss=wlan5-1", &format!("bss=wlan5-1\n{line}")).contains("not allowed")
+            );
+        }
         assert_eq!(
             refused("interface=", "interface=wlan6"),
             "line 1: the interface must be wlan5, first"
@@ -670,6 +686,18 @@ pub mod tests {
         // A value with a slash that is no path, and a path in hostapd's own
         // directory, pass.
         assert!(parse(Band::B5, &edit(WLAN5, "ssid=", "ssid=home/guest")).is_ok());
+        // An OWE pair of BSSs, each naming the other, in the SSID's VLAN.
+        let owe = edit(
+            WLAN5,
+            "bss=wlan5-1",
+            "bss=wlan5-1\ndefault_vlanid=42\nowe_transition_ifname=wlan5-2",
+        );
+        let owe = edit(
+            &owe,
+            "bss=wlan5-2",
+            "bss=wlan5-2\ndefault_vlanid=42\nowe_transition_ifname=wlan5-1",
+        );
+        assert!(parse(Band::B5, &owe).is_ok());
         assert!(
             parse(
                 Band::B5,
