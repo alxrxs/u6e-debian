@@ -149,6 +149,7 @@ impl Commands {
             // The link's session carries a sync out, with the shaper (`limits`).
             CommandKind::SyncLimits { .. } => Err("rate limits are the link's to sync".into()),
             CommandKind::SpeedTest { .. } => Err("speed tests are the link's to run".into()),
+            CommandKind::Measure { .. } => Err("this agent takes no measurements".into()),
             CommandKind::Steer {
                 mac,
                 target_bssid,

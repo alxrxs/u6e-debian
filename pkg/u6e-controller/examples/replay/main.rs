@@ -928,7 +928,8 @@ impl World {
             CommandKind::Kick { mac }
             | CommandKind::Block { mac }
             | CommandKind::Unblock { mac }
-            | CommandKind::Steer { mac, .. } => *mac,
+            | CommandKind::Steer { mac, .. }
+            | CommandKind::Measure { mac, .. } => *mac,
             // The list the AP's deny lists are made to hold: whoever is on
             // it and here goes.
             CommandKind::SyncBlocks { macs } => {
@@ -997,6 +998,7 @@ impl World {
             | CommandKind::SyncLimits { .. }
             | CommandKind::SpeedTest { .. } => unreachable!("answered above"),
             _ if here.is_none() => Some((false, "not associated here".into())),
+            CommandKind::Measure { .. } => Some((false, "this agent takes no measurements".into())),
             CommandKind::Kick { .. } if mac[5] == SILENT => None,
             CommandKind::Kick { .. } => {
                 let (i, bss) = here?;

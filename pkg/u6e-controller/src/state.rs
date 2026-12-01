@@ -287,6 +287,7 @@ pub fn action_name(kind: &CommandKind) -> &'static str {
         CommandKind::TxPower { .. } => "power",
         CommandKind::SyncLimits { .. } => "limits",
         CommandKind::SpeedTest { .. } => "speedtest",
+        CommandKind::Measure { .. } => "measure",
     }
 }
 

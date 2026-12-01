@@ -516,6 +516,9 @@ pub enum EventKind {
         status: u8,
         target: Option<[u8; 6]>,
     },
+    /// A client's report of the measurement a [`CommandKind::Measure`]
+    /// asked of it, or that none came.
+    Measured(Measurement),
 }
 
 /// An address the client guards admit for a MAC: one its DHCP server
@@ -723,6 +726,128 @@ pub enum CommandKind {
         secs: u8,
         max_bytes: u64,
     },
+    /// Ask the client what it measures of its radio (802.11k), on the BSS
+    /// it is on. Answered once hostapd sent the request, which it does only
+    /// to a client whose RM Enabled Capabilities advertise that
+    /// measurement; the client's report follows as an
+    /// [`EventKind::Measured`] of the command's id.
+    Measure {
+        mac: [u8; 6],
+        measure: Measure,
+    },
+}
+
+/// What a [`CommandKind::Measure`] asks of a client.
+///
+/// On the wire: a change to it bumps [`crate::PROTOCOL`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Measure {
+    /// A Beacon Request: every BSS the client hears, on every channel of
+    /// the three bands, measured as the mode says.
+    Beacon(BeaconMode),
+    /// A Link Measurement Request: how the client hears the AP, and the
+    /// power it answers with.
+    Link,
+}
+
+/// How a client measures the BSSs it hears (IEEE 802.11-2020, 9.4.2.20.7).
+///
+/// On the wire: a change to it bumps [`crate::PROTOCOL`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BeaconMode {
+    /// It listens for beacons on each channel.
+    Passive,
+    /// It sends probe requests on each channel and takes the responses.
+    Active,
+    /// It reports what it holds from its earlier scans, measuring nothing.
+    Table,
+}
+
+/// The most BSSs a beacon report carries; the client's others are counted.
+pub const HEARD_MAX: usize = 64;
+
+/// A client's answer to a [`CommandKind::Measure`].
+///
+/// On the wire: a change to it bumps [`crate::PROTOCOL`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Measurement {
+    /// The command that asked for it.
+    pub id: u64,
+    pub mac: [u8; 6],
+    pub bss: u16,
+    pub report: MeasureReport,
+}
+
+/// On the wire: a change to it bumps [`crate::PROTOCOL`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MeasureReport {
+    Beacon(BeaconReport),
+    Link(LinkReport),
+    /// No report came in the agent's wait.
+    NoAnswer,
+}
+
+/// What a client reported of a Beacon Request: one Measurement Report
+/// element per BSS it heard, which may come in several frames.
+///
+/// On the wire: a change to it bumps [`crate::PROTOCOL`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeaconReport {
+    pub mode: BeaconMode,
+    /// At most [`HEARD_MAX`], in the order the client sent them.
+    pub heard: Vec<HeardBss>,
+    /// The reports past [`HEARD_MAX`], and those that could not be read.
+    pub more: u16,
+    pub unreadable: u16,
+    /// The Measurement Report Mode bits (late 1, incapable 2, refused 4)
+    /// of the elements in which the client declined, together.
+    pub declined: u8,
+    /// The client marked its last report (Last Beacon Report Indication);
+    /// otherwise the agent's wait ended first.
+    pub last: bool,
+}
+
+/// One BSS a client heard (IEEE 802.11-2020, 9.4.2.21.7).
+///
+/// On the wire: a change to it bumps [`crate::PROTOCOL`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeardBss {
+    pub bssid: [u8; 6],
+    pub op_class: u8,
+    pub channel: u8,
+    /// Its beacon's or probe response's RCPI and RSNI ([`rcpi_dbm`],
+    /// [`rsni_db`]).
+    pub rcpi: u8,
+    pub rsni: u8,
+    /// Its SSID, cleaned, when the client reported it.
+    pub ssid: Option<String>,
+}
+
+/// What a client reported of a Link Measurement Request (IEEE
+/// 802.11-2020, 9.6.6.5).
+///
+/// On the wire: a change to it bumps [`crate::PROTOCOL`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkReport {
+    /// The power it sent the report with, and its link margin, from its TPC
+    /// Report element.
+    pub tx_power_dbm: i8,
+    pub link_margin_db: i8,
+    /// How it received the request ([`rcpi_dbm`], [`rsni_db`]).
+    pub rcpi: u8,
+    pub rsni: u8,
+}
+
+/// The power an RCPI stands for, in dBm: 0 to 220 are −110 to 0 dBm in
+/// half dB steps; the rest are reserved or "not measured".
+pub fn rcpi_dbm(rcpi: u8) -> Option<f32> {
+    (rcpi <= 220).then(|| f32::from(rcpi) / 2.0 - 110.0)
+}
+
+/// The signal to noise and interference ratio an RSNI stands for, in dB: 0
+/// to 254 are −10 to 117 dB in half dB steps; 255 is "not measured".
+pub fn rsni_db(rsni: u8) -> Option<f32> {
+    (rsni != 255).then(|| f32::from(rsni) / 2.0 - 10.0)
 }
 
 /// What the agent measured of a speed test.

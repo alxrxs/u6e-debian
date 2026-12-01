@@ -24,13 +24,14 @@ use crate::PROTOCOL;
 use crate::config::{config_sha256, payload};
 use crate::mac::hex;
 use crate::msg::{
-    AgentMsg, Band, Binding, Bss, CaptureChunk, CaptureFilter, CaptureMechanism, CaptureRequest,
-    CaptureState, ClientFlows, Command, CommandKind, CommandResult, ConfigApplied, CpuUse, CtlMsg,
-    Event, EventKind, FieldDelta, FilterProto, Flow, Flows, Guard, GuardConfig, Hello, Limit,
-    LimitState, LimitStatus, LimitTarget, MdnsAddr, MdnsDevice, MdnsKey, MdnsOffer, MdnsQuery,
-    Mechanism, PowerLimit, Radio, RadioApplied, RadioConfig, Rate, RateMode, RecDelta, Services,
-    SignedConfig, Snapshot, SnapshotDelta, SpectrumFrame, SpeedTestReport, Station, StationAuth,
-    StationCaps, Temp, Violation, Withdrawn,
+    AgentMsg, Band, BeaconMode, BeaconReport, Binding, Bss, CaptureChunk, CaptureFilter,
+    CaptureMechanism, CaptureRequest, CaptureState, ClientFlows, Command, CommandKind,
+    CommandResult, ConfigApplied, CpuUse, CtlMsg, Event, EventKind, FieldDelta, FilterProto, Flow,
+    Flows, Guard, GuardConfig, HeardBss, Hello, Limit, LimitState, LimitStatus, LimitTarget,
+    LinkReport, MdnsAddr, MdnsDevice, MdnsKey, MdnsOffer, MdnsQuery, Measure, MeasureReport,
+    Measurement, Mechanism, PowerLimit, Radio, RadioApplied, RadioConfig, Rate, RateMode, RecDelta,
+    Services, SignedConfig, Snapshot, SnapshotDelta, SpectrumFrame, SpeedTestReport, Station,
+    StationAuth, StationCaps, Temp, Violation, Withdrawn,
 };
 
 const HOW: &str = "bump u6e_proto::PROTOCOL (pkg/u6e-proto/src/version.rs) and write the \
@@ -276,7 +277,7 @@ fn samples() -> Samples {
     };
     let mac = [0x02, 0, 0, 0, 0, 1];
     let phy = || "phy1".to_owned();
-    let events = [
+    let mut events = vec![
         ("Assoc", EventKind::Assoc { mac, bss: 300 }),
         ("Disassoc", EventKind::Disassoc { mac, bss: 300 }),
         ("EapStart", EventKind::EapStart { mac, bss: 300 }),
@@ -341,6 +342,45 @@ fn samples() -> Samples {
             },
         ),
     ];
+    let measured = |report| {
+        EventKind::Measured(Measurement {
+            id: 1 << 42,
+            mac,
+            bss: 300,
+            report,
+        })
+    };
+    for (name, mode, ssid) in [
+        ("MeasuredBeaconPassive", BeaconMode::Passive, None),
+        ("MeasuredBeaconActive", BeaconMode::Active, Some("ssid-a")),
+        ("MeasuredBeaconTable", BeaconMode::Table, Some("")),
+    ] {
+        let heard = HeardBss {
+            bssid: [0x02, 0, 0, 0, 0x30, 0xff],
+            op_class: 200,
+            channel: 201,
+            rcpi: 202,
+            rsni: 255,
+            ssid: ssid.map(str::to_owned),
+        };
+        let report = BeaconReport {
+            mode,
+            heard: vec![heard.clone(), heard],
+            more: 300,
+            unreadable: 301,
+            declined: 200,
+            last: true,
+        };
+        events.push((name, measured(MeasureReport::Beacon(report))));
+    }
+    let link = LinkReport {
+        tx_power_dbm: -100,
+        link_margin_db: -101,
+        rcpi: 200,
+        rsni: 201,
+    };
+    events.push(("MeasuredLink", measured(MeasureReport::Link(link))));
+    events.push(("MeasuredNoAnswer", measured(MeasureReport::NoAnswer)));
     let mut agent = vec![
         (
             "Hello",
@@ -522,6 +562,34 @@ fn samples() -> Samples {
             CommandKind::SpeedTest {
                 secs: 200,
                 max_bytes: (1 << 33) + 5,
+            },
+        ),
+        (
+            "MeasureBeaconPassive",
+            CommandKind::Measure {
+                mac,
+                measure: Measure::Beacon(BeaconMode::Passive),
+            },
+        ),
+        (
+            "MeasureBeaconActive",
+            CommandKind::Measure {
+                mac,
+                measure: Measure::Beacon(BeaconMode::Active),
+            },
+        ),
+        (
+            "MeasureBeaconTable",
+            CommandKind::Measure {
+                mac,
+                measure: Measure::Beacon(BeaconMode::Table),
+            },
+        ),
+        (
+            "MeasureLink",
+            CommandKind::Measure {
+                mac,
+                measure: Measure::Link,
             },
         ),
     ];
@@ -725,6 +793,7 @@ fn every_variant_has_an_instance() {
     let mut guards = Vec::new();
     let (mut targets, mut statuses, mut captures) = (Vec::new(), Vec::new(), Vec::new());
     let (mut keys, mut withdrawals) = (Vec::new(), Vec::new());
+    let (mut beacon_modes, mut reports) = (Vec::new(), Vec::new());
     for m in &agent {
         match m {
             AgentMsg::Services(s) => {
@@ -737,8 +806,15 @@ fn every_variant_has_an_instance() {
             }
             AgentMsg::Capture(c) => captures.extend(c.mechanism),
             AgentMsg::Event(e) => {
-                if let EventKind::GuardViolation(v) = &e.kind {
-                    guards.push(v.guard);
+                match &e.kind {
+                    EventKind::GuardViolation(v) => guards.push(v.guard),
+                    EventKind::Measured(m) => {
+                        if let MeasureReport::Beacon(b) = &m.report {
+                            beacon_modes.push(b.mode);
+                        }
+                        reports.push(m.report.clone());
+                    }
+                    _ => {}
                 }
                 events.push(e.kind.clone());
             }
@@ -768,6 +844,16 @@ fn every_variant_has_an_instance() {
     assert_every_variant("RateMode", &modes);
     assert_every_variant("IpAddr", &addrs);
     assert_every_variant("CommandKind", &commands);
+    let measures: Vec<Measure> = commands
+        .iter()
+        .filter_map(|c| match c {
+            CommandKind::Measure { measure, .. } => Some(*measure),
+            _ => None,
+        })
+        .collect();
+    assert_every_variant("Measure", &measures);
+    assert_every_variant("BeaconMode", &beacon_modes);
+    assert_every_variant("MeasureReport", &reports);
     assert_every_variant("Mechanism", &mechanisms);
     assert_every_variant("Guard", &guards);
     let protos: Vec<FilterProto> = ctl
