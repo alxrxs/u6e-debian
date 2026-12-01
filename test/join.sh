@@ -1,25 +1,27 @@
 #!/bin/bash
 # Join one of the site's SSIDs from the test client as its kind requires (sae:
-# FT-SAE/SAE, ent: FT-EAP/EAP-SHA256 with wifi_test_eap's account, psk-mab:
-# WPA2-PSK, owe: OWE), get an address, ping the gateway 20 times, and report
-# what the supplicant saw. PMF kinds enforce beacon protection, so a beacon that fails
+# FT-SAE/SAE, with SAE-PK required for an sae-pk SSID; ent: FT-EAP/EAP-SHA256
+# with wifi_test_eap's account; psk-mab: WPA2-PSK; owe: OWE), get an address,
+# ping the gateway 20 times, and report what the supplicant saw. PMF kinds enforce beacon protection, so a beacon that fails
 # its MIC shows as a disconnect.
 #   test/join.sh "<SSID>" [<BSSID>]
 # KEYS=1 also prints the BIGTK (key ID and key), for test/bip-verify.py.
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
 ssid=${1:?SSID} bssid=${2:-}
-kind=
+kind='' opts=''
 for e in "${WIFI_SSIDS[@]}"; do
-	IFS='|' read -r name k _ <<<"$e"
-	[ "$name" = "$ssid" ] && kind=$k
+	IFS='|' read -r name k _ _ o <<<"$e"
+	[ "$name" = "$ssid" ] && kind=$k opts=$o
 done
 [ -n "$kind" ] || { echo "$ssid is not in WIFI_SSIDS" >&2; exit 2; }
 {
 	printf 'ctrl_interface=/run/wpa_supplicant\ncountry=%s\nsae_pwe=1\nnetwork={\n\tssid="%s"\n' "$WIFI_COUNTRY" "$ssid"
 	[ -z "$bssid" ] || printf '\tbssid=%s\n' "$bssid"
 	case $kind in
-	sae) printf '\tkey_mgmt=FT-SAE SAE\n\tieee80211w=2\n\tbeacon_prot=1\n\tsae_password="%s"\n' "$(wifi_psk "$ssid")" ;;
+	sae)
+		printf '\tkey_mgmt=FT-SAE SAE\n\tieee80211w=2\n\tbeacon_prot=1\n\tsae_password="%s"\n' "$(wifi_psk "$ssid")"
+		case " $opts " in *" sae-pk "*) printf '\tsae_pk=1\n' ;; esac ;;
 	ent)
 		{ read -r id; read -r pw; } < <(wifi_test_eap)
 		printf '\tkey_mgmt=FT-EAP WPA-EAP-SHA256\n\tieee80211w=2\n\tbeacon_prot=1\n\teap=PEAP\n\tphase2="auth=MSCHAPV2"\n'

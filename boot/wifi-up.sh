@@ -1,7 +1,8 @@
 #!/bin/bash
 # Start the site's SSIDs (WIFI_SSIDS in site.conf) on the radios of the AP
 # running our image, each a line name|kind|bands|VLAN[|options]:
-#   sae      WPA3-Personal with FT
+#   sae      WPA3-Personal with FT; option sae-pk: SAE-PK, the AP proves its
+#            key to clients
 #   ent      WPA3-Enterprise with FT, authenticated over RadSec (RADIUS over
 #            TLS, RFC 6614) to the site's RADIUS server
 #   psk-mab  WPA2-Personal plus RADIUS MAC authentication, for clients that can
@@ -156,6 +157,7 @@ has() { case " $1 " in *" $2 "*) ;; *) return 1 ;; esac; }
 # transition mode, given its OWE BSS's interface, and an owe BSS given the
 # open one's is the hidden OWE BSS beside it.
 kind() { # <name> <kind> <VLAN> <iface> <options> [<transition iface>]
+	local pk='' td=0x01
 	if [ "$2" = owe ] && [ -n "${6:-}" ]; then
 		echo "ssid=owe-$(mdid "$1")"
 	else
@@ -169,14 +171,20 @@ kind() { # <name> <kind> <VLAN> <iface> <options> [<transition iface>]
 		# GCMP-256 and SAE groups 20/21 next to SAE/CCMP: clients that support
 		# it use it, the rest keep SAE; group traffic stays CCMP-128 and
 		# BIP-CMAC-128, which every client supports. Hash-to-element only
-		# (sae_pwe=1): 6 GHz admits no hunting-and-pecking. The password puts
-		# every client in the SSID's VLAN, tagged like a RADIUS-assigned one.
+		# (sae_pwe=1): 6 GHz admits no hunting-and-pecking, and SAE-PK needs
+		# it. The password puts every client in the SSID's VLAN, tagged like a
+		# RADIUS-assigned one. With sae-pk the AP proves the key whose
+		# fingerprint the password carries, and tells clients to take this
+		# SSID with SAE-PK only (transition disable bit 1).
+		if has "$5" sae-pk; then
+			pk="|pk=$(wifi_sae_pk "$1")" td=0x03
+		fi
 		cat <<SAE
-sae_password=$(wifi_psk "$1")|vlanid=$3
+sae_password=$(wifi_psk "$1")|vlanid=$3$pk
 vlan_file=/run/hostapd-u6e/$4.vlan
 ft_iface=br$3
 mobility_domain=$(mdid "$1")
-transition_disable=0x01
+transition_disable=$td
 wpa_key_mgmt=SAE SAE-EXT-KEY FT-SAE FT-SAE-EXT-KEY
 sae_groups=19 20 21
 sae_pwe=1
@@ -315,7 +323,7 @@ radio_conf() { # <band>
 		[ "$1:$kind" != 6:psk-mab ] || { echo "$name: 6 GHz admits only WPA3" >&2; exit 1; }
 		for o in $opts; do
 			case $kind:$o in
-			owe:transition) ;;
+			sae:sae-pk | owe:transition) ;;
 			*) echo "$name: no option $o for kind $kind" >&2; exit 1 ;;
 			esac
 		done

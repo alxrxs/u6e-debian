@@ -80,12 +80,13 @@ WIFI_SSIDS=(
 | `kind` | `sae` (WPA3-Personal), `ent` (WPA3-Enterprise over RadSec), `psk-mab` (WPA2-Personal plus RADIUS MAC authentication) or `owe` (Enhanced Open) |
 | `bands` | Any of `24`, `5` and `6`. 6 GHz admits only WPA3 and OWE, so `psk-mab` cannot use it. |
 | `VLAN` | The SSID's default VLAN. A `sae` or `owe` client always lands here; RADIUS assigns `ent` and `psk-mab` clients to one of `WIFI_VLANS`. |
-| `options` | Optional, space-separated; each is off unless named. `transition` on an `owe` SSID (see below). Any other option is refused. |
+| `options` | Optional, space-separated; each is off unless named. `sae-pk` on a `sae` SSID, `transition` on an `owe` SSID (see below). Any other option is refused. |
 
 The first SSID on a radio uses the radio's own interface (`wlan5`); each further one gets a BSS of its own (`wlan5-1`, `wlan5-2`, …). An `owe` SSID with `transition` takes two BSSs on 2.4 and 5 GHz.
 
 | Option | Kind | What it does |
 |---|---|---|
+| `sae-pk` | `sae` | SAE-PK: the access point proves it holds the key whose fingerprint the password carries. `wifi_psk` prints the SAE-PK password and `wifi_sae_pk` its key; see [SAE-PK keys](#sae-pk-keys). |
 | `transition` | `owe` | OWE transition mode: on 2.4 and 5 GHz, a visible open BSS for clients without OWE beside a hidden OWE BSS (SSID `owe-<4 hex digits>`, from the name). 6 GHz runs the OWE BSS alone. |
 
 Both BSSs of transition mode put their clients in the SSID's VLAN, but with the NSS offload a client of the open BSS passes no data; see [VLANs and the NSS offload](vlans-and-offload.md#what-it-means-for-the-rest-of-the-system). [Wi-Fi](wifi.md#options) describes each option.
@@ -94,9 +95,20 @@ Both BSSs of transition mode put their clients in the SSID's VLAN, but with the 
 WIFI_SSIDS=(
 	"example-enterprise|ent|5 6|20"
 	"example-open|owe|24 5 6|20|transition"
-	"example|sae|24 5 6|20"
+	"example|sae|24 5 6|20|sae-pk"
 )
 ```
+
+### SAE-PK keys
+
+An `sae-pk` SSID needs an SAE-PK password and the key pair it is derived from. hostapd's `sae_pk_gen` makes the password from a P-256 key and the SSID; the hostapd package installs it as `/usr/libexec/hostapd/sae_pk_gen`:
+
+```sh
+openssl ecparam -name prime256v1 -genkey -noout -outform der -out example.der
+/usr/libexec/hostapd/sae_pk_gen example.der 3 example
+```
+
+The second argument is `Sec`, how hard a key with the same fingerprint is to find: `3` takes seconds to generate, `5` far longer. The tool prints a line `sae_password=<password>|pk=<m>:<key>` and, in comments, longer forms of the same password. Have `wifi_psk` print the password and `wifi_sae_pk` print everything after `pk=`; both are secrets, and the key is bound to the SSID's name, so a renamed SSID needs a new one. Clients type the password as it is, hyphens included.
 
 ### Radio lines
 
@@ -123,7 +135,8 @@ Secrets are shell functions that print the secret on standard output. The build 
 | Function | Prints | Used for |
 |---|---|---|
 | `stock_password` | The stock firmware's SSH password | The boot tooling's login to stock |
-| `wifi_psk <SSID>` | The passphrase of one SSID | `sae` and `psk-mab` SSIDs |
+| `wifi_psk <SSID>` | The passphrase of one SSID | `sae` and `psk-mab` SSIDs; for an `sae-pk` SSID, its SAE-PK password |
+| `wifi_sae_pk <SSID>` | `<m>:<base64 key>`, as `sae_pk_gen` prints it after `pk=` | The access point's SAE-PK key, for `sae-pk` SSIDs only |
 | `wifi_ft_key` | 64 hex digits | The key the radios exchange 802.11r roaming keys with |
 | `radsec_ca` | PEM | The CA the RADIUS server's certificate must chain to |
 | `radsec_cert` | PEM | This access point's RadSec client certificate |
@@ -209,7 +222,7 @@ The tools in `test/` drive a separate Linux machine with a Wi-Fi card. See [Test
 | `TEST_CLIENT` | `user@192.0.2.50` | SSH target of the test client. Its host key must be in your known_hosts. |
 | `TEST_NETNS` | `wifi` | The network namespace the card lives in. |
 | `TEST_IFACE` | `wlan0` | The card's interface. |
-| `TEST_SUPPLICANT` | `/usr/sbin/wpa_supplicant` | Its wpa_supplicant, 2.11 or newer. |
+| `TEST_SUPPLICANT` | `/usr/sbin/wpa_supplicant` | Its wpa_supplicant, 2.11 or newer; built with `CONFIG_SAE_PK` to check an `sae-pk` SSID's key. |
 | `wifi_test_eap`, `wifi_eap_ca` | functions | The RADIUS test account and the EAP server's CA, for joining `ent` SSIDs. |
 
 ## Experimental settings

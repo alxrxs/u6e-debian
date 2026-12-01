@@ -15,7 +15,7 @@ The tools in `test/` drive a separate Linux machine with a Wi-Fi card (the test 
 | `test/bip-verify.py <pcap> <BSSID> <key>` | Checks the beacon protection signature (BIP-CMAC-128, IEEE 802.11-2024 §12.5.3) of every beacon of a BSS in a capture. |
 | `U6E_AP=<ap> test/oce-retry.sh <interface> [<count>]` | Counts how many times a radio sends an unacknowledged probe response and action frame (OCE allows at most 3 retries of a probe response). |
 
-`join.sh` uses FT-SAE or SAE for `sae` networks, FT-EAP or EAP-SHA256 with the test account for `ent`, WPA2-PSK for `psk-mab`, and OWE for `owe`. With protected management frames, beacon protection is enforced, so a beacon that fails its check shows as a disconnect.
+`join.sh` uses FT-SAE or SAE for `sae` networks (requiring SAE-PK for an `sae-pk` one), FT-EAP or EAP-SHA256 with the test account for `ent`, WPA2-PSK for `psk-mab`, and OWE for `owe`. Checking an AP's SAE-PK key takes a wpa_supplicant built with `CONFIG_SAE_PK`; one without it accepts `sae_pk=1` and joins without checking. With protected management frames, beacon protection is enforced, so a beacon that fails its check shows as a disconnect.
 
 `oce-retry.sh` sends `<count>` (default 200) of each frame to an absent station with `test/mgmtsend.c` (built for the access point and copied there), and reads the firmware's over-the-air attempt counter around them, minus the background rate over the same time.
 

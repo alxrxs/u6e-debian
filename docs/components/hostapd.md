@@ -14,6 +14,7 @@ The hostapd package the images run: a pinned upstream development snapshot, buil
 | Build profile | `pkg.wpa.nogui noudeb nodoc`, `nocheck`, without hostapd's testing options |
 | Extra features | `pkg/hostapd/hostapd.config`: RADIUS over TLS, proxy ARP, `prune_roamed_sta`, PASN, DPP 3, EAP-TEAP, PMKSA privacy, taxonomy, encrypted association, 802.11be, NAN USD, SQLite, epoll, syslog debug, robust AV |
 | Features of Debian's configuration | OWE, SAE-PK, Hotspot 2.0 and Interworking, among others |
+| SAE-PK key tool | `sae_pk_gen`, which the package installs as `/usr/libexec/hostapd/sae_pk_gen`; see [Configuration](../configuration.md#sae-pk-keys) |
 
 A few of Debian's patches are dropped because upstream fixed them differently or because they only concern `wpa_supplicant` units this package does not ship.
 
