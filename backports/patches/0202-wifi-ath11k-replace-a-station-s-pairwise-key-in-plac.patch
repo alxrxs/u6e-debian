@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 2 Dec 2026 01:07:34 +0200
+Subject: [PATCH] wifi: ath11k: replace a station's pairwise key in place
+
+ath11k cannot rekey a station's pairwise key: mac80211 removes the old
+key and installs the new one, and from then on nothing the access point
+sends the station can be decrypted there, until the station reconnects.
+The firmware holds one pairwise key per station and transmits under the
+last one installed; once the key has been deleted, installing the new
+one does not bring the station's traffic back. Installing a key over the
+one in use does: the firmware switches to it with no window without a
+key.
+
+So leave a pairwise key mac80211 removes in the firmware until mac80211
+is done with the station's keys: a wiphy work deletes it, after the key
+operation that removed it, unless a new key for the station was
+installed over it in between. Advertise
+NL80211_EXT_FEATURE_CAN_REPLACE_PTK0, which hostapd and wpa_supplicant
+read as a safe PTK0 rekey. Frames decrypted with the old key in that
+window reach mac80211 with their PN already checked by the REO.
+
+For the rekey, mac80211 also ends the station's block-ack agreements on
+both sides, but with protected management frames the DELBAs go out
+under the replaced key and are dropped, so neither side learns of the
+other's teardown. A Linux station ends its receive agreements that way,
+the firmware keeps aggregating to it, and its downlink falls from 75 to
+2 Mbit/s for as long as it stays associated. After an in-place rekey,
+restart the firmware's agreements with the station: a DELBA and an
+ADDBA for each data TID, sent by the firmware under the new key.
+
+Extended Key ID needs two pairwise keys per station and a switch of the
+transmit key, and the firmware offers neither: a second pairwise key at
+index 1 becomes the transmit key as soon as it is installed, and
+WMI_VDEV_INSTALL_KEY_CMDID has no flag to install a key for receive
+only.
+
+Assisted-by: LLM
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+ drivers/net/wireless/ath/ath11k/core.h |   8 ++
+ drivers/net/wireless/ath/ath11k/mac.c  | 111 ++++++++++++++++++++++++-
+ 2 files changed, 118 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/ath11k/core.h
+index 018482e..b5ae995 100644
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -623,6 +623,14 @@ struct ath11k_sta {
+ 
+ 	struct work_struct update_wk;
+ 	struct work_struct set_4addr_wk;
++	/* A pairwise key mac80211 removed, still in the firmware until
++	 * ptk_del_wk runs: a rekey installs the new key over it first.
++	 * Protected by conf_mutex.
++	 */
++	struct wiphy_work ptk_del_wk;
++	bool ptk_del_pending;
++	u8 ptk_del_idx;
++	u8 ptk_del_len;
+ 	struct rate_info txrate;
+ 	u32 peer_nss;
+ 	struct rate_info last_txrate;
+diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
+index ece693e..bb215e7 100644
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -4602,6 +4602,83 @@ static int ath11k_clear_peer_keys(struct ath11k_vif *arvif,
+ 	return first_errno;
+ }
+ 
++/* The firmware holds one pairwise key per station and has no way to replace
++ * it but to install another over it: deleting it first leaves the station's
++ * traffic undecryptable at the station until it reconnects. So a pairwise key
++ * mac80211 removes stays installed until mac80211 is done with the station's
++ * keys (this work runs under the wiphy lock, after the operation that removed
++ * it), and a rekey's new key, installed in between, replaces it in place.
++ */
++static void ath11k_mac_ptk_del_work(struct wiphy *wiphy, struct wiphy_work *work)
++{
++	struct ath11k_sta *arsta = container_of(work, struct ath11k_sta,
++						ptk_del_wk);
++	struct ieee80211_sta *sta = container_of((void *)arsta,
++						 struct ieee80211_sta, drv_priv);
++	struct ath11k_vif *arvif = arsta->arvif;
++	struct ath11k *ar = arvif->ar;
++	struct ieee80211_key_conf key = {
++		.flags = IEEE80211_KEY_FLAG_PAIRWISE,
++	};
++	int ret;
++
++	mutex_lock(&ar->conf_mutex);
++
++	if (!arsta->ptk_del_pending)
++		goto out;
++
++	arsta->ptk_del_pending = false;
++	key.keyidx = arsta->ptk_del_idx;
++	key.keylen = arsta->ptk_del_len;
++
++	ret = ath11k_install_key(arvif, &key, DISABLE_KEY, sta->addr,
++				 WMI_KEY_PAIRWISE);
++	if (!ret)
++		ret = ath11k_dp_peer_rx_pn_replay_config(arvif, sta->addr,
++							 DISABLE_KEY, &key);
++	if (ret)
++		ath11k_warn(ar->ab, "failed to remove pairwise key %d of %pM: %d\n",
++			    key.keyidx, sta->addr, ret);
++
++	spin_lock_bh(&ar->ab->base_lock);
++	arsta->pn_type = HAL_PN_TYPE_NONE;
++	spin_unlock_bh(&ar->ab->base_lock);
++out:
++	mutex_unlock(&ar->conf_mutex);
++}
++
++/* mac80211 ends a station's block-ack agreements for a pairwise rekey, but
++ * with protected management frames its DELBAs go out under the replaced key
++ * and are dropped. A station that ended its receive agreements that way
++ * leaves the firmware aggregating to it under none, and its downlink
++ * collapses. Restart the firmware's agreements under the new key.
++ */
++static void ath11k_mac_restart_tx_ba(struct ath11k_vif *arvif,
++				     struct ieee80211_sta *sta)
++{
++	struct ath11k *ar = arvif->ar;
++	u32 buf_size = sta->deflink.he_cap.has_he ? IEEE80211_MAX_AMPDU_BUF_HE :
++						    IEEE80211_MAX_AMPDU_BUF_HT;
++	int tid, ret = 0;
++
++	lockdep_assert_held(&ar->conf_mutex);
++
++	if (!sta->deflink.ht_cap.ht_supported)
++		return;
++
++	for (tid = 0; tid < IEEE80211_FIRST_TSPEC_TSID && !ret; tid++) {
++		ret = ath11k_wmi_delba_send(ar, arvif->vdev_id, sta->addr, tid,
++					    WLAN_BACK_INITIATOR,
++					    WLAN_REASON_UNSPECIFIED);
++		if (!ret)
++			ret = ath11k_wmi_addba_send(ar, arvif->vdev_id,
++						    sta->addr, tid, buf_size);
++	}
++	if (ret)
++		ath11k_warn(ar->ab, "failed to restart block ack of %pM tid %d: %d\n",
++			    sta->addr, tid - 1, ret);
++}
++
+ static int ath11k_set_group_key(struct ath11k_vif *arvif,
+ 				struct ieee80211_key_conf *key)
+ {
+@@ -4686,7 +4763,7 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	struct ath11k_vif *ap_vlan_arvif = NULL;
+ 	struct ath11k_peer *peer;
+ 	struct ath11k_sta *arsta = NULL;
+-	bool is_ap_with_no_sta, vlan_gtk;
++	bool is_ap_with_no_sta, vlan_gtk, ptk_replace = false;
+ 	const u8 *peer_addr;
+ 	int ret = 0;
+ 	u32 flags = 0;
+@@ -4767,6 +4844,30 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	else
+ 		flags = WMI_KEY_GROUP;
+ 
++	/* A station's pairwise key is removed from the firmware only by
++	 * ath11k_mac_ptk_del_work, unless a new one replaces it first.
++	 */
++	if (flags == WMI_KEY_PAIRWISE && arsta) {
++		if (cmd == DISABLE_KEY) {
++			spin_lock_bh(&ab->base_lock);
++			peer = ath11k_peer_find(ar, arvif->vdev_id, peer_addr);
++			if (peer && peer->keys[key->keyidx] == key) {
++				peer->keys[key->keyidx] = NULL;
++				peer->ucast_keyidx = 0;
++			}
++			spin_unlock_bh(&ab->base_lock);
++			arsta->ptk_del_pending = true;
++			arsta->ptk_del_idx = key->keyidx;
++			arsta->ptk_del_len = key->keylen;
++			wiphy_work_queue(hw->wiphy, &arsta->ptk_del_wk);
++			goto exit;
++		}
++		ptk_replace = arsta->ptk_del_pending &&
++			      arsta->ptk_del_idx == key->keyidx;
++		if (ptk_replace)
++			arsta->ptk_del_pending = false;
++	}
++
+ 	ath11k_dbg(ar->ab, ATH11K_DBG_MAC,
+ 		   "%s for peer %pM on vdev %d flags 0x%X, type = %d, num_sta %d\n",
+ 		   cmd == SET_KEY ? "SET_KEY" : "DEL_KEY", peer_addr, arvif->vdev_id,
+@@ -4988,6 +5089,8 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	}
+ unlock:
+ 	spin_unlock_bh(&ab->base_lock);
++	if (ptk_replace && !ret)
++		ath11k_mac_restart_tx_ba(arvif, sta);
+ exit:
+ 	mutex_unlock(&ar->conf_mutex);
+ 	return ret;
+@@ -10779,6 +10882,8 @@ static int ath11k_mac_op_sta_state(struct ieee80211_hw *hw,
+ 	     new_state == IEEE80211_STA_NOTEXIST)) {
+ 		cancel_work_sync(&arsta->update_wk);
+ 		cancel_work_sync(&arsta->set_4addr_wk);
++		/* the firmware drops the keys with the peer */
++		wiphy_work_cancel(hw->wiphy, &arsta->ptk_del_wk);
+ 	}
+ 
+ 	mutex_lock(&ar->conf_mutex);
+@@ -10791,6 +10896,7 @@ static int ath11k_mac_op_sta_state(struct ieee80211_hw *hw,
+ 		arsta->peer_ps_state = WMI_PEER_PS_STATE_DISABLED;
+ 		INIT_WORK(&arsta->update_wk, ath11k_sta_rc_update_wk);
+ 		INIT_WORK(&arsta->set_4addr_wk, ath11k_sta_set_4addr_wk);
++		wiphy_work_init(&arsta->ptk_del_wk, ath11k_mac_ptk_del_work);
+ 
+ 		ret = ath11k_mac_station_add(ar, vif, sta);
+ 		if (ret)
+@@ -11529,6 +11635,9 @@ static int __ath11k_mac_register(struct ath11k *ar)
+ 
+ 	wiphy_ext_feature_set(ar->hw->wiphy, NL80211_EXT_FEATURE_CQM_RSSI_LIST);
+ 	wiphy_ext_feature_set(ar->hw->wiphy, NL80211_EXT_FEATURE_STA_TX_PWR);
++	/* a rekey replaces a pairwise key in place (ath11k_mac_ptk_del_work) */
++	wiphy_ext_feature_set(ar->hw->wiphy,
++			      NL80211_EXT_FEATURE_CAN_REPLACE_PTK0);
+ 	if (test_bit(WMI_TLV_SERVICE_BSS_COLOR_OFFLOAD,
+ 		     ar->ab->wmi_ab.svc_map)) {
+ 		wiphy_ext_feature_set(ar->hw->wiphy,
