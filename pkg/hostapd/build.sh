@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 REV=5b156e272a0266ca6be0f394192bad42b0ff176c  # hostap main, 2026-10-01
-UP=2.13~git20261001 DEBVER=2.11-2 VER=2:2.13~git20261001-0+u6e26
+UP=2.13~git20261001 DEBVER=2.11-2 VER=2:2.13~git20261001-0+u6e27
 [ ! -e work ] || { echo "work exists; remove it first" >&2; exit 1; }
 mkdir work; mkdir -p out
 git clone -q https://w1.fi/hostap.git work/src
@@ -57,7 +57,9 @@ sed -i '/^Bump-DEFAULT_BSS_MAX_COUNT-to-1000.patch$/d; /^CVE-2024-5290-lib_engin
 # 802.1Q one on the BSS interface, a STA bound and a VLAN's group key
 # installed on the BSS interface with the VLAN ID, so the driver separates
 # the VLANs itself, and each STA pinned in its VLAN's bridge, which floods
-# no unicast to such an interface.
+# no unicast to such an interface; and the interface FT's frames to other
+# APs (RRB, the FT OUI frames) use set by ft_iface, which a BSS in no bridge
+# needs to roam between APs.
 # Upstream commits newer than REV, unchanged: 77d1229c5 (eapol-logoff-restart),
 # an EAPOL authenticator that stayed stopped after an EAPOL-Logoff when the STA
 # associated again before its STA entry was removed.
@@ -71,7 +73,7 @@ for p in no-pri-sec-switch-option rnr-6ghz-psd \
 	rnr-member-colocated-6ghz-ess mbssid-nontx-mde vlan-br-port-attrs \
 	sa-query-replace-assoc nl80211-sta-dump-mac gtk-rekey-join bss-load-unchanged nl80211-sta-vlan-get \
 	nl80211-spurious-link-id assoc-resp-implicit-ack ft-pmksa-xxkey openssl-pkcs11-on-demand \
-	roam-prune wpa-deny-ptk0-ptk-valid mbssid-aid-pool vlan-offload-8021q \
+	roam-prune wpa-deny-ptk0-ptk-valid mbssid-aid-pool vlan-offload-8021q ft-iface \
 	eapol-logoff-restart; do
 	cp $p.patch $D/patches/
 	echo $p.patch >> $D/patches/series

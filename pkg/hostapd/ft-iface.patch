@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Tue, 1 Dec 2026 18:00:00 +0200
+Subject: [PATCH] FT: Configurable interface for the RRB and FT OUI frames
+
+hostapd sends and receives the frames FT exchanges with other APs (RRB
+and the FT OUI frames: PMK-R1 pull, push and responses) on the BSS's
+bridge, or on the BSS interface when it has none. With VLAN offload the
+BSS interface is in no bridge (each VLAN is an 802.1Q interface on it,
+bridged per VLAN), so these frames went to the BSS interface, never
+reached the other APs, and every FT roam between APs waited out the
+PMK-R1 pull and failed.
+
+Add ft_iface: the interface for those frames, used instead of the
+bridge when set.
+
+Assisted-by: LLM
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+--- a/src/ap/ap_config.h
++++ b/src/ap/ap_config.h
+@@ -285,6 +285,7 @@
+ 	char iface[IFNAMSIZ + 1];
+ 	char bridge[IFNAMSIZ + 1];
+ 	char vlan_bridge[IFNAMSIZ + 1];
++	char ft_iface[IFNAMSIZ + 1];
+ 	char wds_bridge[IFNAMSIZ + 1];
+ 	int bridge_hairpin; /* hairpin_mode on bridge members */
+ 
+--- a/hostapd/config_file.c
++++ b/hostapd/config_file.c
+@@ -2395,6 +2395,8 @@
+ 		bss->bridge_hairpin = atoi(pos);
+ 	} else if (os_strcmp(buf, "vlan_bridge") == 0) {
+ 		os_strlcpy(bss->vlan_bridge, pos, sizeof(bss->vlan_bridge));
++	} else if (os_strcmp(buf, "ft_iface") == 0) {
++		os_strlcpy(bss->ft_iface, pos, sizeof(bss->ft_iface));
+ 	} else if (os_strcmp(buf, "wds_bridge") == 0) {
+ 		os_strlcpy(bss->wds_bridge, pos, sizeof(bss->wds_bridge));
+ 	} else if (os_strcmp(buf, "driver") == 0) {
+--- a/src/ap/wpa_auth_glue.c
++++ b/src/ap/wpa_auth_glue.c
+@@ -1922,8 +1922,12 @@
+ 	    wpa_key_mgmt_ft(hapd->conf->wpa_key_mgmt)) {
+ 		const char *ft_iface;
+ 
+-		ft_iface = hapd->conf->bridge[0] ? hapd->conf->bridge :
+-			   hapd->conf->iface;
++		if (hapd->conf->ft_iface[0])
++			ft_iface = hapd->conf->ft_iface;
++		else if (hapd->conf->bridge[0])
++			ft_iface = hapd->conf->bridge;
++		else
++			ft_iface = hapd->conf->iface;
+ 		hapd->l2 = l2_packet_init(ft_iface, NULL, ETH_P_RRB,
+ 					  hostapd_rrb_receive, hapd, 1);
+ 		if (!hapd->l2) {
+--- a/hostapd/hostapd.conf
++++ b/hostapd/hostapd.conf
+@@ -2803,6 +2803,13 @@
+ # 1 = FT-over-DS enabled (default)
+ #ft_over_ds=1
+ 
++# Interface for the FT messages exchanged with other APs (the RRB and FT OUI
++# frames: PMK-R1 pull, push and responses), which must reach the other APs'
++# own ft_iface. Default: the bridge, else the BSS interface. Set it when the
++# BSS interface is not in a bridge (e.g., with VLAN offload, where each VLAN
++# is an 802.1Q interface on the BSS interface).
++#ft_iface=br0
++
+ # Whether to generate FT response locally for PSK networks
+ # This avoids use of PMK-R1 push/pull from other APs with FT-PSK networks as
+ # the required information (PSK and other session data) is already locally
