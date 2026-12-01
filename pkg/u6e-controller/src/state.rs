@@ -52,6 +52,7 @@ use crate::identity::Identity;
 use crate::leases::{Lease, Leases};
 use crate::limits::{self, RateLimits};
 use crate::macauth::{self, MacAuth};
+use crate::measure::{self, Measurements};
 use crate::mtls;
 use crate::names::{self, Name, Names};
 use crate::oui;
@@ -120,6 +121,8 @@ pub enum Change {
     Limits,
     /// A capture started, moved on or ended, or its file went.
     Captures,
+    /// A measurement of a client was asked for, sent, reported or ended.
+    Measurements,
     /// A service a device offers over mDNS changed.
     Service(services::Event),
     /// A speed test started, or ended.
@@ -652,6 +655,8 @@ pub struct State {
     pub site_limits: BTreeMap<String, Rate>,
     /// The client captures.
     pub captures: Captures,
+    /// The 802.11k measurements of clients.
+    pub measurements: Measurements,
     /// What the APs read of mDNS.
     pub services: Services,
     /// Which clients answer for which address as a sleep proxy.
@@ -704,6 +709,7 @@ impl State {
             limits: RateLimits::default(),
             site_limits: BTreeMap::new(),
             captures: Captures::default(),
+            measurements: Measurements::default(),
             services: Services::default(),
             sleep_proxies: sleep_proxy::Pairs::default(),
             traffic: Traffic::default(),
@@ -1060,9 +1066,10 @@ impl State {
     }
 
     /// What ends with a session of `ap`: its commands, the scans of
-    /// `radios`, its capture.
+    /// `radios`, its capture, its measurements.
     fn session_ended(&mut self, ap: &str, radios: Vec<String>) {
         self.drop_pending(ap);
+        measure::end(self, Some(ap), Instant::now());
         self.scans_ended(ap, radios);
         self.services.drop_ap(ap);
         let running = self
@@ -1136,6 +1143,14 @@ impl State {
                 entry.advance(next, now);
                 self.gate(ap);
                 Some(Change::Snapshot(ap.to_owned()))
+            }
+            // A measurement's report is its own, not the AP's event.
+            AgentMsg::Event(Event {
+                kind: EventKind::Measured(m),
+                ..
+            }) => {
+                measure::reported(self, ap, m);
+                None
             }
             AgentMsg::Event(ev) => {
                 let sleep_proxy_for = self.sleep_proxy(ap, &ev, sessions::unix_ms(now));

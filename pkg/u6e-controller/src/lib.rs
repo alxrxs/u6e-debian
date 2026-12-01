@@ -47,6 +47,7 @@ pub mod leases;
 pub mod limits;
 pub mod local;
 pub mod macauth;
+pub mod measure;
 pub mod metrics;
 pub mod mtls;
 pub mod names;
@@ -359,8 +360,8 @@ fn bind_local(config: &Config) -> io::Result<UnixListener> {
 
 /// Gives up on the configurations the APs have not answered in
 /// `Timing::apply`, ends the holds whose time is up, looks at the services
-/// again and abandons the client speed tests not finished in time, for the
-/// life of the process.
+/// again, abandons the client speed tests not finished in time and the
+/// measurements whose report is lost, for the life of the process.
 async fn expire(state_of: Shared, timing: Timing) {
     let mut every = interval(timing.ping);
     loop {
@@ -370,6 +371,7 @@ async fn expire(state_of: Shared, timing: Timing) {
         state.expire_holds();
         state.services_tick(SystemTime::now());
         speedtest::client::expire(&mut state);
+        measure::end(&mut state, None, Instant::now());
         drop(state);
         captures::supervise(&state_of, SystemTime::now());
     }

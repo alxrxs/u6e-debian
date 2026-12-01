@@ -48,7 +48,10 @@
 //! viewer's test of their own device (`speedtest::client`). `GET
 //! /api/mac-auth` is RADIUS's MAC authentication mapping as last read, and
 //! `POST /api/clients/{mac}/vlan` an admin's change of one device's entry
-//! (`macauth`).
+//! (`macauth`). `POST /api/clients/{mac}/measure` is an admin's 802.11k
+//! measurement of a client, what it hears or how it hears its AP
+//! (`measure`), its progress and report in the view's `measurements`, which
+//! only admins are sent.
 //!
 //! A connection whose writes make no progress for 30 s is ended (`stall`).
 //!
@@ -78,7 +81,7 @@ use crate::services;
 use crate::spectrum::{self, Watching};
 use crate::state::{Change, Full, ROLLOUT_LOG_CAP, Shared, WatchGuard};
 use crate::view;
-use crate::{captures, limits, macauth, names, rf, sessions, speedtest, theme, traffic};
+use crate::{captures, limits, macauth, measure, names, rf, sessions, speedtest, theme, traffic};
 
 /// How long a new WebSocket may take to say what it watches.
 const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -220,6 +223,7 @@ pub fn router(state: Shared, access: Access) -> Router {
         .route("/api/ssids/limit", post(limits::set_ssid))
         .route("/api/limits", get(api_limits))
         .route("/api/clients/{mac}/capture", post(captures::start))
+        .route("/api/clients/{mac}/measure", post(measure::start))
         .route("/api/captures/{id}/stop", post(captures::stop))
         .route("/api/captures/{id}/file", get(captures::file))
         .route("/api/config", get(api_config))
@@ -771,7 +775,7 @@ async fn live(
                 | Change::Presence
                 | Change::MacAuth,
             ) => (true, None),
-            Ok(Change::Captures) => (admin, None),
+            Ok(Change::Captures | Change::Measurements) => (admin, None),
             // A block or an unblock changes the list of clients blocked.
             Ok(Change::Action(a)) if a.ap.as_deref().is_none_or(wanted) => {
                 (true, Some(json!({ "events": [view::action(&a, admin)] })))

@@ -15,8 +15,10 @@
 //! ones do, and carry out its commands: a kicked client rejoins a few seconds
 //! later, a blocked one stays away until it is unblocked, a steered one moves
 //! to its target, a radio switches channel or power at once, a configuration
-//! is taken in place, and the thermostat (`02:00:00:00:00:06`) never answers
-//! a kick, for the timeout. Each client but one has a DHCP lease with its
+//! is taken in place, a measured client reports what it hears as a laptop
+//! does and as late (`measure`), and the thermostat (`02:00:00:00:00:06`)
+//! never answers a kick, for the timeout, and advertises no measurement.
+//! Each client but one has a DHCP lease with its
 //! host name, three a device name too, renewed every ten minutes, which a
 //! node exporter of the replay's own publishes as the DHCP nodes' do; their addresses have DNS names, as do
 //! most far ends of their connections. Clients with an odd last byte have a
@@ -79,6 +81,7 @@ mod ha;
 #[path = "../../tests/common/keys.rs"]
 mod keys;
 mod manage;
+mod measure;
 mod radius;
 mod rf;
 mod roaming;
@@ -112,8 +115,8 @@ use u6e_controller::stage::Stage;
 use u6e_proto::frame::{decode_frame, frame_body, write_frame};
 use u6e_proto::msg::{
     AgentMsg, Band, Bss, CaptureState, CommandKind, CommandResult, ConfigApplied, CtlMsg, Event,
-    EventKind, Flows, Guard, Hello, Limit, Mechanism, PowerLimit, Radio, RadioApplied, RateMode,
-    Snapshot, SpectrumFrame, Station, Temp, Violation,
+    EventKind, Flows, Guard, Hello, Limit, Measure, Measurement, Mechanism, PowerLimit, Radio,
+    RadioApplied, RateMode, Snapshot, SpectrumFrame, Station, Temp, Violation,
 };
 use u6e_proto::tls::{self, Identity};
 use u6e_proto::{PROTOCOL, delta, mac, version};
@@ -361,6 +364,9 @@ enum Act {
     /// The AP asks a client on the other AP to come back to its BSS, where
     /// it is heard at that signal, and the client does.
     HomeBy(u8, usize, usize, f64),
+    /// A client's report of the measurement the command of that id asked
+    /// of it on that AP (`measure`).
+    Measured(usize, u64, u8, Measure),
 }
 
 /// The script, by second of the cycle and in that order; clients by the last
@@ -736,6 +742,48 @@ impl World {
                     },
                 );
             }
+            Act::Measured(ap, id, last, m) => {
+                let Some(i) = find(self, last) else { return };
+                let Some((at, bss)) = self.clients[i].at.filter(|(a, _)| *a == ap) else {
+                    return;
+                };
+                let (base, band) = (self.clients[i].base, BSSS[bss].2);
+                // Another band a little weaker, the other AP much weaker.
+                let mut ours = Vec::new();
+                for (a, sim) in self.aps.iter().enumerate() {
+                    if self.t < sim.away_until {
+                        continue;
+                    }
+                    for (b, &(_, ssid, r, _)) in BSSS.iter().enumerate() {
+                        let radio = &sim.radios[r];
+                        if !radio.up {
+                            continue;
+                        }
+                        let dbm =
+                            base - 3.0 * r.abs_diff(band) as f64 - if a == at { 0.0 } else { 14.0 };
+                        let class = [81, 128, 131][r];
+                        ours.push(measure::heard(
+                            bssid(a, b),
+                            class,
+                            radio.channel as u8,
+                            dbm,
+                            ssid,
+                        ));
+                    }
+                }
+                let report = measure::report(m, ours, base);
+                let mac = World::mac(last);
+                let bss = bss as u16;
+                self.event(
+                    ap,
+                    EventKind::Measured(Measurement {
+                        id,
+                        mac,
+                        bss,
+                        report,
+                    }),
+                );
+            }
             Act::HomeBy(last, home, home_bss, signal) => {
                 let Some((ap, bss)) = find(self, last).and_then(|i| self.clients[i].at) else {
                     return;
@@ -922,7 +970,7 @@ impl World {
 
     /// Carries out a command on the AP as its hostapd would: its result, or
     /// `None` for one the AP never answers.
-    fn command(&mut self, ap: usize, kind: &CommandKind) -> Option<(bool, String)> {
+    fn command(&mut self, ap: usize, id: u64, kind: &CommandKind) -> Option<(bool, String)> {
         self.advance();
         let mac = match kind {
             CommandKind::Kick { mac }
@@ -998,7 +1046,16 @@ impl World {
             | CommandKind::SyncLimits { .. }
             | CommandKind::SpeedTest { .. } => unreachable!("answered above"),
             _ if here.is_none() => Some((false, "not associated here".into())),
-            CommandKind::Measure { .. } => Some((false, "this agent takes no measurements".into())),
+            CommandKind::Measure { measure, .. } => {
+                let (i, bss) = here?;
+                let last = self.clients[i].last;
+                let (ok, detail) = measure::answer(last != SILENT, measure, BSSS[bss].0);
+                if ok {
+                    let report = Act::Measured(ap, id, last, measure);
+                    self.later.push((self.t + measure::delay(measure), report));
+                }
+                Some((ok, detail))
+            }
             CommandKind::Kick { .. } if mac[5] == SILENT => None,
             CommandKind::Kick { .. } => {
                 let (i, bss) = here?;
@@ -1389,7 +1446,7 @@ async fn agent(
                     let done = world
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .command(ap, &cmd.kind);
+                        .command(ap, cmd.id, &cmd.kind);
                     if let Some((ok, detail)) = done {
                         let r = CommandResult {
                             id: cmd.id,

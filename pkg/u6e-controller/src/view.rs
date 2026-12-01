@@ -60,7 +60,8 @@ use crate::timeline::{EapStep, End, Entry, Place, What};
 
 /// The APs and clients of the APs `wanted` says yes to, and the clients
 /// blocked, as one object, with their flows when `flows` and the captures
-/// for an `admin` (who captured whom is no one else's).
+/// and measurements for an `admin` (who captured or measured whom, and what
+/// a client hears, is no one else's).
 pub fn view(state: &State, wanted: impl Fn(&str) -> bool, flows: bool, admin: bool) -> Value {
     let site = experience::site(state, unix_ms(SystemTime::now()));
     let mut v = json!({
@@ -81,6 +82,7 @@ pub fn view(state: &State, wanted: impl Fn(&str) -> bool, flows: bool, admin: bo
     }
     if admin {
         v["captures"] = crate::captures::view(state);
+        v["measurements"] = crate::measure::view(state);
     }
     if flows {
         v["flows"] = self::flows(state, &wanted, None);

@@ -227,6 +227,7 @@ export const DID = {
   'rf-plan': 'applied an RF plan',
   vlan: 'remapped',
   speedtest: 'speed-tested',
+  measure: 'measured',
   presence: 'announced',
 };
 

@@ -2,13 +2,16 @@
 // readings: its rate limit (what an admin set,
 // what its SSID's is, and how it stands on each AP: enforced by the NSS
 // with the bytes its classes passed, waiting for the client, refused or not
-// enforced, with why) and its captures (one at a time on its AP, bounded in
+// enforced, with why), its captures (one at a time on its AP, bounded in
 // time, size and snaplen, filtered by protocol, port and host; running,
-// stopped, and downloaded by admins). Both read the live view
-// (`state.limits`, and `state.captures`, which only admins are sent); only
-// admins change anything.
+// stopped, and downloaded by admins) and its 802.11k measurements (what it
+// hears, by a passive or active scan or from the table it holds, each BSS
+// with its signal and the site's named by AP; how it hears its AP). They
+// read the live view (`state.limits`, and `state.captures` and
+// `state.measurements`, which only admins are sent); only admins change or
+// ask anything.
 
-import { h, ago, ask, bytes, duration, hm, icon } from '../util.js';
+import { h, ago, ask, bandName, bytes, duration, hm, icon, quality } from '../util.js';
 
 const ADMIN_GROUP = 'wifi-admins';
 const LOCK = 'M6 11h12v10H6zM8 11V7a4 4 0 0 1 8 0v4';
@@ -386,5 +389,131 @@ export function capturePanel(store, mac) {
         file);
     })) : '');
   }
+  return { el, update };
+}
+
+const MEASURES = [
+  ['beacon/active', 'What it hears: active scan', 'about 5 s'],
+  ['beacon/passive', 'What it hears: passive scan', 'about 10 s'],
+  ['beacon/table', 'What it heard last', 'a moment'],
+  ['link', 'How it hears this AP', 'a moment'],
+];
+const RADAR = 'M12 12l7-7M12 3a9 9 0 1 0 9 9M12 7a5 5 0 1 0 5 5';
+/** The measurements shown of a client, newest first. */
+const MEASUREMENTS_SHOWN = 3;
+
+/** A power or a ratio a report gave, or a dash when it gave none. */
+function db(v, unit) {
+  return v === null || v === undefined ? '–' : `${v} ${unit}`;
+}
+
+/** What the answer to a measurement's request says, in words. */
+function measureOutcome(res) {
+  if (res.status === 0) return ['bad', 'Not asked: controller unreachable.'];
+  if (res.status === 403) return ['bad', res.error === 'not an admin' ? `Not asked: needs ${ADMIN_GROUP}.` : 'Not asked: reload and retry.'];
+  if (res.status === 404) return ['bad', 'Not asked: client not on any AP.'];
+  if (res.status === 504) return ['bad', 'Not asked: the AP didn’t answer in 5 s.'];
+  if (res.status >= 400) return ['bad', `Not asked: ${res.error || `status ${res.status}`}.`];
+  return ['ok', ''];
+}
+
+/** The BSSs a beacon report heard, strongest first; the site's named by
+ * AP and BSS, which come first so a narrow screen that scrolls the table
+ * never hides them. */
+function heardTable(b) {
+  const list = [...b.heard].sort((x, y) => (y.rcpi_dbm ?? -999) - (x.rcpi_dbm ?? -999));
+  const row = (x) => h('tr', {},
+    h('td', { class: 'num' }, x.rcpi_dbm === null ? '–' : h('span', { class: `q-${quality(x.rcpi_dbm)}` }, `${x.rcpi_dbm} dBm`)),
+    h('td', {}, x.ap ? h('b', {}, `${x.ap} · ${x.bss}`) : h('span', { class: 'mono muted' }, x.bssid)),
+    h('td', {}, x.ssid ?? h('span', { class: 'muted' }, 'not given')),
+    h('td', {}, x.band ? `${bandName(x.band)} ch ${x.channel}` : `class ${x.op_class} ch ${x.channel}`),
+    h('td', { class: 'num' }, db(x.rsni_db, 'dB')));
+  const heads = [['Signal', 'num'], ['BSS'], ['SSID'], ['Channel'], ['SNR', 'num']];
+  return h('div', { class: 'table-wrap' }, h('table', { class: 'sessions heard' },
+    h('thead', {}, h('tr', {}, heads.map(([t, cls]) => h('th', { class: cls || null }, h('span', {}, t))))),
+    h('tbody', {}, list.map(row))));
+}
+
+/** One measurement and what came of it. */
+function measurementItem(m) {
+  const what = m.kind === 'link' ? 'Link' : { active: 'Active scan', passive: 'Passive scan', table: 'Table' }[m.mode];
+  const head = h('div', { class: 'cap-main' },
+    h('b', {}, `${hm(m.at)} ${what}`),
+    h('span', { class: 'muted' }, ` ${ago(m.at)} on ${m.ap}${m.bss ? ` ${m.bss}` : ''}${m.user ? `, by ${m.user}` : ''}`));
+  let body = null;
+  if (m.status === 'asked' || m.status === 'sent') {
+    body = h('p', { class: 'result', 'data-tone': 'wait', role: 'status' }, icon(RADAR),
+      h('span', {}, m.status === 'asked' ? `Asking ${m.ap}…` : 'Waiting for the client’s report…'));
+  } else if (m.status === 'failed') {
+    body = h('p', { class: 'q-poor' }, m.detail);
+  } else if (m.no_answer) {
+    body = h('p', { class: 'muted' }, 'No report came from the client.');
+  } else if (m.link) {
+    const l = m.link;
+    body = h('dl', { class: 'facts' },
+      h('div', {}, h('dt', {}, 'It hears the AP at'), h('dd', {}, db(l.rcpi_dbm, 'dBm'), h('small', {}, ` SNR ${db(l.rsni_db, 'dB')}`))),
+      h('div', {}, h('dt', {}, 'It sends at'), h('dd', {}, `${l.tx_power_dbm} dBm`, h('small', {}, ` link margin ${l.link_margin_db} dB`))));
+  } else if (m.beacon?.declined.length) {
+    body = h('p', { class: 'q-poor' }, `The client declined (${m.beacon.declined.join(', ')}).`);
+  } else if (m.beacon) {
+    const b = m.beacon;
+    const n = b.heard.length + b.more;
+    const notes = [b.more ? `${b.more} more not kept` : '', b.unreadable ? `${b.unreadable} unreadable` : '', b.last ? '' : 'it did not mark its last report'].filter(Boolean);
+    body = h('div', {},
+      h('p', { class: 'muted tool-note' }, `${n} BSS${n === 1 ? '' : 's'} heard${notes.length ? ` · ${notes.join(' · ')}` : ''}.`),
+      b.heard.length ? heardTable(b) : null);
+  }
+  return h('li', { class: 'measurement' }, head, body);
+}
+
+/** The 802.11k measurement panel of client `mac`. */
+export function measurePanel(store, mac) {
+  const kind = select('Ask it', MEASURES.map(([v, text]) => [v, text]), 'beacon/active');
+  const start = h('button', { type: 'button', class: 'btn primary' }, icon(RADAR), h('span', {}, 'Measure'));
+  const form = h('div', { class: 'tool-form' }, kind.el, h('div', { class: 'tool-buttons' }, start));
+  const lock = h('div');
+  const result = h('p', { class: 'result', role: 'status', hidden: true });
+  const list = h('ul', { class: 'captures measurements' });
+  const note = h('p', { class: 'muted tool-note' });
+  const el = h('section', { class: 'panel tool' },
+    h('div', { class: 'tool-head' }, h('h2', {}, 'Radio measurement'),
+      h('small', { class: 'muted' }, '802.11k, answered by the client')),
+    form, note, lock, result, list);
+  let busy = false;
+  let drawn = '';
+
+  start.addEventListener('click', async () => {
+    const [k, mode] = kind.input.value.split('/');
+    busy = true;
+    update();
+    const res = await store.measure(mac, mode ? { kind: k, mode } : { kind: k });
+    busy = false;
+    const [tone, text] = measureOutcome(res);
+    if (tone === 'bad') resultLine(result, [tone, text]);
+    else result.hidden = true;
+    update();
+  });
+
+  function update() {
+    const admin = !!store.me?.admin;
+    const mine = (store.state.measurements || []).filter((m) => m.mac === mac);
+    const open = mine.some((m) => m.status === 'asked' || m.status === 'sent');
+    const onAp = !!store.state.clients[mac];
+    form.hidden = !admin;
+    start.disabled = busy || open || !onAp;
+    start.title = !onAp ? 'Not on any AP' : open ? 'A measurement runs' : '';
+    start.toggleAttribute('aria-busy', busy);
+    const picked = MEASURES.find(([v]) => v === kind.input.value);
+    note.textContent = admin ? `Takes ${picked[2]}. Asked only of a client that says it can.` : '';
+    note.hidden = !admin;
+    lock.replaceChildren(admin ? '' : lockNote(store, 'Measuring'));
+    const shown = mine.slice(0, MEASUREMENTS_SHOWN);
+    const stamp = JSON.stringify([shown, Math.floor(Date.now() / 60000)]);
+    if (stamp === drawn) return;
+    drawn = stamp;
+    list.replaceChildren(...shown.map(measurementItem));
+    list.hidden = !shown.length;
+  }
+  kind.input.addEventListener('change', update);
   return { el, update };
 }

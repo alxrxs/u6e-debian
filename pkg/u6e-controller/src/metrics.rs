@@ -70,7 +70,7 @@ use crate::state::{Ap, OUTCOMES, Shared, State, is_failure};
 use crate::view::{band, guard_name};
 
 /// The operator's actions and their results, every pair always exported.
-const ACTIONS: [&str; 8] = [
+const ACTIONS: [&str; 9] = [
     "kick",
     "block",
     "unblock",
@@ -79,6 +79,7 @@ const ACTIONS: [&str; 8] = [
     "unlimit",
     "ssid-limit",
     "capture",
+    "measure",
 ];
 const RESULTS: [&str; 3] = ["ok", "failed", "timeout"];
 /// The states a limit has on an AP, every one always exported.

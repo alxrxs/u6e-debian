@@ -76,6 +76,7 @@ const store = {
   ssidLimit,
   capture,
   stopCapture,
+  measure,
   fullFlows,
   getJson,
   rfPlan,
@@ -204,6 +205,12 @@ function capture(mac, request) {
 
 function stopCapture(id) {
   return adminPost(`/api/captures/${encodeURIComponent(id)}/stop`, {});
+}
+
+/** Asks client `mac` for an 802.11k measurement: `{ kind: 'beacon', mode }`
+ * (`passive`, `active`, `table`) or `{ kind: 'link' }`. */
+function measure(mac, request) {
+  return adminPost(`/api/clients/${encodeURIComponent(mac)}/measure`, request);
 }
 
 /** The JSON `path` answers, with its `status`; status 0 when the

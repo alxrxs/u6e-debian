@@ -37,9 +37,10 @@ use u6e_proto::PROTOCOL;
 use u6e_proto::config::{self, config_sha256};
 use u6e_proto::frame::{decode_frame, frame_body, write_frame};
 use u6e_proto::msg::{
-    AgentMsg, Band, Binding, Bss, ClientFlows, CommandKind, CommandResult, ConfigApplied, CtlMsg,
-    Event, EventKind, FieldDelta, Flow, Flows, Guard, GuardConfig, Hello, MdnsAddr, MdnsDevice,
-    MdnsOffer, MdnsQuery, Mechanism, Radio, RadioApplied, RadioConfig, RateMode, Services,
+    AgentMsg, Band, BeaconMode, BeaconReport, Binding, Bss, ClientFlows, CommandKind,
+    CommandResult, ConfigApplied, CtlMsg, Event, EventKind, FieldDelta, Flow, Flows, Guard,
+    GuardConfig, HeardBss, Hello, MdnsAddr, MdnsDevice, MdnsOffer, MdnsQuery, Measure,
+    MeasureReport, Measurement, Mechanism, Radio, RadioApplied, RadioConfig, RateMode, Services,
     SignedConfig, Snapshot, SnapshotDelta, SpectrumFrame, SpeedTestReport, Station, StationCaps,
     Temp, Violation,
 };
@@ -2471,6 +2472,124 @@ fn steer_routed_to_the_clients_ap() {
         let (status, _) = post(r.c.http, &format!("{CLIENT}/steer"), &admin, bad);
         assert_eq!(status, 400, "{bad}");
     }
+}
+
+/// The latest measurement as the live view shows it to an admin.
+fn latest_measurement(r: &Running) -> Value {
+    let state = r.c.state.read();
+    u6e_controller::measure::view(&state)[0].clone()
+}
+
+#[test]
+fn a_measurement_goes_to_the_clients_ap_and_its_report_is_shown() {
+    let r = controller(Timing::default());
+    let admin = format!("{SAME_SITE}{ADMIN}");
+    let mut a = ap_with_client(&r, KEY_AP1, "ap1", &[]);
+    let path = format!("{CLIENT}/measure");
+    let t = {
+        let (admin, path) = (admin.clone(), path.clone());
+        let body = "{\"kind\": \"beacon\", \"mode\": \"active\"}";
+        thread::spawn(move || post(r.c.http, &path, &admin, body))
+    };
+    let active = Measure::Beacon(BeaconMode::Active);
+    let id = a.expect_command(CommandKind::Measure {
+        mac: MAC,
+        measure: active,
+    });
+    let sent = "wlan5: active beacon request 1 sent, acknowledged";
+    a.reply(id, true, sent);
+    let (status, body) = t.join().unwrap();
+    assert_eq!(
+        (status, body),
+        (
+            202,
+            json!({"id": id.to_string(), "ap": "ap1", "detail": sent})
+        )
+    );
+    assert_eq!(latest_measurement(&r)["status"], "sent");
+
+    // One at a time, and not again so soon.
+    let link = "{\"kind\": \"link\"}";
+    let (status, body) = post(r.c.http, &path, &admin, link);
+    assert_eq!(
+        (status, body),
+        (409, json!({"error": "a measurement of it runs"}))
+    );
+
+    let heard = HeardBss {
+        bssid: [0x02, 0, 0, 0, 0x10, 0x01],
+        op_class: 128,
+        channel: 149,
+        rcpi: 150,
+        rsni: 255,
+        ssid: Some("Guest".into()),
+    };
+    let report = MeasureReport::Beacon(BeaconReport {
+        mode: BeaconMode::Active,
+        heard: vec![heard],
+        more: 0,
+        unreadable: 0,
+        declined: 0,
+        last: true,
+    });
+    let kind = EventKind::Measured(Measurement {
+        id,
+        mac: MAC,
+        bss: 0,
+        report,
+    });
+    a.send(&AgentMsg::Event(Event { at_ms: 1, kind })).unwrap();
+    wait_for("the report", || {
+        latest_measurement(&r)["status"] == "reported"
+    });
+    let m = latest_measurement(&r);
+    assert_eq!(
+        (&m["ap"], &m["mac"], &m["user"], &m["bss"]),
+        (
+            &json!("ap1"),
+            &json!("02:00:00:00:00:01"),
+            &json!("alice"),
+            &json!("wlan5")
+        )
+    );
+    assert_eq!(m["beacon"]["heard"][0]["rcpi_dbm"], -35.0);
+    let events = json_get(r.c.http, "/api/events?ap=ap1");
+    let details: Vec<&Value> = (events.as_array().unwrap().iter())
+        .filter(|e| e["action"] == "measure")
+        .map(|e| &e["detail"])
+        .collect();
+    assert_eq!(
+        details,
+        [
+            &json!(format!("active beacon: {sent}")),
+            &json!("active beacon report: 1 BSS heard")
+        ]
+    );
+    let (status, body) = post(r.c.http, &path, &admin, link);
+    assert_eq!(
+        (status, body),
+        (429, json!({"error": "at most one measurement every 5 s"}))
+    );
+    assert_eq!(
+        metrics_of(&r, "wifi_actions_total{action=\"measure\""),
+        [
+            "wifi_actions_total{action=\"measure\",result=\"ok\"} 1",
+            "wifi_actions_total{action=\"measure\",result=\"failed\"} 2",
+            "wifi_actions_total{action=\"measure\",result=\"timeout\"} 0",
+        ]
+    );
+
+    for bad in [
+        "",
+        "{}",
+        "{\"kind\": \"beacon\"}",
+        "{\"kind\": \"link\", \"mode\": \"table\"}",
+    ] {
+        let (status, _) = post(r.c.http, &path, &admin, bad);
+        assert_eq!(status, 400, "{bad}");
+    }
+    let (status, _) = post(r.c.http, &path, SAME_SITE, link);
+    assert_eq!(status, 403);
 }
 
 #[test]

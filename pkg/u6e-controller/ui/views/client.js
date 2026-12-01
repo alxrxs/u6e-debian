@@ -1,8 +1,8 @@
 // One client: who it is (its MAC's vendor, the DHCP server's device for it,
 // its lease's host name, its DNS name, its addresses and lease, how it
 // signed in and as whom, its certificate's expiry), where it is, its
-// readings now, the actions an admin can take on it, its rate limit and its
-// captures (`tools`), its largest
+// readings now, the actions an admin can take on it, its rate limit, its
+// captures and its 802.11k measurements (`tools`), its largest
 // connections, its signal, rates and traffic over the session as this page
 // has seen it, its Wi-Fi experience score and its parts (`experience`),
 // and, as the controller keeps them, its roams, whether it is sticky and the
@@ -18,7 +18,7 @@ import { h, icon, ago, ask, bandName, bits, bytes, dayOf, DID, dnsTag, duration,
 import { lineChart } from '../charts.js';
 import { clientFlows, flowTable, offload, redraw, sampled, tick, topRows } from './flows.js';
 import { certificate, sessionsTable, timelineItems } from './history.js';
-import { capturePanel, limitPanel } from './tools.js';
+import { capturePanel, limitPanel, measurePanel } from './tools.js';
 import { byMac, deviceDetail } from './services.js';
 import { trafficPanel } from './traffic.js';
 import { vlanPanel } from './vlans.js';
@@ -237,8 +237,9 @@ export default {
       identity, result, readings, absent);
     const limit = limitPanel(store, mac);
     const capture = capturePanel(store, mac);
+    const measure = measurePanel(store, mac);
     const vlan = vlanPanel(store, mac, root);
-    const tools = h('div', { class: 'tools-row' }, vlan.el, limit.el, capture.el);
+    const tools = h('div', { class: 'tools-row' }, vlan.el, limit.el, capture.el, measure.el);
     const charts = [chartPanel('Signal'), chartPanel('Rates'), chartPanel('Throughput')];
     const chartsEl = h('div', { class: 'charts' }, charts.map((c) => c.el));
     const flowSub = h('p');
@@ -522,6 +523,7 @@ export default {
         vlan.update();
         limit.update();
         capture.update();
+        measure.update();
         updateFlows(c);
         xpEl.hidden = !c;
         if (c) xpBox.replaceChildren(clientExperience(c.experience));

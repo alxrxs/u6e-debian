@@ -808,6 +808,9 @@ table.conns { font-size: 12.5px; }
 .captures { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--rule-2); }
 .captures li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--rule-2); font-size: 13px; }
 .captures li:last-child { border-bottom: 0; }
+.measurements li { flex-direction: column; align-items: stretch; }
+.measurements .facts { margin: 0; }
+table.heard td { font-size: 13px; }
 .cap-main { min-width: 0; overflow-wrap: anywhere; }
 .cap-main small { color: var(--ink-3); }
 .capture-live { display: flex; flex-direction: column; gap: 8px; }
