@@ -157,6 +157,7 @@ kind() { # <name> <kind> <VLAN> <iface>
 		cat <<SAE
 sae_password=$(wifi_psk "$1")|vlanid=$3
 vlan_file=/run/hostapd-u6e/$4.vlan
+ft_iface=br$3
 mobility_domain=$(mdid "$1")
 transition_disable=0x01
 wpa_key_mgmt=SAE SAE-EXT-KEY FT-SAE FT-SAE-EXT-KEY
@@ -170,6 +171,7 @@ SAE
 		# an in-place pairwise rekey.
 		cat <<ENT
 mobility_domain=$(mdid "$1")
+ft_iface=br$3
 transition_disable=0x04
 wpa_key_mgmt=WPA-EAP-SHA256 FT-EAP
 ieee8021x=1

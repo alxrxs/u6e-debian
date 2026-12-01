@@ -198,14 +198,14 @@ pub fn parse(band: Band, text: &str) -> Result<Conf, String> {
 
 /// What keeps a configuration from making root (hostapd, u6e-wifi's render)
 /// touch anything but hostapd's own files: the control sockets and their
-/// group are fixed, a VLAN file is its BSS's, a bridge is a client VLAN's,
-/// and any other path lies in [`FILES`].
+/// group are fixed, a VLAN file is its BSS's, a bridge and FT's interface
+/// are a client VLAN's, and any other path lies in [`FILES`].
 fn allowed(bss: &str, k: &str, v: &str) -> bool {
     match k {
         "ctrl_interface" => v == CTRL_INTERFACE,
         "ctrl_interface_group" => v == CTRL_GROUP,
         "vlan_file" => v == format!("{FILES}{bss}.vlan"),
-        "bridge" => v.strip_prefix("br").is_some_and(digits),
+        "bridge" | "ft_iface" => v.strip_prefix("br").is_some_and(digits),
         "bssid" => placeholder(v) || mac::parse(v).is_some(),
         // Names a database hostapd writes, in a form of its own.
         "eap_sim_db" => false,
@@ -640,6 +640,7 @@ pub mod tests {
             .contains("not allowed")
         );
         assert!(refused("vlan_file=", "bridge=lan").contains("not allowed"));
+        assert!(refused("ft_iface=", "ft_iface=lan").contains("not allowed"));
         assert!(refused("bssid=", "bssid=@LA1;reboot@").contains("not allowed"));
         assert!(refused("ssid=", "eap_sim_db=unix:/tmp/sim").contains("not allowed"));
         assert_eq!(
@@ -860,7 +861,7 @@ pub mod tests {
         let bad = edit(WLAN5, "vlan_file=", "bridge=lan");
         assert_eq!(
             class(old, &with(&bad, 23)),
-            Err("wlan5: line 53: bridge is not allowed so".into())
+            Err("wlan5: line 54: bridge is not allowed so".into())
         );
     }
 
