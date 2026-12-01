@@ -859,7 +859,7 @@ pub mod tests {
         fixture
             .lines()
             .filter(|l| !l.starts_with('#'))
-            .map(|l| l.replace("20:bd:1d:c2:94:c1", &sta))
+            .map(|l| l.replace("02:00:00:00:00:61", &sta))
             .collect()
     }
 

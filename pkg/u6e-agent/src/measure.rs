@@ -461,7 +461,7 @@ mod tests {
     use u6e_proto::msg::{rcpi_dbm, rsni_db};
 
     /// The client the fixtures' events are of, a real one.
-    const CLIENT: [u8; 6] = [0x20, 0xbd, 0x1d, 0xc2, 0x94, 0xc1];
+    const CLIENT: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x61];
     const TABLE: &str = include_str!("../tests/fixtures/rrm-beacon-table.txt");
     const ACTIVE: &str = include_str!("../tests/fixtures/rrm-beacon-active.txt");
     const PASSIVE: &str = include_str!("../tests/fixtures/rrm-beacon-passive.txt");
@@ -540,7 +540,7 @@ mod tests {
         ] {
             assert_eq!(
                 request(CLIENT, Measure::Beacon(mode), Band::B6),
-                format!("REQ_BEACON 20:bd:1d:c2:94:c1 {head}{tail}")
+                format!("REQ_BEACON 02:00:00:00:00:61 {head}{tail}")
             );
         }
         // The operating class is of the client's band.
@@ -549,7 +549,7 @@ mod tests {
         assert!(request(CLIENT, active, Band::B5).contains(" 73ff"));
         assert_eq!(
             request(CLIENT, Measure::Link, Band::B5),
-            "REQ_LINK_MEASUREMENT 20:bd:1d:c2:94:c1"
+            "REQ_LINK_MEASUREMENT 02:00:00:00:00:61"
         );
     }
 
@@ -647,7 +647,7 @@ mod tests {
     #[test]
     fn an_unacknowledged_request_says_so() {
         let mut c = Collect::new(CLIENT, 4, Measure::Beacon(BeaconMode::Active));
-        c.take("<3>BEACON-REQ-TX-STATUS 20:bd:1d:c2:94:c1 4 ack=0");
+        c.take("<3>BEACON-REQ-TX-STATUS 02:00:00:00:00:61 4 ack=0");
         assert_eq!((c.acked, c.whole), (Some(false), false));
     }
 
@@ -663,10 +663,10 @@ mod tests {
             beacon_event(1, "100", &ok),
             beacon_event(256, "00", &ok),
             format!("{} trailing", beacon_event(1, "00", &ok)),
-            format!("<3>BEACON-RESP-RX 20:bd:1d:c2:94 1 00 {ok}"),
-            "<3>BEACON-REQ-TX-STATUS 20:bd:1d:c2:94:c1 1 ack=2".into(),
-            "<3>BEACON-REQ-TX-STATUS 20:bd:1d:c2:94:c1 1".into(),
-            "<3>LINK-MSR-RESP-RX 20:bd:1d:c2:94:c1 1".into(),
+            format!("<3>BEACON-RESP-RX 02:00:00:00:00 1 00 {ok}"),
+            "<3>BEACON-REQ-TX-STATUS 02:00:00:00:00:61 1 ack=2".into(),
+            "<3>BEACON-REQ-TX-STATUS 02:00:00:00:00:61 1".into(),
+            "<3>LINK-MSR-RESP-RX 02:00:00:00:00:61 1".into(),
             "<3>BEACON-RESP-RX".into(),
         ] {
             assert_eq!(heard(&bad), None, "{bad}");
@@ -749,7 +749,7 @@ mod tests {
     fn link_reports_are_checked() {
         let report = |hex: &str| {
             let mut c = Collect::new(CLIENT, 1, Measure::Link);
-            c.take(&format!("<3>LINK-MSR-RESP-RX 20:bd:1d:c2:94:c1 1 {hex}"));
+            c.take(&format!("<3>LINK-MSR-RESP-RX 02:00:00:00:00:61 1 {hex}"));
             (c.whole, c.report())
         };
         let link = LinkReport {
