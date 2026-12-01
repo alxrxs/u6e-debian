@@ -7,7 +7,7 @@ For a guided introduction, read [The controller](../../docs/controller.md) first
 **Contents**
 
 - Basics: [Running it](#running-it) · [Configuration](#configuration) · [Access control](#access-control) · [Agent sessions](#agent-sessions)
-- Clients: [Client identity](#client-identity) · [Sessions and timelines](#sessions-and-timelines) · [RADIUS verdicts](#radius-verdicts) · [Operator actions](#operator-actions) · [Rate limits](#rate-limits) · [Captures](#captures)
+- Clients: [Client identity](#client-identity) · [Sessions and timelines](#sessions-and-timelines) · [RADIUS verdicts](#radius-verdicts) · [Operator actions](#operator-actions) · [Rate limits](#rate-limits) · [Captures](#captures) · [Radio measurements](#radio-measurements)
 - Insight: [Client guards](#client-guards) · [mDNS services](#mdns-services) · [Traffic](#traffic) · [Roaming analytics](#roaming-analytics) · [Wi-Fi experience score](#wi-fi-experience-score) · [Spectrum](#spectrum) · [Speed tests](#speed-tests)
 - Change management: [Live configurations](#live-configurations) · [Image rollouts](#image-rollouts) · [RF planner](#rf-planner)
 - Integrations: [Presence](#presence) · [MAC authentication mapping](#mac-authentication-mapping) · [Monitoring and metrics](#monitoring-and-metrics)
@@ -320,6 +320,37 @@ GET  /api/captures/{id}/file
 - `wifi_offload_held` says when a capture holds an access point's offload back.
 
 The access point's side is [u6e-capture](../u6e-capture/README.md).
+
+## Radio measurements
+
+An admin can ask a client, by 802.11k, what it hears or how it hears its access point:
+
+```text
+POST /api/clients/{mac}/measure  {"kind": "beacon", "mode": "active"}
+                                 {"kind": "beacon", "mode": "passive"}
+                                 {"kind": "beacon", "mode": "table"}
+                                 {"kind": "link"}
+```
+
+| Kind | What the client reports |
+|---|---|
+| Beacon, `active` or `passive` | Every BSS it hears on every channel of the three bands, by probing or by listening for beacons: BSSID, operating class and channel, RCPI and RSNI, SSID |
+| Beacon, `table` | The same, from what it holds of its earlier scans, at once |
+| Link | How it heard the access point's request (RCPI, RSNI), the power it answered with and its link margin |
+
+- The request goes to the access point the client is on and is answered 202 with `{"id", "ap", "detail"}` once the access point sent it; 404 when the client is on no access point, 409 when the access point or hostapd refused it (hostapd asks only a client whose RM Enabled Capabilities advertise that measurement), 429 past a bound, 502 and 504 as for any action.
+- The client's report comes as the access point's `Measured` event, kept with its measurement rather than in the access point's events. One still unreported a minute after its request is ended as lost; one whose access point's link goes ends with it. The agent waits at most 15 s.
+- The request and the report are each an action `measure`, in the events and the timeline and counted in `wifi_actions_total`.
+- The live view carries the measurements to admins only, as `measurements`, newest first: each with its status (`asked`, `sent`, `reported`, `failed`), and each BSS heard with its band, channel, `rcpi_dbm` and `rsni_db`, the site's own named by access point, BSS and SSID from the access points' snapshots.
+
+| Bound | Value |
+|---|---|
+| Per client | One at a time, at most one every 5 s |
+| Per access point | At most 2 at once (the agent runs at most 4) |
+| Kept | The newest 24, in RAM |
+| A beacon report | At most 64 BSSs, the rest counted |
+
+The access point's side is in [u6e-agent](../u6e-agent/README.md#radio-measurements).
 
 ## Client guards
 
@@ -637,7 +668,7 @@ Metric families by area:
 
 The UI is embedded in the binary (`ui/`, hand-written JavaScript and CSS). Its files are served under `/assets/<version>/`, the version a hash of them all, so they are cached for good and a new binary reaches every browser at once.
 
-**Views**: devices and clients (and those blocked off every access point); a client's page (its session, largest connections, actions, how it signed in, sessions and timeline, rate limit, captures, VLAN, presence); the clients that failed to get on (Auth); flows; spectrum with a waterfall of the last minute; the RF plan; each access point's configuration and images with the Upgrade action and its rollout; roaming; services; traffic; the Test page; VLANs; events.
+**Views**: devices and clients (and those blocked off every access point); a client's page (its session, largest connections, actions, how it signed in, sessions and timeline, rate limit, captures, radio measurements, VLAN, presence); the clients that failed to get on (Auth); flows; spectrum with a waterfall of the last minute; the RF plan; each access point's configuration and images with the Upgrade action and its rollout; roaming; services; traffic; the Test page; VLANs; events.
 
 **Live updates.** The WebSocket's first message names the access points it watches (`{"subscribe":["ap1"]}` or `{"subscribe":"*"}`, with `"flows":true` for their flows), within 10 s. It then gets their state as one JSON key frame, a JSON merge patch of what changed after each update, and their new events. It is served for at most an hour, after which the page reconnects and its user's groups are judged again. A web connection whose writes make no progress for 30 s is ended.
 
@@ -673,6 +704,7 @@ All on `listen_http`, behind the sign-in proxy. POSTs marked admin need an admin
 | `POST /api/clients/{mac}/kick`, `/block`, `/unblock`, `/steer` | admin | Operator actions |
 | `POST /api/clients/{mac}/limit`, `POST /api/ssids/limit` | admin | Rate limits |
 | `POST /api/clients/{mac}/capture`, `POST /api/captures/{id}/stop`, `GET /api/captures/{id}/file` | admin | Captures |
+| `POST /api/clients/{mac}/measure` | admin | A client's 802.11k measurement |
 | `POST /api/clients/{mac}/vlan` | admin | MAC-authentication VLAN |
 | `POST /api/aps/{ap}/upgrade` | admin | Image rollout |
 | `POST /api/aps/{ap}/speedtest` | admin | Access point speed test |
@@ -692,7 +724,7 @@ A controller fed by two simulated access points (`ap1`, `ap2`) that dial it over
 - Ten clients join and leave, roam between access points and bands, sign in as their network has it (EAP-TLS or PEAP, MAC authentication, SAE), sometimes fail (rejected, timed out, a wrong passphrase, unknown to RADIUS), and obey the actions.
 - `ap1` reboots early in each cycle; its clients move to `ap2` and come back by fast transition, except three speakers that stay sticky until asked back.
 - It serves its own Loki with a week of RADIUS log, its own node exporter with leases, its own site repository for the planner, signing key and kept images, its own Home Assistant and its own OpenBao.
-- Radios scan on request (Wi-Fi bursts, a narrowband sender, a microwave oven), guards report violations, a HomePod pair's mDNS and sleep proxy show, and speed tests run paced to a gigabit access point.
+- Radios scan on request (Wi-Fi bursts, a narrowband sender, a microwave oven), clients answer radio measurements as a laptop does (the thermostat advertises none), guards report violations, a HomePod pair's mDNS and sleep proxy show, and speed tests run paced to a gigabit access point.
 - The web listener acts as the sign-in proxy: the user is an admin unless `--viewer`, and requests come from the simulated laptop's address unless they name one.
 - `--ha-down` and `--bao-down` make those services answer 503; `--mapping-refused` gives a mapping RADIUS refuses; `--brand` and `--theme` are the `[ui]` settings.
 
@@ -706,7 +738,7 @@ A controller fed by two simulated access points (`ap1`, `ap2`) that dial it over
 | `identity.rs`, `leases.rs`, `names.rs`, `oui.rs`, `build.rs` | Client naming |
 | `sessions.rs`, `timeline.rs`, `radius.rs` | History and RADIUS verdicts |
 | `policy.rs`, `store.rs` | Persistent decisions and crash-safe files |
-| `limits.rs`, `captures.rs`, `spectrum.rs`, `speedtest/` | Limits, captures, scans, speed tests |
+| `limits.rs`, `captures.rs`, `measure.rs`, `spectrum.rs`, `speedtest/` | Limits, captures, radio measurements, scans, speed tests |
 | `services.rs`, `sleep_proxy.rs`, `traffic.rs`, `roaming.rs`, `experience.rs` | Insight |
 | `configs.rs`, `script.rs`, `images.rs`, `rollout.rs`, `stage.rs` | Live configurations and rollouts |
 | `rf/` | The RF planner |

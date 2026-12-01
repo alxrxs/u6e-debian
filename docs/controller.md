@@ -11,7 +11,7 @@ What the optional Wi-Fi controller does, how to set it up, and how it talks to t
 - **Live view**: every access point's radios, networks, clients, connections and events, kept up to date over a WebSocket.
 - **Client identity**: each client named from the DHCP servers' leases, reverse DNS and its MAC's vendor.
 - **History**: each client's sessions and timeline, including RADIUS's verdicts read from its log.
-- **Actions**: kick, block, unblock and steer a client; per-client and per-SSID rate limits; a client's packet capture.
+- **Actions**: kick, block, unblock and steer a client; per-client and per-SSID rate limits; a client's packet capture; asking a client what it hears and how it hears its access point (802.11k).
 - **Insight**: roaming analytics, a Wi-Fi experience score, per-client traffic, the mDNS services devices offer, and live spectrum scans.
 - **Client guards**: their bindings, violations and enforcement, per VLAN.
 - **Change management**: signed live Wi-Fi configuration changes, an RF planner, and health-gated image rollouts with automatic rollback.
@@ -32,7 +32,7 @@ sequenceDiagram
   end
   A->>C: flows (every minute, every 10 s while watched)
   C->>A: blocks, rate limits, guard mode and leases
-  C->>A: commands (kick, steer, channel, power, capture, scan, speed test)
+  C->>A: commands (kick, steer, measure, channel, power, capture, scan, speed test)
   A->>C: results
   C->>A: signed Wi-Fi configuration
   A->>C: how each radio took it
@@ -103,7 +103,7 @@ The [reference](../pkg/u6e-controller/README.md#configuration) lists every setti
 ## Who may do what
 
 - **Viewers**: anyone the sign-in proxy lets through sees the live state and history, and can speed-test their own device.
-- **Admins**: members of `admin_group` (default `wifi-admins`) can act: kick, block, steer, set limits, capture, scan, apply an RF plan, roll out an image, run an access point's speed test and edit the MAC-authentication mapping. A client's destinations and capture details are shown to admins only.
+- **Admins**: members of `admin_group` (default `wifi-admins`) can act: kick, block, steer, set limits, capture, measure a client, scan, apply an RF plan, roll out an image, run an access point's speed test and edit the MAC-authentication mapping. A client's destinations, capture details and radio measurements are shown to admins only.
 - **Every action** must come as JSON from the UI's own page (its `Origin` is `public_origin`), so no other site can trigger one.
 - **Root on the controller's host** can use the local commands below; they reach the controller on its local socket, which serves root and the controller's own user only.
 
@@ -131,6 +131,16 @@ Each feature is off until its section is in the configuration.
 | `[mac_auth]` | Edit the MAC-authentication VLAN mapping in OpenBao |
 | `[monitoring_tls]` | Mutual TLS for `/metrics`, the Loki reader and the lease reader |
 | `[ui]` | A brand name and a theme for the web UI |
+
+## Asking a client what it hears
+
+A client's page has a **Radio measurement** panel for admins. It asks the client, by 802.11k, one of:
+
+- **What it hears: active scan** or **passive scan**: the client scans every channel of the three bands (about 5 s active, 10 s passive) and reports each access point it hears, with its signal, signal-to-noise ratio, channel and SSID.
+- **What it heard last**: the same from what the client already holds, at once.
+- **How it hears this AP**: the signal the client receives from its access point, the power it sends with and its link margin.
+
+The answer shows beside the request, the site's own access points named by access point and network, the strongest first. Only a client that advertises the measurement is asked; any other is refused at once. A client is asked one measurement at a time, at most every 5 s, and each access point carries at most two at once. See the [reference](../pkg/u6e-controller/README.md#radio-measurements).
 
 ## Live configuration
 

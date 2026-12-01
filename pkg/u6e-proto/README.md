@@ -31,7 +31,7 @@ postcard does not describe what it encodes, so a message of one layout read as a
 
 Each end reads the other's before it decodes a message, and only two ends of the same protocol go on. Any first frame not of this form counts as protocol 0.
 
-The current protocol is **12** (`PROTOCOL` in `src/version.rs`).
+The current protocol is **13** (`PROTOCOL` in `src/version.rs`).
 
 ## Messages
 
@@ -41,7 +41,7 @@ The current protocol is **12** (`PROTOCOL` in `src/version.rs`).
 |---|---|
 | `Hello` | Who the agent is: its host name, its image's identity and build time |
 | `Key`, `Delta` | A full snapshot, or the changes since the previous one |
-| `Event` | Associations, departures, EAP steps, passphrase mismatches, radios up and down, firmware crashes, guard violations, BSS transition queries and responses |
+| `Event` | Associations, departures, EAP steps, passphrase mismatches, radios up and down, firmware crashes, guard violations, BSS transition queries and responses, a client's 802.11k measurement report (`Measured`) |
 | `Flows` | Per-client connection summaries |
 | `Result` | A command's outcome |
 | `Pong` | The answer to a ping |
@@ -58,7 +58,7 @@ The current protocol is **12** (`PROTOCOL` in `src/version.rs`).
 |---|---|
 | `SetTick`, `FlowCadence` | How often to send snapshots and flows |
 | `WantKey`, `WantFlows`, `Ping` | Ask for a key frame, the flows (or the full table), a pong |
-| `Command` | `Kick`, `Block`, `Unblock`, `Steer`, `SyncBlocks`, `ChannelSwitch`, `TxPower`, `SyncLimits`, `SpeedTest` |
+| `Command` | `Kick`, `Block`, `Unblock`, `Steer`, `SyncBlocks`, `ChannelSwitch`, `TxPower`, `SyncLimits`, `SpeedTest`, `Measure` (an 802.11k beacon report, passive, active or table, or a link measurement, of one client) |
 | `SpectrumStart`, `SpectrumStop` | A radio's scan |
 | `ApplyConfig` | A signed Wi-Fi configuration |
 | `Guards`, `SeedBindings` | The client guards' mode, and the leases they are seeded with |
@@ -73,6 +73,7 @@ Bounds the messages carry:
 | Rate limits | 64 per client set, 16 SSIDs, 64 to 2 000 000 kbit/s |
 | SSID | 32 bytes |
 | Capture | At most 600 s, 1 to 50 MB, snaplen at least 64, chunks of at most 80 KiB |
+| Beacon report | At most 64 BSSs (`HEARD_MAX`), the rest counted |
 | mDNS | 96 devices, 256 offers, 256 queries, 16 names per list, 16 addresses per device |
 
 Text a person reads (a client's identity, an SSID, a guard's detail) is cleaned of control characters and Unicode format characters (bidirectional overrides, zero-width characters, the byte order mark, tag characters), so no string can reorder or hide what is shown around it.

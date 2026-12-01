@@ -2,7 +2,7 @@
 
 The access point's resident agent: one unprivileged process for the periodic work of an access point, and, when a controller is configured, its side of the controller link. It runs as its own user with no capabilities; root helpers do the few things it may not do, each on a socket only its group may open.
 
-**Contents:** [Command line](#command-line) · [How it runs](#how-it-runs) · [What it does on its own](#what-it-does-on-its-own) · [The controller link](#the-controller-link) · [Commands](#commands) · [Spectrum scans](#spectrum-scans) · [Captures](#captures) · [Rate limits](#rate-limits) · [Client guards](#client-guards) · [Speed tests](#speed-tests) · [Live Wi-Fi configuration](#live-wi-fi-configuration) · [Failure behaviour](#failure-behaviour) · [Source layout](#source-layout)
+**Contents:** [Command line](#command-line) · [How it runs](#how-it-runs) · [What it does on its own](#what-it-does-on-its-own) · [The controller link](#the-controller-link) · [Commands](#commands) · [Radio measurements](#radio-measurements) · [Spectrum scans](#spectrum-scans) · [Captures](#captures) · [Rate limits](#rate-limits) · [Client guards](#client-guards) · [Speed tests](#speed-tests) · [Live Wi-Fi configuration](#live-wi-fi-configuration) · [Failure behaviour](#failure-behaviour) · [Source layout](#source-layout)
 
 ## Command line
 
@@ -98,7 +98,7 @@ The identity is the client's own text. Keys hostapd prints before the identity k
 
 **Rates.** nl80211 reports the rate of the last frame each way, so an HT/VHT/HE client would read "legacy" whenever a management or control frame went last. The agent keeps a client's last HT/VHT/HE rate for up to a minute over legacy samples.
 
-**Events**, from hostapd's event stream (one attached control socket per BSS) and the kernel log: associations and departures, EAP starting, succeeding, failing and timing out, a passphrase that does not match, a client asking for BSS transition candidates (with its reason), a client's answer to a BSS transition request (its status, and the BSS it names when accepting), radios going up or down, and Wi-Fi firmware crashes. The thread re-attaches to a restarted hostapd and picks up new BSSs.
+**Events**, from hostapd's event stream (one attached control socket per BSS) and the kernel log: associations and departures, EAP starting, succeeding, failing and timing out, a passphrase that does not match, a client asking for BSS transition candidates (with its reason), a client's answer to a BSS transition request (its status, and the BSS it names when accepting), radios going up or down, and Wi-Fi firmware crashes; a client's 802.11k measurement report goes out the same way (see [Radio measurements](#radio-measurements)). The thread re-attaches to a restarted hostapd and picks up new BSSs.
 
 **Flows**, per client, from ECM's connection table, so no packet is looked at on the CPU:
 
@@ -119,8 +119,18 @@ All of a command is checked before hostapd is told anything: the address must be
 | Steer | An 802.11v BSS Transition Management request naming the target; the client may decline and stay. Forced: disassociation imminent, about 10 s later. The answer is awaited 3 s. |
 | Channel switch | Announced over 5 beacons; refused onto a DFS channel that still needs its radar check, which a switch cannot run |
 | Transmit power | Set by the config helper, at most 36 dBm, held to the primary channel's limit by the radio's own regulatory rules |
+| Measure | An 802.11k beacon request or link measurement request; see [Radio measurements](#radio-measurements) |
 
 A channel switch is allowed only onto a block of enabled 20 MHz channels, at a width each allows and the rules allow. Neither a channel switch nor a power command changes the installed configuration.
+
+## Radio measurements
+
+The controller can ask one client what it hears (an 802.11k Beacon Request: `passive`, `active`, or `table`, what it holds from earlier scans) or how it hears this access point (a Link Measurement Request), on the BSS hostapd has it on now (`measure.rs`).
+
+- **The request.** hostapd's `REQ_BEACON` or `REQ_LINK_MEASUREMENT`. hostapd sends one only to an authorized client whose RM Enabled Capabilities advertise that measurement, and answers `FAIL` otherwise, which is the command's refusal. A beacon request's operating class is of the client's band, with channel 255 and AP Channel Report subelements naming every 2.4 and 5 GHz 20 MHz channel and the 6 GHz preferred scanning channels; it asks for the SSID alone of each BSS's frame body and for the Last Beacon Report Indication. Each channel is measured 50 TU active, 110 TU passive.
+- **The answer.** The command is answered once hostapd sent the request; a beacon request's acknowledgement (`BEACON-REQ-TX-STATUS`) is awaited a second, and one the client did not acknowledge fails it. A thread of its own then reads the BSS's events (`BEACON-RESP-RX`, one per BSS the client reports, or `LINK-MSR-RESP-RX`) until the client marks its last report, declines, sends its link report, or the wait ends: 3 s for the table, 10 s active, 15 s passive, 5 s for a link measurement (hostapd forgets a link measurement request after 5 s). What came goes out as a `Measured` event of the command's id; one with no report says so.
+- **Bounds.** At most 4 measurements run, one per client, and one link measurement per BSS, since hostapd takes only its latest request's report. A report is the client's own: each event's hex is at most 255 bytes, every subelement is checked against its length, a group address as a BSSID is refused, an SSID longer than 32 bytes is dropped and the rest cleaned, at most 64 BSSs are kept and the rest counted, an unreadable one is counted, and at most 512 events are read for one measurement.
+- **Tested** against a real client (Intel BE200, wpa_supplicant 2.11) in all three beacon modes and for a link measurement: an active scan answered in 4.3 s with 21 BSSs, a passive one in 8.2 s with 17, the table at once with 16, each last report marked. Those answers, their BSSIDs and SSIDs replaced, are the parser's fixtures (`tests/fixtures/rrm-*.txt`), and the requests are byte for byte those the client answered.
 
 ## Spectrum scans
 
@@ -222,7 +232,7 @@ hostapd's own `RELOAD` and `RELOAD_CONFIG` are not used: `RELOAD` deauthenticate
 | `events.rs`, `kmsg.rs`, `clientsock.rs` | Events and hostapd sockets |
 | `ecm.rs` | Flows from ECM |
 | `link.rs`, `deadline.rs`, `passed.rs` | The controller link |
-| `command.rs`, `spectrum.rs`, `capture.rs`, `limits.rs`, `guards.rs`, `speedtest.rs` | Commands and helpers' clients |
+| `command.rs`, `measure.rs`, `spectrum.rs`, `capture.rs`, `limits.rs`, `guards.rs`, `speedtest.rs` | Commands, radio measurements and helpers' clients |
 | `apply.rs`, `helper.rs`, `wificonf.rs` | Live configuration and the config helper |
 | `examples/record.rs` | Run on an access point: records the collectors' raw inputs (nl80211 replies, hostapd status, part of ECM's dump) as test fixtures, with MACs, addresses, SSIDs and the country replaced by neutral values |
 | `tests/fixtures/` | Recorded replies for the parsers' tests |
