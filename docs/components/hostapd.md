@@ -1,0 +1,89 @@
+# hostapd
+
+The hostapd package the images run: a pinned upstream development snapshot, built as a Debian package with every hostapd feature the access point can use and our patch series.
+
+## The build
+
+`pkg/hostapd/build.sh` builds `pkg/hostapd/out/hostapd_<version>_arm64.deb`, which `mkrootfs.sh` installs and holds so apt cannot replace it. It runs as root, on arm64 or with qemu-user binfmt (`deploy.sh` uses the native builder when there is one).
+
+| Input | Value |
+|---|---|
+| Upstream source | hostap `main` at commit `5b156e272a0266ca6be0f394192bad42b0ff176c` (newer than the 2.12 release: AP-side Wi-Fi QoS Management) |
+| Packaging | Debian's `wpa` 2.11-2 (experimental), fetched from snapshot.debian.org and checked against its SHA-256 |
+| Package version | `2:2.13~git20261001-0+u6e26` |
+| Build profile | `pkg.wpa.nogui noudeb nodoc`, `nocheck`, without hostapd's testing options |
+| Extra features | `pkg/hostapd/hostapd.config`: RADIUS over TLS, proxy ARP, `prune_roamed_sta`, PASN, DPP 3, EAP-TEAP, PMKSA privacy, taxonomy, encrypted association, 802.11be, NAN USD, SQLite, epoll, syslog debug, robust AV |
+
+A few of Debian's patches are dropped because upstream fixed them differently or because they only concern `wpa_supplicant` units this package does not ship.
+
+hostapd's own unit stays disabled in the image: `u6e-wifi.service` runs hostapd; see [Wi-Fi](../wifi.md#how-wi-fi-starts).
+
+To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; `deploy.sh` rebuilds when the version changes.
+
+## The patches
+
+34 patches in `pkg/hostapd/`, applied in the order `build.sh` lists them. 33 are ours, written for upstream submission; each patch's message says what and why. One is an upstream commit newer than the pinned snapshot.
+
+**Radio and discovery**
+
+| Patch | What it does |
+|---|---|
+| `no-pri-sec-switch-option` | `no_pri_sec_switch`: keep the primary channel instead of swapping it with the secondary after the 20/40 MHz coexistence scan |
+| `rnr-6ghz-psd` | 6 GHz power spectral density in the Reduced Neighbor Report |
+| `rnr-member-colocated-6ghz-ess` | `member_of_colocated_6ghz_ess` for the RNR and Neighbor Report subfield that lets clients skip 6 GHz scans |
+| `mbssid-nontx-mde` | A Multiple BSSID set's non-transmitted BSSs carry their own Mobility Domain element, which fast transition needs |
+| `mbssid-aid-pool` | A Multiple BSSID set's association IDs return to the pool they came from, so a new client never gets the ID of one still associated |
+| `bss-load-unchanged` | The BSS Load refresh updates the beacon only when the element changes |
+| `esp-element` | The Estimated Service Parameters element |
+
+**Roaming and steering**
+
+| Patch | What it does |
+|---|---|
+| `roam-prune` | `prune_roamed_sta`: remove a client that associated with another access point of the ESS when that access point's Layer 2 Update frame arrives from the wire, unless the client still transmits here in the two seconds after the next one |
+| `btm-query-candidates` | BSS Transition Management Query candidates |
+| `rrm-link-measurement-responder` | A Link Measurement responder |
+| `nr-mobility-domain` | The Mobility Domain bit in neighbor reports |
+| `anqp-neighbor-report` | The Neighbor Report ANQP element |
+| `ft-pmksa-xxkey` | An FT 4-way handshake keeps the key it took from a PMKSA cache entry, which a client returning to a stale association would otherwise replace mid-handshake |
+| `sa-query-replace-assoc` | A client returning after the SA Query timed out starts a new association instead of being refused or disconnected |
+
+**Optimized Connectivity, Agile Multiband and QoS**
+
+| Patch | What it does |
+|---|---|
+| `oce-ap-probe-handling` | OCE access point probe handling |
+| `oce-tx-power-ip-subnet` | OCE Transmit Power and IP Subnet attributes |
+| `oce-colocated-rnr-ap-channel-report` | Co-located RNR and AP Channel Report |
+| `oce-rssi-reject-single-ie` | A single MBO-OCE element on RSSI rejection |
+| `fils-req-params-length` | FILS Request Parameters parsing |
+| `mbo-cell-pref-optional` | The BTM cellular preference only for cellular clients |
+| `dscp-policy-fixes` | DSCP policy (Wi-Fi QoS Management) fixes |
+| `wmm-downlink-medium-time` | A zero Medium Time for downlink TSPECs |
+
+**Keys and associations**
+
+| Patch | What it does |
+|---|---|
+| `gtk-rekey-join` | A client joining during a group rekey gets the group keys in use, then the new ones |
+| `wpa-deny-ptk0-ptk-valid` | A PTK0 rekey is refused only for a client that has a pairwise key, not one associating before its first 4-way handshake |
+| `assoc-resp-implicit-ack` | A Class 3 frame completes an association whose response lost its acknowledgement |
+| `eapol-logoff-restart` | Upstream commit 77d1229c5: an EAPOL authenticator starts again when a client that sent an EAPOL-Logoff associates again before its entry is removed |
+
+**RADIUS over TLS**
+
+| Patch | What it does |
+|---|---|
+| `openssl-keep-pending-tls-data` | OpenSSL keeps pending records, so several RADIUS messages can be in flight |
+| `radius-tls-stream-framing` | The RADIUS client frames the TLS stream |
+| `openssl-pkcs11-on-demand` | The optional PKCS#11 provider is loaded only for a connection that uses it |
+
+**VLANs and the driver interface**
+
+| Patch | What it does |
+|---|---|
+| `vlan-offload-8021q` | With a driver that offloads VLANs: 802.1Q interfaces on the BSS, stations bound by VLAN ID, per-VLAN group keys, no unicast flooding and a static forwarding entry per client. See [VLANs and the NSS offload](../vlans-and-offload.md). |
+| `vlan-br-port-attrs` | Bridge port parameters (`bridge_hairpin`) on dynamic VLAN interfaces too |
+| `nl80211-sta-dump-mac` | Station reads use only the requested station of a dump, which a kernel without per-link station stats returns whole |
+| `nl80211-sta-vlan-get` | A station on an AP_VLAN interface, which such a dump leaves out, is read with a get |
+| `nl80211-spurious-link-id` | Unexpected-frame events of a non-MLD BSS are not dropped as coming from an unknown link |
