@@ -1,0 +1,2 @@
+# hostapd event of a link measurement request, as a real client answered it.
+<3>LINK-MSR-RESP-RX 20:bd:1d:c2:94:c1 1 23020700000096ff

@@ -8,7 +8,11 @@
 //! must be a BSS of the latest 802.11k round, of the station's SSID. A steer
 //! asks politely (the client may decline and stays where it is) unless it is
 //! forced (a client that declines is disassociated about 10 s later), and
-//! reports the client's answer.
+//! reports the client's answer. A measurement (802.11k) is asked of the
+//! client where it is (see `measure`): the command is answered once hostapd
+//! sent the request, a beacon request's acknowledgement awaited for a
+//! second, and a thread of its own waits for the client's report, which
+//! goes out as an event.
 //! Blocks live in RAM: on each connection the controller sends the whole set
 //! (`SyncBlocks`), which every BSS's deny ACL is made to hold exactly, and
 //! they go back onto a BSS whose hostapd started again without them. A
@@ -19,14 +23,17 @@ use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use u6e_proto::mac;
-use u6e_proto::msg::{Command, CommandKind, CommandResult, Snapshot};
+use u6e_proto::msg::{Band, Command, CommandKind, CommandResult, Event, Measure, Snapshot};
 
 use crate::apply::Radios;
 use crate::clientsock::ClientSocket;
+use crate::measure::{self, Claim, Collect, Running};
 use crate::neighbors::{ANSWER_WAIT, Element, Hostapd, Target};
 use crate::regdomain;
 use crate::{collect, events};
@@ -58,6 +65,9 @@ pub struct Commands {
     targets: Arc<Mutex<Vec<Target>>>,
     blocks: Arc<Blocks>,
     radios: Radios,
+    /// Where a measurement's report goes, and the measurements running.
+    events: SyncSender<Event>,
+    running: Arc<Running>,
 }
 
 /// What a command came to: the replies (or the refusal), and whether every
@@ -66,13 +76,14 @@ type Outcome = Result<String, String>;
 
 impl Commands {
     /// Commands for the hostapds of `dir`, through a client bound in `run`,
-    /// and for the radios through `radios`.
+    /// and for the radios through `radios`; measurements report to `events`.
     pub fn open(
         run: &Path,
         dir: &Path,
         targets: Arc<Mutex<Vec<Target>>>,
         blocks: Arc<Blocks>,
         radios: Radios,
+        events: SyncSender<Event>,
     ) -> io::Result<Self> {
         Ok(Commands {
             hostapd: Hostapd::bind(run, "command", dir)?,
@@ -81,6 +92,8 @@ impl Commands {
             targets,
             blocks,
             radios,
+            events,
+            running: Arc::default(),
         })
     }
 
@@ -88,7 +101,7 @@ impl Commands {
     /// snapshot the link sent last, names the BSSs' BSSIDs for a steer, and
     /// the stations a sync looks for.
     pub fn run(&mut self, c: &Command, last: Option<&Snapshot>) -> CommandResult {
-        let (ok, detail) = match self.carry_out(&c.kind, last) {
+        let (ok, detail) = match self.carry_out(c.id, &c.kind, last) {
             Ok(d) => (true, d),
             Err(d) => (false, d),
         };
@@ -99,7 +112,7 @@ impl Commands {
         }
     }
 
-    fn carry_out(&mut self, kind: &CommandKind, last: Option<&Snapshot>) -> Outcome {
+    fn carry_out(&mut self, id: u64, kind: &CommandKind, last: Option<&Snapshot>) -> Outcome {
         match *kind {
             CommandKind::Kick { mac } => {
                 let mac = station(mac)?;
@@ -149,7 +162,18 @@ impl Commands {
             // The link's session carries a sync out, with the shaper (`limits`).
             CommandKind::SyncLimits { .. } => Err("rate limits are the link's to sync".into()),
             CommandKind::SpeedTest { .. } => Err("speed tests are the link's to run".into()),
-            CommandKind::Measure { .. } => Err("this agent takes no measurements".into()),
+            CommandKind::Measure { mac, measure } => {
+                let mac = station(mac)?;
+                let iface = self.current_bss(mac)?;
+                let band = last
+                    .and_then(|s| {
+                        let bss = s.bsss.iter().find(|b| b.ifname == iface)?;
+                        let radio = s.radios.iter().find(|r| r.phy == bss.phy)?;
+                        Some(radio.band)
+                    })
+                    .ok_or_else(|| format!("{iface}: its band is not in the last snapshot"))?;
+                self.measure(id, &iface, mac, measure, band)
+            }
             CommandKind::Steer {
                 mac,
                 target_bssid,
@@ -179,7 +203,7 @@ impl Commands {
     /// unless it was forced, when the client goes all the same.
     fn steer(&mut self, iface: &str, mac: [u8; 6], to: &Element, force: bool) -> Outcome {
         // Attached before the request, so its answer cannot come first.
-        let events = self.attach(iface);
+        let events = self.attach(iface, "btm");
         let sent = self.ask(iface, &steer_request(mac, to, force))?;
         let Some(events) = events else {
             return Ok(format!("{sent}, the client's answer not watched"));
@@ -200,10 +224,68 @@ impl Commands {
         }
     }
 
-    /// A socket attached to `iface`'s events; `None` when hostapd does not
-    /// confirm in time.
-    fn attach(&self, iface: &str) -> Option<ClientSocket> {
-        let sock = ClientSocket::bind(&self.run, "btm").ok()?;
+    /// Asks `mac` on `iface`, a BSS on `band`, for `m`, and leaves a thread
+    /// to wait for its report, which goes out as an event of command `id`.
+    fn measure(&mut self, id: u64, iface: &str, mac: [u8; 6], m: Measure, band: Band) -> Outcome {
+        let claim = Claim::take(&self.running, mac, iface, m)?;
+        let what = m.name();
+        // Attached before the request, so its answer cannot come first.
+        let sock = self
+            .attach(iface, "rrm")
+            .ok_or_else(|| format!("{iface}: its events cannot be watched"))?;
+        let reply = self.request(iface, &measure::request(mac, m, band));
+        let token = match reply.as_deref().map(str::trim_end) {
+            Ok(r) => r.parse::<u8>().map_err(|_| {
+                format!(
+                    "{iface}: not sent ({r}): the client does not advertise {what} reports, or is not \
+                     authorized"
+                )
+            }),
+            Err(e) => Err(e.clone()),
+        };
+        let token = match token {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = sock.send(b"DETACH");
+                return Err(e);
+            }
+        };
+        let sent = Instant::now();
+        let mut answer = Collect::new(mac, token, m);
+        let mut acked = "";
+        if matches!(m, Measure::Beacon(_)) {
+            let _ = answer.read(&sock, sent + measure::ACK_WAIT, |c| c.acked.is_some());
+            acked = match answer.acked {
+                Some(true) => ", acknowledged",
+                Some(false) => {
+                    let _ = sock.send(b"DETACH");
+                    return Err(format!(
+                        "{iface}: {what} request {token} sent, not acknowledged"
+                    ));
+                }
+                None => ", its acknowledgement not seen",
+            };
+        }
+        let order = collect::bss_order(&self.dir);
+        let bss = order.iter().position(|b| b == iface).unwrap_or(0) as u16;
+        let events = self.events.clone();
+        let until = sent + measure::wait(m);
+        thread::Builder::new()
+            .name("measure".into())
+            .spawn(move || {
+                let _claim = claim;
+                let _ = answer.read(&sock, until, |_| false);
+                let _ = sock.send(b"DETACH");
+                measure::report(&events, id, mac, bss, answer.report());
+            })
+            .map_err(|e| format!("{iface}: {what} request {token} sent, its report lost: {e}"))?;
+        Ok(format!("{iface}: {what} request {token} sent{acked}"))
+    }
+
+    /// A socket attached to `iface`'s events, bound as `what`; `None` when
+    /// hostapd does not confirm in time.
+    fn attach(&self, iface: &str, what: &str) -> Option<ClientSocket> {
+        let sock = ClientSocket::bind(&self.run, what).ok()?;
         sock.connect(self.dir.join(iface)).ok()?;
         // A hostapd that stops reading would block a send for good.
         sock.set_write_timeout(Some(ANSWER_WAIT)).ok()?;
@@ -468,10 +550,14 @@ pub mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::net::UnixDatagram;
+    use std::sync::mpsc::{Receiver, sync_channel};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use u6e_proto::msg::{Bss, RateMode, Station};
+    use u6e_proto::msg::{
+        BeaconMode, Bss, EventKind, LinkReport, MeasureReport, Measurement, Radio, RateMode,
+        Station,
+    };
 
     use crate::testdir::TestDir;
 
@@ -529,6 +615,8 @@ pub mod tests {
         targets: Arc<Mutex<Vec<Target>>>,
         blocks: Arc<Blocks>,
         cmds: Commands,
+        /// The measurements' reports.
+        events: Receiver<Event>,
     }
 
     /// hostapd's answer to `STA <mac>` on `iface`, in its layout.
@@ -598,12 +686,14 @@ pub mod tests {
             let blocks = Arc::new(Blocks::default());
             let run = t.path().join("run");
             let radios = Radios::open(&run, &dir).unwrap();
+            let (tx, events) = sync_channel(16);
             let cmds = Commands::open(
                 &run,
                 &dir,
                 Arc::clone(&targets),
                 Arc::clone(&blocks),
                 radios,
+                tx,
             )
             .unwrap();
             Rig {
@@ -613,6 +703,7 @@ pub mod tests {
                 targets,
                 blocks,
                 cmds,
+                events,
             }
         }
 
@@ -709,7 +800,7 @@ pub mod tests {
         }
     }
 
-    fn kinds(mac: [u8; 6]) -> [CommandKind; 5] {
+    fn kinds(mac: [u8; 6]) -> [CommandKind; 6] {
         [
             CommandKind::Kick { mac },
             CommandKind::Block { mac },
@@ -722,7 +813,159 @@ pub mod tests {
             CommandKind::SyncBlocks {
                 macs: vec![STA, mac],
             },
+            CommandKind::Measure {
+                mac,
+                measure: Measure::Link,
+            },
         ]
+    }
+
+    /// hostapd sending each measurement request as its request 1.
+    fn measures(_: &str, req: &str) -> Option<String> {
+        Some(
+            if req.starts_with("REQ_") {
+                "1\n"
+            } else {
+                "OK\n"
+            }
+            .into(),
+        )
+    }
+
+    /// hostapd refusing each measurement request, as it does for a client
+    /// that does not advertise the measurement.
+    fn refuses(_: &str, req: &str) -> Option<String> {
+        Some(
+            if req.starts_with("REQ_") {
+                "FAIL\n"
+            } else {
+                "OK\n"
+            }
+            .into(),
+        )
+    }
+
+    /// The events of a real client's answers (`measure`'s fixtures), as
+    /// `STA`'s.
+    fn real_answers(req: &str) -> Vec<String> {
+        let fixture = if req.starts_with("REQ_BEACON ") {
+            include_str!("../tests/fixtures/rrm-beacon-table.txt")
+        } else if req.starts_with("REQ_LINK_MEASUREMENT ") {
+            include_str!("../tests/fixtures/rrm-link.txt")
+        } else {
+            return Vec::new();
+        };
+        let sta = mac::format(STA);
+        fixture
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| l.replace("20:bd:1d:c2:94:c1", &sta))
+            .collect()
+    }
+
+    /// The snapshot with each BSS on a 5 GHz radio, as a measurement needs.
+    fn on_5ghz() -> Snapshot {
+        let mut s = snapshot();
+        for b in &mut s.bsss {
+            b.phy = "phy1".into();
+        }
+        s.radios = vec![Radio {
+            phy: "phy1".into(),
+            band: Band::B5,
+            channel: 36,
+            width_mhz: 80,
+            txpower_mbm: 2000,
+            noise_dbm: -95,
+            active_ms: 0,
+            busy_ms: 0,
+            rx_ms: 0,
+            tx_ms: 0,
+            up: true,
+            max_txpower_dbm: 23,
+        }];
+        s
+    }
+
+    fn measure(r: &mut Rig, measure: Measure) -> CommandResult {
+        let kind = CommandKind::Measure { mac: STA, measure };
+        r.cmds.run(&Command { id: 7, kind }, Some(&on_5ghz()))
+    }
+
+    fn measured(r: &Rig) -> Measurement {
+        match r.events.recv_timeout(Duration::from_secs(5)).unwrap().kind {
+            EventKind::Measured(m) => m,
+            k => panic!("not a measurement: {k:?}"),
+        }
+    }
+
+    #[test]
+    fn a_measurement_is_asked_where_the_client_is_and_its_report_sent() {
+        let mut r = Rig::with_events(measures, real_answers);
+        let table = Measure::Beacon(BeaconMode::Table);
+        let res = measure(&mut r, table);
+        assert_eq!(
+            (res.ok, res.detail.as_str()),
+            (true, "wlan5-1: beacon table request 1 sent, acknowledged")
+        );
+        let asked = r.requests();
+        assert_eq!(asked.len(), 1);
+        assert!(
+            asked[0].starts_with("wlan5-1 REQ_BEACON 02:00:00:00:00:01 73ff0000000002ffffffffffff"),
+            "{asked:?}"
+        );
+        let m = measured(&r);
+        assert_eq!((m.id, m.mac, m.bss), (7, STA, 2));
+        let MeasureReport::Beacon(b) = m.report else {
+            panic!("{:?}", m.report);
+        };
+        assert_eq!(
+            (b.mode, b.heard.len(), b.last),
+            (BeaconMode::Table, 16, true)
+        );
+        // Its place was given up with its report: the next one runs.
+        let res = measure(&mut r, Measure::Link);
+        assert_eq!(
+            (res.ok, res.detail.as_str()),
+            (true, "wlan5-1: link measurement request 1 sent")
+        );
+        let m = measured(&r);
+        assert_eq!(
+            m.report,
+            MeasureReport::Link(LinkReport {
+                tx_power_dbm: 7,
+                link_margin_db: 0,
+                rcpi: 150,
+                rsni: 255,
+            })
+        );
+    }
+
+    #[test]
+    fn a_measurement_hostapd_does_not_send_is_refused() {
+        let mut r = Rig::with_events(refuses, real_answers);
+        for m in [Measure::Beacon(BeaconMode::Passive), Measure::Link] {
+            let res = measure(&mut r, m);
+            assert!(!res.ok);
+            assert!(
+                res.detail
+                    .starts_with("wlan5-1: not sent (FAIL): the client does not advertise"),
+                "{}",
+                res.detail
+            );
+        }
+        assert!(r.events.try_recv().is_err());
+        // Without its band, nothing is asked.
+        let mut r = Rig::with_events(measures, real_answers);
+        let kind = CommandKind::Measure {
+            mac: STA,
+            measure: Measure::Link,
+        };
+        let res = r.run(kind);
+        assert_eq!(
+            (res.ok, res.detail.as_str()),
+            (false, "wlan5-1: its band is not in the last snapshot")
+        );
+        assert!(r.requests().is_empty());
     }
 
     /// A command's address is six bytes: the controller makes them only from

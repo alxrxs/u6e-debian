@@ -750,6 +750,18 @@ pub enum Measure {
     Link,
 }
 
+impl Measure {
+    /// The measurement in words.
+    pub fn name(self) -> &'static str {
+        match self {
+            Measure::Beacon(BeaconMode::Passive) => "passive beacon",
+            Measure::Beacon(BeaconMode::Active) => "active beacon",
+            Measure::Beacon(BeaconMode::Table) => "beacon table",
+            Measure::Link => "link measurement",
+        }
+    }
+}
+
 /// How a client measures the BSSs it hears (IEEE 802.11-2020, 9.4.2.20.7).
 ///
 /// On the wire: a change to it bumps [`crate::PROTOCOL`].

@@ -41,6 +41,7 @@ mod helper;
 mod kmsg;
 mod limits;
 mod link;
+mod measure;
 mod neighbors;
 mod netcheck;
 mod nl80211;
@@ -153,8 +154,11 @@ fn start_link(
         }
     };
     let (run, ctrl) = (clientsock::run_dir(), Path::new(neighbors::HOSTAPD));
+    // The events and the measurements' reports, which go out as events.
+    let (tx, rx) = sync_channel(256);
     let commands = apply::Radios::open(&run, ctrl).and_then(|radios| {
-        command::Commands::open(&run, ctrl, Arc::clone(targets), Arc::clone(blocks), radios)
+        let (targets, blocks) = (Arc::clone(targets), Arc::clone(blocks));
+        command::Commands::open(&run, ctrl, targets, blocks, radios, tx.clone())
     });
     let hello = link::local_hello();
     let worker = neighbors::Hostapd::bind(&run, "apply", ctrl).and_then(|h| {
@@ -178,7 +182,6 @@ fn start_link(
             return;
         }
     };
-    let (tx, rx) = sync_channel(256);
     if let Err(e) = events::Events::spawn(tx) {
         eprintln!("u6e-agent: events: {e}; the link carries snapshots only");
     }
