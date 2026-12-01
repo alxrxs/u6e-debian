@@ -76,6 +76,7 @@ With a driver that offloads VLANs, our hostapd patch changes how VLANs are set u
 - **A VLAN's group key is installed on the BSS interface** with its VLAN ID, so the NSS gets a group key per VLAN.
 - **No unicast flooding**: each VLAN interface is a bridge port with `unicast_flood` off.
 - **Each station is pinned**: hostapd adds a static FDB entry for the station's address on its VLAN interface while it is bound there, and removes it when the station leaves the VLAN or the BSS.
+- **A station that moves is unpinned first**: before pinning a station to a VLAN interface, hostapd deletes its entry on the bridge's other ports. The deletion is what tells the NSS connection manager (ECM) to drop the station's offloaded connections, so a station that moves between two BSSs of the access point (from 5 GHz to 6 GHz, say) keeps its connections; moving the entry in place would leave them pointed at the BSS it left. (`pkg/hostapd/vlan-fdb-unpin.patch`)
 
 The last two matter because the NSS hands a unicast frame to whichever station has its destination address. A frame a VLAN's bridge flooded out of its Wi-Fi port would otherwise reach a station of another VLAN, still carrying the foreign VLAN tag. (`pkg/hostapd/vlan-offload-8021q.patch`)
 
