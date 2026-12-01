@@ -1,13 +1,15 @@
 #!/bin/bash
 # Start the site's SSIDs (WIFI_SSIDS in site.conf) on the radios of the AP
-# running our image, each a line name|kind|bands|VLAN:
+# running our image, each a line name|kind|bands|VLAN[|options]:
 #   sae      WPA3-Personal with FT
 #   ent      WPA3-Enterprise with FT, authenticated over RadSec (RADIUS over
 #            TLS, RFC 6614) to the site's RADIUS server
 #   psk-mab  WPA2-Personal plus RADIUS MAC authentication, for clients that can
 #            do nothing newer
-# on the bands named (24 5 6). An sae client goes into the SSID's VLAN; an ent
-# or psk-mab client into the one of WIFI_VLANS that RADIUS assigns, and
+#   owe      Enhanced Open (OWE); option transition: OWE transition mode, an
+#            open BSS for clients without OWE beside a hidden OWE BSS
+# on the bands named (24 5 6). An sae or owe client goes into the SSID's VLAN;
+# an ent or psk-mab client into the one of WIFI_VLANS that RADIUS assigns, and
 # without one it is refused. Each VLAN is an 802.1Q interface on the BSS,
 # bridged into br<its VLAN>, which floods no unicast to it and knows each of
 # its clients by a static entry (hostapd), and the NSS offload keeps every
@@ -89,18 +91,22 @@ qos_map_set=8,1,18,3,20,3,22,3,24,4,26,4,28,4,30,4,32,4,34,4,36,4,38,4,40,5,44,6
 # driver can't replace it safely: traffic stops until the client is dropped);
 # a client asking for one is disconnected and reconnects instead.
 
-# Every BSS with protected management frames (sae, ent): Agile Multiband and
-# Optimized Connectivity require them.
-pmf() { # <VLAN>
+# Every BSS with protected management frames (sae, ent, owe): Agile Multiband
+# and Optimized Connectivity require them. OWE has no FT.
+pmf() { # <VLAN> [noft]
 	cat <<PMF
 rsn_pairwise=CCMP GCMP-256
 group_mgmt_cipher=AES-128-CMAC
 ieee80211w=2
 ocv=1
 ssid_protection=1
+PMF
+	[ "${2:-}" = noft ] || cat <<FT
 ft_over_ds=0
 r0kh=ff:ff:ff:ff:ff:ff * $FTKEY
 r1kh=00:00:00:00:00:00 00:00:00:00:00:00 $FTKEY
+FT
+	cat <<PMF
 mbo=1
 oce=4
 oce_ip_subnet_id=$(subnet_id "$1")
@@ -143,9 +149,18 @@ ${s}_server_private_key_passwd=$RADSEC_PASS"
 	done
 fi
 
-# One SSID's own lines, by kind.
-kind() { # <name> <kind> <VLAN> <iface>
-	echo "ssid=$1"
+# Whether an SSID line's options name one.
+has() { case " $1 " in *" $2 "*) ;; *) return 1 ;; esac; }
+
+# One SSID's own lines, by kind; open is the open BSS of an owe SSID in
+# transition mode, given its OWE BSS's interface, and an owe BSS given the
+# open one's is the hidden OWE BSS beside it.
+kind() { # <name> <kind> <VLAN> <iface> <options> [<transition iface>]
+	if [ "$2" = owe ] && [ -n "${6:-}" ]; then
+		echo "ssid=owe-$(mdid "$1")"
+	else
+		echo "ssid=$1"
+	fi
 	case $2 in
 	sae)
 		# WPA3-Personal on every band: 6 GHz admits nothing else, and clients
@@ -198,6 +213,37 @@ dynamic_vlan=2
 vlan_file=/run/hostapd-u6e/$4.vlan
 $radius
 MAB
+		;;
+	owe)
+		# Enhanced Open (OWE, RFC 8110): no password, but each client agrees
+		# a key of its own with the AP (groups 19-21). default_vlanid
+		# (pkg/hostapd/default-vlanid.patch) puts every client in the SSID's
+		# VLAN, tagged like a RADIUS-assigned one. OWE has no FT. Alone, it
+		# tells clients never to take this SSID open (transition disable bit
+		# 3); in transition mode it is hidden, and the open BSS names it.
+		cat <<OWE
+default_vlanid=$3
+vlan_file=/run/hostapd-u6e/$4.vlan
+wpa_key_mgmt=OWE
+owe_groups=19 20 21
+OWE
+		if [ -n "${6:-}" ]; then
+			printf 'ignore_broadcast_ssid=1\nowe_transition_ifname=%s\n' "$6"
+		else
+			echo transition_disable=0x08
+		fi
+		pmf "$3" noft ;;
+	open)
+		# OWE transition mode's open BSS, for clients without OWE: no
+		# encryption (wpa=0 over the common wpa=2) and no PMF, its clients in
+		# the SSID's VLAN. Its beacons name the OWE BSS, which OWE clients
+		# join instead.
+		cat <<OPEN
+wpa=0
+default_vlanid=$3
+vlan_file=/run/hostapd-u6e/$4.vlan
+owe_transition_ifname=$6
+OPEN
 		;;
 	*) echo "unknown SSID kind: $2" >&2; exit 1 ;;
 	esac
@@ -256,30 +302,53 @@ bss_extra() { # <band> <kind> <BSS number on the radio>
 # the AP). Prints the AP-side commands; collects each SSID's interfaces in
 # group[] for the neighbor reports.
 declare -a group
+bss_name() { # <band> <BSS number on the radio>
+	if [ "$2" = 0 ]; then echo "wlan$1"; else echo "wlan$1-$2"; fi
+}
 radio_conf() { # <band>
-	local n=0 e name kind bands vlan iface
+	local n=0 e name kind bands vlan opts o subs sub iface other g
 	echo "cat > /run/u6e-wifi/wlan$1.conf <<'EOF'"
 	for i in "${!WIFI_SSIDS[@]}"; do
 		e=${WIFI_SSIDS[$i]}
-		IFS='|' read -r name kind bands vlan <<<"$e"
+		IFS='|' read -r name kind bands vlan opts <<<"$e"
 		case " $bands " in *" $1 "*) ;; *) continue ;; esac
 		[ "$1:$kind" != 6:psk-mab ] || { echo "$name: 6 GHz admits only WPA3" >&2; exit 1; }
-		if [ $n = 0 ]; then
-			iface=wlan$1
-			printf 'interface=%s\n%s\n%s\n' $iface "$radio" "$(radio_lines $1)"
-		else
-			iface=wlan$1-$n
-			printf 'bss=%s\n' $iface
-		fi
-		if [ "$1:${WIFI_6_MBSSID:-0}" = 6:1 ]; then
-			echo "bssid=@MB$n@"
-		elif [ $n != 0 ]; then
-			echo "bssid=@LA$n@"
-		fi
-		printf '%s\n%s\n%s\nnas_identifier=%s-%s\n' "$bss" "$(kind "$name" $kind $vlan $iface)" \
-			"$(bss_extra $1 $kind $n)" "$AP" $iface
-		group[$i]="${group[$i]:-} $iface"
-		n=$((n + 1))
+		for o in $opts; do
+			case $kind:$o in
+			owe:transition) ;;
+			*) echo "$name: no option $o for kind $kind" >&2; exit 1 ;;
+			esac
+		done
+		# OWE transition mode: the open BSS, then the hidden OWE BSS, each
+		# naming the other. 6 GHz admits no open BSS, so there the OWE BSS
+		# runs alone, visible.
+		subs=$kind
+		[ "$1:$kind" = 6:owe ] || ! has "$opts" transition || subs="open owe"
+		for sub in $subs; do
+			iface=$(bss_name "$1" $n) other=
+			case $sub:$subs in
+			"open:open owe") other=$(bss_name "$1" $((n + 1))) ;;
+			"owe:open owe") other=$(bss_name "$1" $((n - 1))) ;;
+			esac
+			if [ $n = 0 ]; then
+				printf 'interface=%s\n%s\n%s\n' $iface "$radio" "$(radio_lines $1)"
+			else
+				printf 'bss=%s\n' $iface
+			fi
+			if [ "$1:${WIFI_6_MBSSID:-0}" = 6:1 ]; then
+				echo "bssid=@MB$n@"
+			elif [ $n != 0 ]; then
+				echo "bssid=@LA$n@"
+			fi
+			printf '%s\n%s\n%s\nnas_identifier=%s-%s\n' "$bss" \
+				"$(kind "$name" $sub $vlan $iface "$opts" $other)" "$(bss_extra $1 $sub $n)" "$AP" $iface
+			# The OWE BSSs of an SSID in transition mode report each other,
+			# not the open ones: a group of their own, after the SSIDs'.
+			g=$i
+			[ "$sub" != owe ] || ! has "$opts" transition || g=$((i + ${#WIFI_SSIDS[@]}))
+			group[$g]="${group[$g]:-} $iface"
+			n=$((n + 1))
+		done
 	done
 	echo "EOF"
 }

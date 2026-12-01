@@ -21,17 +21,18 @@ The access point has no battery-backed clock, and hostapd checks the RADIUS serv
 
 ## Kinds of SSID
 
-Each SSID in `WIFI_SSIDS` has one of three kinds (see [Configuration](configuration.md#the-ssid-list)).
+Each SSID in `WIFI_SSIDS` has one of four kinds, and some kinds take options, each off unless the SSID names it (see [Configuration](configuration.md#the-ssid-list)).
 
-| | `sae` | `ent` | `psk-mab` |
-|---|---|---|---|
-| Security | WPA3-Personal | WPA3-Enterprise Only Mode | WPA2-Personal plus RADIUS MAC authentication |
-| Key management | SAE and SAE-EXT-KEY, with FT | 802.1X with SHA-256, with FT | WPA-PSK |
-| Ciphers | CCMP and GCMP-256 for clients; group traffic CCMP-128 | CCMP and GCMP-256; group traffic CCMP-128 | CCMP |
-| Protected management frames | Required | Required | Off |
-| Client VLAN | The SSID's VLAN, through the password | Assigned by RADIUS; refused without one | Assigned by RADIUS; refused without one |
-| Bands | 2.4, 5, 6 GHz | 2.4, 5, 6 GHz | 2.4 and 5 GHz only |
-| OCE, MBO, FT | Yes | Yes | No |
+| | `sae` | `ent` | `psk-mab` | `owe` |
+|---|---|---|---|---|
+| Security | WPA3-Personal | WPA3-Enterprise Only Mode | WPA2-Personal plus RADIUS MAC authentication | Enhanced Open: no password, a key of each client's own |
+| Key management | SAE and SAE-EXT-KEY, with FT | 802.1X with SHA-256, with FT | WPA-PSK | OWE, groups 19, 20 and 21 |
+| Ciphers | CCMP and GCMP-256 for clients; group traffic CCMP-128 | CCMP and GCMP-256; group traffic CCMP-128 | CCMP | CCMP and GCMP-256; group traffic CCMP-128 |
+| Protected management frames | Required | Required | Off | Required |
+| Client VLAN | The SSID's VLAN, through the password | Assigned by RADIUS; refused without one | Assigned by RADIUS; refused without one | The SSID's VLAN (`default_vlanid`) |
+| Bands | 2.4, 5, 6 GHz | 2.4, 5, 6 GHz | 2.4 and 5 GHz only | 2.4, 5, 6 GHz |
+| OCE, MBO, FT | Yes | Yes | No | OCE and MBO; no FT, which OWE does not have |
+| Options | | | | `transition` |
 
 **`sae`.** SAE runs with groups 19, 20 and 21 and hash-to-element only (`sae_pwe=1`), as 6 GHz admits no other method. Clients that support SAE-EXT-KEY with GCMP-256 use it; the others keep SAE. WPA3 is used on every band, because 6 GHz admits nothing else and clients only treat the 6 GHz network as the same one when 2.4 and 5 GHz offer the same security.
 
@@ -39,7 +40,15 @@ Each SSID in `WIFI_SSIDS` has one of three kinds (see [Configuration](configurat
 
 **`psk-mab`.** This is for clients that can do nothing newer. RADIUS checks the client's MAC address and assigns its VLAN. Without protected management frames, it offers no Agile Multiband, Optimized Connectivity or fast transition.
 
-The transition-disable indication is set on the WPA3 kinds, so clients stop falling back to older modes.
+**`owe`.** Enhanced Open (RFC 8110) is for networks without a password, such as a guest network: each client agrees a key of its own with the access point, so its traffic is encrypted, but nothing is authenticated. Every client lands in the SSID's VLAN through `default_vlanid` (our hostapd patch). OWE has no fast transition, so a roam is a full, password-free association.
+
+The transition-disable indication is set on the WPA3 kinds and on `owe` without `transition`, so clients stop falling back to older modes.
+
+### Options
+
+**`transition` (on `owe`).** OWE transition mode, for sites with clients that lack OWE: on 2.4 and 5 GHz the SSID is a visible open BSS plus a hidden OWE BSS. Each names the other in its OWE Transition Mode element, so an OWE client that sees the open SSID joins the OWE BSS instead, and a client without OWE joins the open BSS. Both put their clients in the SSID's VLAN. 6 GHz admits no open network, so there the OWE BSS runs alone under the SSID's name. Neighbor reports pair the OWE BSSs with each other and the open ones with each other.
+
+With the NSS offload, a client of the open BSS associates and is bound to its VLAN but passes no data: the driver authorizes a station in the NSS only when it installs the station's key, and an open station has none.
 
 ## RADIUS over TLS
 
@@ -54,7 +63,7 @@ Our hostapd patches let RADIUS over TLS carry several messages in flight; see [h
 
 ## VLANs
 
-Every client is in a VLAN: a `sae` client in its SSID's, an `ent` or `psk-mab` client in the one RADIUS assigns from `WIFI_VLANS`. Each VLAN is an 802.1Q interface on the client's BSS and a port of that VLAN's bridge `br<id>`.
+Every client is in a VLAN: a `sae` or `owe` client in its SSID's, an `ent` or `psk-mab` client in the one RADIUS assigns from `WIFI_VLANS`. Each VLAN is an 802.1Q interface on the client's BSS and a port of that VLAN's bridge `br<id>`.
 
 With the NSS offload, keeping VLANs apart takes several cooperating pieces in the driver, the radio firmware and hostapd. [VLANs and the NSS offload](vlans-and-offload.md) explains them.
 
@@ -94,7 +103,7 @@ Two settings protect clients from disruptive rekeys:
 
 ## 6 GHz
 
-- **WPA3 only**, with hash-to-element SAE.
+- **WPA3 and OWE only**, with hash-to-element SAE; an `owe` SSID's OWE BSS runs there alone, without the open BSS of transition mode.
 - **Discovery**: the 2.4 and 5 GHz beacons announce the 6 GHz BSSs (Reduced Neighbor Report), which is how most clients find 6 GHz at all, and 6 GHz sends FILS Discovery frames every 20 ms between beacons.
 - **Co-located ESS**: every 6 GHz BSS has its SSID on 2.4 or 5 GHz of the same access point, which it says (`member_of_colocated_6ghz_ess`), so clients that know it can skip scanning 6 GHz for it.
 - **Multiple BSSID** (`WIFI_6_MBSSID=1`): all 6 GHz networks share one beacon. Only the transmitted BSS sends FILS Discovery. Every 6 GHz client must parse the set.
@@ -119,7 +128,7 @@ Every radio runs 802.11n and 802.11ax; 5 GHz also runs 802.11ac when its site li
 - **HT and VHT capabilities** read from the radios (LDPC, STBC, short guard interval and others), so Wi-Fi 4 and 5 clients get them.
 - **802.11d and 802.11h**: country information and spectrum management, with a 0 dB power constraint on every channel.
 - **DTIM**: 1 on 2.4 GHz, 3 on 5 and 6 GHz.
-- **2.4 GHz basic rates**: the WPA3 networks are OFDM only, so their beacons and management frames go at 6 Mbit/s rather than 1 (OCE wants at least 5.5). `psk-mab` keeps the 802.11b rates for the cheapest IoT radios.
+- **2.4 GHz basic rates**: the WPA3 and OWE networks are OFDM only, so their beacons and management frames go at 6 Mbit/s rather than 1 (OCE wants at least 5.5). `psk-mab` keeps the 802.11b rates for the cheapest IoT radios.
 
 ## Channels and power
 

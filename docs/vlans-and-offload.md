@@ -86,6 +86,7 @@ Since no BSS interface is in a bridge, fast roaming needs one more setting: host
 `boot/wifi-up.sh` gives every SSID a VLAN file that maps each of `WIFI_VLANS` to an interface `<bss>.<id>` in bridge `br<id>`:
 
 - A `sae` client's password carries its SSID's VLAN (`sae_password=…|vlanid=<id>`), so it is tagged like a RADIUS-assigned one.
+- An `owe` client, which has no password, gets its SSID's VLAN from `default_vlanid=<id>` (our `pkg/hostapd/default-vlanid.patch`): the VLAN of every station that gets none from RADIUS or a password. It is tagged the same way.
 - `ent` and `psk-mab` SSIDs require a VLAN from RADIUS (`dynamic_vlan=2`); a client without one is refused.
 - Group frames go out per VLAN under the VLAN's group key; multicast-to-unicast conversion stays off, because it converts only untagged frames and every client's frames are tagged on its BSS.
 - `bridge_hairpin` lets a client's group frames reach the other clients of its own BSS and VLAN.
@@ -95,6 +96,7 @@ Since no BSS interface is in a bridge, fast roaming needs one more setting: host
 - **Unicast between two clients of one BSS** is forwarded inside the NSS and never reaches the host. Neither the client guards nor a capture can see it.
 - **The client guards** treat each per-VLAN 802.1Q interface as a Wi-Fi port of its VLAN's bridge, and ban VLAN-tagged frames from clients, since Wi-Fi ports are untagged. See [u6e-guard](../pkg/u6e-guard/README.md).
 - **Rate limits**: a per-VLAN interface takes no NSS shaper, so download limits are shaped on the BSS interface, which carries its VLANs' traffic. See [u6e-shaper](../pkg/u6e-shaper/README.md).
+- **Open stations pass no data.** The driver authorizes a station in the NSS only when it installs the station's key, and a station of an open BSS (an `owe` SSID's transition mode) has none: it associates and is bound to its VLAN, but the NSS drops its frames.
 - **The agent** reads each station's VLAN from hostapd, the only record of it once every station sits on its BSS's interface. See [u6e-agent](../pkg/u6e-agent/README.md).
 
 ## Sources
@@ -106,4 +108,5 @@ Since no BSS interface is in a bridge, fast roaming needs one more setting: host
 | `backports/patches/0199-wifi-ath11k-have-the-radio-pad-a-VLAN-station-s-fram.patch` | The radio pads VLAN stations' frames |
 | `backports/patches/0200-wifi-mac80211-prevent-AP-VLAN-tx-from-other-interfac.patch` | mac80211 sends a VLAN's frames only to its stations (upstream fix) |
 | `pkg/hostapd/vlan-offload-8021q.patch` | 802.1Q interfaces, binding by VLAN ID, per-VLAN group keys, no unicast flooding, static FDB entries |
-| `boot/wifi-up.sh` | VLAN files, `sae` VLAN passwords, `dynamic_vlan`, no multicast-to-unicast, hairpin |
+| `pkg/hostapd/default-vlanid.patch` | `default_vlanid`: the VLAN of a station that gets none from RADIUS or a password |
+| `boot/wifi-up.sh` | VLAN files, `sae` VLAN passwords, `owe` default VLANs, `dynamic_vlan`, no multicast-to-unicast, hairpin |

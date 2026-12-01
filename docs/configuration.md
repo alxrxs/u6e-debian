@@ -53,7 +53,7 @@ The bridges run without multicast snooping: with no multicast querier on a VLAN,
 | Setting | Example | What it does |
 |---|---|---|
 | `WIFI_COUNTRY` | `KR` | The regulatory country, applied to every radio before hostapd starts. Check what your country allows. |
-| `WIFI_SSIDS` | see below | One line per SSID: `name\|kind\|bands\|VLAN`. |
+| `WIFI_SSIDS` | see below | One line per SSID: `name\|kind\|bands\|VLAN[\|options]`. |
 | `WIFI_24` | `"hw_mode=g`<br>`channel=13"` | The 2.4 GHz radio's own hostapd lines (mode, channel, width). |
 | `WIFI_5` | `hw_mode=a`, `channel=149`, … | The 5 GHz radio's hostapd lines. The template sets it per access point. |
 | `WIFI_6` | `op_class=134`, `channel=53`, … | The 6 GHz radio's hostapd lines. The template sets it per access point. |
@@ -64,7 +64,7 @@ The bridges run without multicast snooping: with no multicast querier on a VLAN,
 
 ### The SSID list
 
-Each line of `WIFI_SSIDS` is `name|kind|bands|VLAN`:
+Each line of `WIFI_SSIDS` is `name|kind|bands|VLAN`, optionally followed by `|options`:
 
 ```sh
 WIFI_SSIDS=(
@@ -77,11 +77,26 @@ WIFI_SSIDS=(
 | Field | Values |
 |---|---|
 | `name` | The SSID |
-| `kind` | `sae` (WPA3-Personal), `ent` (WPA3-Enterprise over RadSec) or `psk-mab` (WPA2-Personal plus RADIUS MAC authentication) |
-| `bands` | Any of `24`, `5` and `6`. 6 GHz admits WPA3 only, so `psk-mab` cannot use it. |
-| `VLAN` | The SSID's default VLAN. A `sae` client always lands here; RADIUS assigns `ent` and `psk-mab` clients to one of `WIFI_VLANS`. |
+| `kind` | `sae` (WPA3-Personal), `ent` (WPA3-Enterprise over RadSec), `psk-mab` (WPA2-Personal plus RADIUS MAC authentication) or `owe` (Enhanced Open) |
+| `bands` | Any of `24`, `5` and `6`. 6 GHz admits only WPA3 and OWE, so `psk-mab` cannot use it. |
+| `VLAN` | The SSID's default VLAN. A `sae` or `owe` client always lands here; RADIUS assigns `ent` and `psk-mab` clients to one of `WIFI_VLANS`. |
+| `options` | Optional, space-separated; each is off unless named. `transition` on an `owe` SSID (see below). Any other option is refused. |
 
-The first SSID on a radio uses the radio's own interface (`wlan5`); each further one gets a BSS of its own (`wlan5-1`, `wlan5-2`, …).
+The first SSID on a radio uses the radio's own interface (`wlan5`); each further one gets a BSS of its own (`wlan5-1`, `wlan5-2`, …). An `owe` SSID with `transition` takes two BSSs on 2.4 and 5 GHz.
+
+| Option | Kind | What it does |
+|---|---|---|
+| `transition` | `owe` | OWE transition mode: on 2.4 and 5 GHz, a visible open BSS for clients without OWE beside a hidden OWE BSS (SSID `owe-<4 hex digits>`, from the name). 6 GHz runs the OWE BSS alone. |
+
+Both BSSs of transition mode put their clients in the SSID's VLAN, but with the NSS offload a client of the open BSS passes no data; see [VLANs and the NSS offload](vlans-and-offload.md#what-it-means-for-the-rest-of-the-system). [Wi-Fi](wifi.md#options) describes each option.
+
+```sh
+WIFI_SSIDS=(
+	"example-enterprise|ent|5 6|20"
+	"example-open|owe|24 5 6|20|transition"
+	"example|sae|24 5 6|20"
+)
+```
 
 ### Radio lines
 

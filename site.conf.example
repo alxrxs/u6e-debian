@@ -73,10 +73,12 @@ stock_password() { cat ~/.config/u6e/stock-password; }
 # (hostapd lines). The example is stock's plan in South Korea (KR); check what
 # your country allows.
 WIFI_COUNTRY=KR
-# One SSID per line: name|kind|bands|VLAN. kind: sae (WPA3-Personal), ent
-# (WPA3-Enterprise over RadSec) or psk-mab (WPA2-Personal plus RADIUS MAC
-# authentication); bands: any of 24 5 6 (6 GHz: WPA3 only); VLAN: the default
-# one, RADIUS may assign another of WIFI_VLANS.
+# One SSID per line: name|kind|bands|VLAN[|options]. kind: sae (WPA3-Personal),
+# ent (WPA3-Enterprise over RadSec), psk-mab (WPA2-Personal plus RADIUS MAC
+# authentication) or owe (Enhanced Open); bands: any of 24 5 6 (6 GHz: no
+# psk-mab); VLAN: the default one, RADIUS may assign another of WIFI_VLANS.
+# options (space-separated, each off unless named): transition on owe (an open
+# BSS beside a hidden OWE one, except on 6 GHz).
 WIFI_SSIDS=(
 	"example-enterprise|ent|5 6|42"
 	"example-iot|psk-mab|24 5|42"

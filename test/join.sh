@@ -1,8 +1,8 @@
 #!/bin/bash
 # Join one of the site's SSIDs from the test client as its kind requires (sae:
 # FT-SAE/SAE, ent: FT-EAP/EAP-SHA256 with wifi_test_eap's account, psk-mab:
-# WPA2-PSK), get an address, ping the gateway 20 times, and report what the
-# supplicant saw. PMF kinds enforce beacon protection, so a beacon that fails
+# WPA2-PSK, owe: OWE), get an address, ping the gateway 20 times, and report
+# what the supplicant saw. PMF kinds enforce beacon protection, so a beacon that fails
 # its MIC shows as a disconnect.
 #   test/join.sh "<SSID>" [<BSSID>]
 # KEYS=1 also prints the BIGTK (key ID and key), for test/bip-verify.py.
@@ -25,6 +25,7 @@ done
 		printf '\tkey_mgmt=FT-EAP WPA-EAP-SHA256\n\tieee80211w=2\n\tbeacon_prot=1\n\teap=PEAP\n\tphase2="auth=MSCHAPV2"\n'
 		printf '\tidentity="%s"\n\tpassword="%s"\n\tca_cert="/run/u6e-test-ca.pem"\n' "$id" "$pw" ;;
 	psk-mab) printf '\tkey_mgmt=WPA-PSK\n\tpsk="%s"\n' "$(wifi_psk "$ssid")" ;;
+	owe) printf '\tkey_mgmt=OWE\n\tieee80211w=2\n' ;;
 	esac
 	echo '}'
 } | client 'sudo sh -c "umask 077; cat > /run/u6e-test.conf"'
