@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Tue, 1 Dec 2026 23:00:00 +0200
+Subject: [PATCH] VLAN: Default VLAN ID for stations without one
+
+A station gets a VLAN ID from a RADIUS server, wpa_psk_file,
+sae_password or an accept_mac_file entry. A station of an open or OWE
+BSS has none of these short of listing every MAC address, so it stayed
+on the BSS interface: such a BSS could not put its stations in a VLAN
+the way a SAE BSS does with sae_password's vlanid.
+
+Add default_vlanid: the VLAN ID of a station the MAC address ACLs accept
+without one of their own. Any later source (RADIUS, a PSK or SAE
+password) still overrides it, and the VLAN must be in vlan_file.
+
+Assisted-by: LLM
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+--- a/src/ap/ap_config.h
++++ b/src/ap/ap_config.h
+@@ -125,6 +125,7 @@
+ #define DYNAMIC_VLAN_NAMING_END 2
+ 	int vlan_naming;
+ 	int per_sta_vif;
++	int default_vlanid;
+ #ifdef CONFIG_FULL_DYNAMIC_VLAN
+ 	char *vlan_tagged_interface;
+ #endif /* CONFIG_FULL_DYNAMIC_VLAN */
+--- a/hostapd/config_file.c
++++ b/hostapd/config_file.c
+@@ -3595,6 +3595,16 @@
+ 		bss->ssid.dynamic_vlan = atoi(pos);
+ 	} else if (os_strcmp(buf, "per_sta_vif") == 0) {
+ 		bss->ssid.per_sta_vif = atoi(pos);
++	} else if (os_strcmp(buf, "default_vlanid") == 0) {
++		int val = atoi(pos);
++
++		if (val < 0 || val > MAX_VLAN_ID) {
++			wpa_printf(MSG_ERROR,
++				   "Line %d: invalid default_vlanid %d",
++				   line, val);
++			return 1;
++		}
++		bss->ssid.default_vlanid = val;
+ 	} else if (os_strcmp(buf, "vlan_file") == 0) {
+ 		if (hostapd_config_read_vlan_file(bss, pos)) {
+ 			wpa_printf(MSG_ERROR, "Line %d: failed to read VLAN file '%s'",
+--- a/src/ap/ap_config.c
++++ b/src/ap/ap_config.c
+@@ -1525,6 +1525,22 @@
+ 	}
+ #endif /* CONFIG_OCV */
+ 
++#ifndef CONFIG_NO_VLAN
++	if (full_config && bss->ssid.default_vlanid) {
++		struct vlan_description vlan_desc;
++
++		os_memset(&vlan_desc, 0, sizeof(vlan_desc));
++		vlan_desc.notempty = 1;
++		vlan_desc.untagged = bss->ssid.default_vlanid;
++		if (!hostapd_vlan_valid(bss->vlan, &vlan_desc)) {
++			wpa_printf(MSG_ERROR,
++				   "default_vlanid %d is not a VLAN of vlan_file",
++				   bss->ssid.default_vlanid);
++			return -1;
++		}
++	}
++#endif /* CONFIG_NO_VLAN */
++
+ #ifdef CONFIG_SAE_PK
+ 	if (full_config && hostapd_sae_pk_in_use(bss) &&
+ 	    hostapd_sae_pk_password_without_pk(bss)) {
+--- a/src/ap/ieee802_11_auth.c
++++ b/src/ap/ieee802_11_auth.c
+@@ -256,6 +256,13 @@
+ 	os_memset(out, 0, sizeof(*out));
+ 
+ 	res = hostapd_check_acl(hapd, addr, &out->vlan_id);
++#ifndef CONFIG_NO_VLAN
++	if (res == HOSTAPD_ACL_ACCEPT && !out->vlan_id.notempty &&
++	    hapd->conf->ssid.default_vlanid) {
++		out->vlan_id.notempty = 1;
++		out->vlan_id.untagged = hapd->conf->ssid.default_vlanid;
++	}
++#endif /* CONFIG_NO_VLAN */
+ 	if (res != HOSTAPD_ACL_PENDING)
+ 		return res;
+ 
+--- a/hostapd/hostapd.conf
++++ b/hostapd/hostapd.conf
+@@ -1826,6 +1826,13 @@
+ # 1 = enabled
+ #per_sta_vif=0
+ 
++# VLAN ID of a station the MAC address ACLs accept without a VLAN ID of their
++# own, e.g., every station of an open or OWE BSS with macaddr_acl=0. Another
++# source of a VLAN ID (a RADIUS server, wpa_psk_file, sae_password) still
++# overrides it. The VLAN needs an entry in vlan_file.
++# 0 = none (default): such a station stays on the BSS interface
++#default_vlanid=0
++
+ # VLAN interface list for dynamic VLAN mode is read from a separate text file.
+ # This list is used to map VLAN ID from the RADIUS server to a network
+ # interface. Each station is bound to one interface in the same way as with
