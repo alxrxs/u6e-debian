@@ -54,8 +54,6 @@ The transition-disable indication carries the SAE-PK bit too, so a client that j
 
 **`transition` (on `owe`).** OWE transition mode, for sites with clients that lack OWE: on 2.4 and 5 GHz the SSID is a visible open BSS plus a hidden OWE BSS. Each names the other in its OWE Transition Mode element, so an OWE client that sees the open SSID joins the OWE BSS instead, and a client without OWE joins the open BSS. Both put their clients in the SSID's VLAN. 6 GHz admits no open network, so there the OWE BSS runs alone under the SSID's name. Neighbor reports pair the OWE BSSs with each other and the open ones with each other.
 
-With the NSS offload, a client of the open BSS associates and is bound to its VLAN but passes no data: the driver authorizes a station in the NSS only when it installs the station's key, and an open station has none.
-
 ## RADIUS over TLS
 
 `ent` and `psk-mab` SSIDs use RADIUS over TLS (RadSec, RFC 6614), spoken directly by hostapd:

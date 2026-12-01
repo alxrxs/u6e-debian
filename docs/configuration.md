@@ -91,7 +91,7 @@ The first SSID on a radio uses the radio's own interface (`wlan5`); each further
 | `hs20` | `ent` | Hotspot 2.0 (Passpoint), described by `WIFI_HS20_*`; see [Hotspot 2.0](#hotspot-20-passpoint). Authentication stays the SSID's 802.1X over RadSec. |
 | `transition` | `owe` | OWE transition mode: on 2.4 and 5 GHz, a visible open BSS for clients without OWE beside a hidden OWE BSS (SSID `owe-<4 hex digits>`, from the name). 6 GHz runs the OWE BSS alone. |
 
-Both BSSs of transition mode put their clients in the SSID's VLAN, but with the NSS offload a client of the open BSS passes no data; see [VLANs and the NSS offload](vlans-and-offload.md#what-it-means-for-the-rest-of-the-system). [Wi-Fi](wifi.md#options) describes each option.
+Both BSSs of transition mode put their clients in the SSID's VLAN. [Wi-Fi](wifi.md#options) describes each option.
 
 ```sh
 WIFI_SSIDS=(

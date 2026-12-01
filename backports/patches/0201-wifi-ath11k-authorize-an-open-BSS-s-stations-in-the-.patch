@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Tue, 1 Dec 2026 23:30:08 +0200
+Subject: [PATCH] wifi: ath11k: authorize an open BSS's stations in the NSS
+
+The NSS forwards a peer's data only once the host authorizes it, which
+ath11k did only in set_key, with the peer's key. A station of an open
+BSS installs no key, so it associated, became authorized in mac80211
+and then passed no frame: an OWE transition network's open BSS let no
+client through.
+
+Authorize an AP station's NSS peer when it becomes authorized without a
+pairwise key; a station with one stays authorized by set_key.
+
+Assisted-by: LLM
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+ drivers/net/wireless/ath/ath11k/mac.c | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
+index ed1cfdd..ece693e 100644
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -10488,6 +10488,18 @@ exit:
+ 	return ret;
+ }
+ 
++static bool ath11k_mac_peer_has_ucast_key(struct ath11k_peer *peer)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(peer->keys); i++)
++		if (peer->keys[i] &&
++		    (peer->keys[i]->flags & IEEE80211_KEY_FLAG_PAIRWISE))
++			return true;
++
++	return false;
++}
++
+ static int ath11k_mac_station_add(struct ath11k *ar,
+ 				  struct ieee80211_vif *vif,
+ 				  struct ieee80211_sta *sta)
+@@ -10841,8 +10853,18 @@ static int ath11k_mac_op_sta_state(struct ieee80211_hw *hw,
+ 		spin_lock_bh(&ar->ab->base_lock);
+ 
+ 		peer = ath11k_peer_find(ar, arvif->vdev_id, sta->addr);
+-		if (peer)
++		if (peer) {
+ 			peer->is_authorized = true;
++			/* The NSS passes a peer's data only once it is
++			 * authorized, which set_key does with its key; a
++			 * station of an open BSS installs none.
++			 */
++			if (vif->type == NL80211_IFTYPE_AP &&
++			    !ath11k_mac_peer_has_ucast_key(peer) &&
++			    ath11k_nss_set_peer_authorize(ar, peer->peer_id))
++				ath11k_warn(ar->ab, "failed to authorize open peer %pM in nss\n",
++					    sta->addr);
++		}
+ 
+ 		spin_unlock_bh(&ar->ab->base_lock);
+ 

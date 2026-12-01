@@ -96,7 +96,7 @@ Since no BSS interface is in a bridge, fast roaming needs one more setting: host
 - **Unicast between two clients of one BSS** is forwarded inside the NSS and never reaches the host. Neither the client guards nor a capture can see it.
 - **The client guards** treat each per-VLAN 802.1Q interface as a Wi-Fi port of its VLAN's bridge, and ban VLAN-tagged frames from clients, since Wi-Fi ports are untagged. See [u6e-guard](../pkg/u6e-guard/README.md).
 - **Rate limits**: a per-VLAN interface takes no NSS shaper, so download limits are shaped on the BSS interface, which carries its VLANs' traffic. See [u6e-shaper](../pkg/u6e-shaper/README.md).
-- **Open stations pass no data.** The driver authorizes a station in the NSS only when it installs the station's key, and a station of an open BSS (an `owe` SSID's transition mode) has none: it associates and is bound to its VLAN, but the NSS drops its frames.
+- **Open stations are authorized without a key.** The NSS passes a station's data only once the driver authorizes it, which happens when the station's key is installed. A station of an open BSS (an `owe` SSID's transition mode) has no key, so the driver authorizes it when mac80211 marks it authorized. (`backports/patches/0201`)
 - **The agent** reads each station's VLAN from hostapd, the only record of it once every station sits on its BSS's interface. See [u6e-agent](../pkg/u6e-agent/README.md).
 
 ## Sources
@@ -107,6 +107,7 @@ Since no BSS interface is in a bridge, fast roaming needs one more setting: host
 | `backports/patches/0198-wifi-ath11k-separate-an-offloaded-AP-s-VLANs-with-NS.patch` | ath11k runs the NSS in multipass mode |
 | `backports/patches/0199-wifi-ath11k-have-the-radio-pad-a-VLAN-station-s-fram.patch` | The radio pads VLAN stations' frames |
 | `backports/patches/0200-wifi-mac80211-prevent-AP-VLAN-tx-from-other-interfac.patch` | mac80211 sends a VLAN's frames only to its stations (upstream fix) |
+| `backports/patches/0201-wifi-ath11k-authorize-an-open-BSS-s-stations-in-the-.patch` | ath11k authorizes an open BSS's stations in the NSS, which install no key |
 | `pkg/hostapd/vlan-offload-8021q.patch` | 802.1Q interfaces, binding by VLAN ID, per-VLAN group keys, no unicast flooding, static FDB entries |
 | `pkg/hostapd/default-vlanid.patch` | `default_vlanid`: the VLAN of a station that gets none from RADIUS or a password |
 | `boot/wifi-up.sh` | VLAN files, `sae` VLAN passwords, `owe` default VLANs, `dynamic_vlan`, no multicast-to-unicast, hairpin |
