@@ -61,16 +61,18 @@ bridge_hairpin=1
 prune_roamed_sta=1
 wpa_deny_ptk0_rekey=2
 bss_load_update_period=50
-esp=1
+esp=2
 interworking=1
 access_network_type=0
 internet=1
 qos_map_set=8,1,18,3,20,3,22,3,24,4,26,4,28,4,30,4,32,4,34,4,36,4,38,4,40,5,44,6,46,6,0,63,255,255,255,255,255,255,255,255,255,255,255,255,255,255"
 # ftm_responder: Fine Timing Measurement responder (802.11-2024 11.21.6), so
-# clients can range to the AP for indoor location. esp: Estimated Service
-# Parameters, so clients can estimate their throughput. qos_map_set: RFC
-# 8325's DSCP to user priority mapping (CS6/CS7 stay best effort), so clients
-# mark their uplink the way the network does.
+# clients can range to the AP for indoor location. esp=2: Estimated Service
+# Parameters, so clients can estimate their throughput, in probe responses
+# only: the radio firmware rewrites the element in every beacon with its own
+# values, no available airtime among them (pkg/hostapd/esp-probe-resp-only.patch).
+# qos_map_set: RFC 8325's DSCP to user priority mapping (CS6/CS7 stay best
+# effort), so clients mark their uplink the way the network does.
 # Each VLAN's group frames reach its clients under that VLAN's group key; no
 # multicast_to_unicast, which converts only untagged frames, and every
 # client's frames are tagged on its BSS. bridge_hairpin: the bridge sends a
