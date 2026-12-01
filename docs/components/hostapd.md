@@ -10,7 +10,7 @@ The hostapd package the images run: a pinned upstream development snapshot, buil
 |---|---|
 | Upstream source | hostap `main` at commit `5b156e272a0266ca6be0f394192bad42b0ff176c` (newer than the 2.12 release: AP-side Wi-Fi QoS Management) |
 | Packaging | Debian's `wpa` 2.11-2 (experimental), fetched from snapshot.debian.org and checked against its SHA-256 |
-| Package version | `2:2.13~git20261001-0+u6e26` |
+| Package version | `2:2.13~git20261001-0+u6e27` |
 | Build profile | `pkg.wpa.nogui noudeb nodoc`, `nocheck`, without hostapd's testing options |
 | Extra features | `pkg/hostapd/hostapd.config`: RADIUS over TLS, proxy ARP, `prune_roamed_sta`, PASN, DPP 3, EAP-TEAP, PMKSA privacy, taxonomy, encrypted association, 802.11be, NAN USD, SQLite, epoll, syslog debug, robust AV |
 
@@ -22,7 +22,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 
 ## The patches
 
-34 patches in `pkg/hostapd/`, applied in the order `build.sh` lists them. 33 are ours, written for upstream submission; each patch's message says what and why. One is an upstream commit newer than the pinned snapshot.
+35 patches in `pkg/hostapd/`, applied in the order `build.sh` lists them. 34 are ours, written for upstream submission; each patch's message says what and why. One is an upstream commit newer than the pinned snapshot.
 
 **Radio and discovery**
 
@@ -83,6 +83,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 | Patch | What it does |
 |---|---|
 | `vlan-offload-8021q` | With a driver that offloads VLANs: 802.1Q interfaces on the BSS, stations bound by VLAN ID, per-VLAN group keys, no unicast flooding and a static forwarding entry per client. See [VLANs and the NSS offload](../vlans-and-offload.md). |
+| `ft-iface` | `ft_iface` names the interface FT's frames to other access points (RRB and the FT OUI frames) use, instead of the bridge: with VLAN offload no BSS is in a bridge, and these frames must reach the other access points. |
 | `vlan-br-port-attrs` | Bridge port parameters (`bridge_hairpin`) on dynamic VLAN interfaces too |
 | `nl80211-sta-dump-mac` | Station reads use only the requested station of a dump, which a kernel without per-link station stats returns whole |
 | `nl80211-sta-vlan-get` | A station on an AP_VLAN interface, which such a dump leaves out, is read with a get |

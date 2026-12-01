@@ -54,36 +54,36 @@ Each access point is self-contained: Wi-Fi starts on every boot with nothing els
 
 These are the 802.11 amendments and Wi-Fi Alliance programs the access points use, what each gives clients, and how it is confirmed on this hardware. Several are implemented or completed here, in [our hostapd patches](docs/components/hostapd.md) or our ath11k patches (`backports/patches`), because stock hostapd or the driver lacked them for an access point.
 
-**Status key:** *on air*: seen working in captures or by real clients; *measured*: timed or counted on the access points; *hwsim*: the patch carries hostapd hwsim tests; *advertised*: offered to clients but not exercised here.
+**Status key:** *on air*: seen working on the current image, in captures or with a test client; *measured*: timed or counted on the access points; *hwsim*: the patch also carries hostapd hwsim tests; *advertised*: offered to clients, but the test client cannot use it, so it is unverified here.
 
 **Security**
 
 | Standard | What it gives clients | How it is done here | Status |
 |---|---|---|---|
-| WPA3-Personal: SAE with hash-to-element, SAE-EXT-KEY (AKMs 24/25), groups 19–21, GCMP-256 | Password logins that resist offline guessing, with 256-bit ciphers for clients that support them | hostapd, on every band; clients without GCMP-256 keep SAE with CCMP | On air: clients negotiate SAE-EXT-KEY with GCMP-256 |
-| WPA3-Enterprise: 802.1X with the SHA-256 AKM, RADIUS over TLS (RFC 6614) | Per-user logins checked by your RADIUS server over an encrypted link | hostapd's own RadSec client; our `radius-tls-stream-framing` and `openssl-keep-pending-tls-data` keep several RADIUS messages in flight correct | On air |
+| WPA3-Personal: SAE with hash-to-element, SAE-EXT-KEY (AKMs 24/25), groups 19–21, GCMP-256 | Password logins that resist offline guessing, with 256-bit ciphers for clients that support them | hostapd, on every band; clients without GCMP-256 keep SAE with CCMP | On air: SAE-EXT-KEY with GCMP-256 and groups 19, 20 and 21; plain SAE with CCMP |
+| WPA3-Enterprise: 802.1X with the SHA-256 AKM, RADIUS over TLS (RFC 6614) | Per-user logins checked by your RADIUS server over an encrypted link | hostapd's own RadSec client; our `radius-tls-stream-framing` and `openssl-keep-pending-tls-data` keep several RADIUS messages in flight correct | On air with real clients |
 | Protected management frames (802.11w), operating channel validation, SSID protection (802.11-2024) | Forged disconnects, channel-switch tricks and SSID downgrades are rejected | Required on WPA3 SSIDs; our `sa-query-replace-assoc` ends a stale association cleanly when a client returns | On air |
-| Beacon protection (BIGTK) | Clients can reject forged beacons | Our ath11k patches 0180, 0190 and 0191: the radio firmware signs beacons with the current BIGTK | On air on 5 and 6 GHz, with a client enforcing it; not offered on 2.4 GHz, whose firmware's beacon signatures do not verify |
+| Beacon protection (BIGTK) | Clients can reject forged beacons | Our ath11k patches 0180, 0190 and 0191: the radio firmware signs beacons with the current BIGTK | On air on 5 and 6 GHz: every captured beacon's signature verifies against the client's key; not offered on 2.4 GHz, whose firmware's signatures do not verify |
 
 **Roaming and network selection**
 
 | Standard | What it gives clients | How it is done here | Status |
 |---|---|---|---|
-| Fast BSS transition (802.11r), over the air | Roaming without a full new login | FT-SAE and FT-EAP; keys pulled between access points; our `ft-pmksa-xxkey` and `mbssid-nontx-mde` | Measured: about 200 ms per roam between access points |
-| Radio resource management (802.11k): neighbor reports, link measurement | Clients learn the other access points and can measure their link | `u6e-agent` exchanges neighbor lists between access points; our `nr-mobility-domain` and `rrm-link-measurement-responder` | On air; hwsim |
-| Wireless network management (802.11v): BSS transition, WNM sleep | The network can suggest a better access point; clients sleep longer | hostapd; our `btm-query-candidates` answers a client's query with a candidate list | hwsim |
-| Interworking (802.11u): ANQP, QoS map | Clients query network details before joining, and mark their traffic as the network does (RFC 8325) | Our `anqp-neighbor-report` adds the Neighbor Report ANQP-element | hwsim |
-| Agile Multiband (MBO) | Band and access point steering hints | hostapd; our `mbo-cell-pref-optional` sends the cellular preference only to cellular clients | hwsim |
-| Optimized Connectivity (OCE) | Faster, more reliable connections: broadcast probe responses, RSSI-based rejection, transmit power and IP subnet hints | Our `oce-ap-probe-handling`, `oce-tx-power-ip-subnet`, `oce-colocated-rnr-ap-channel-report`, `oce-rssi-reject-single-ie`; OFDM-only beacons on WPA3 2.4 GHz SSIDs | On air; hwsim |
+| Fast BSS transition (802.11r), over the air | Roaming without a full new login | FT-SAE and FT-EAP; keys pulled between access points over the SSID's VLAN bridge (our `ft-iface`); our `ft-pmksa-xxkey` and `mbssid-nontx-mde` | Measured: 180–250 ms per roam between access points, 140–260 ms between radios of one |
+| Radio resource management (802.11k): neighbor reports, link measurement | Clients learn the other access points and can measure their link | `u6e-agent` exchanges neighbor lists between access points; our `nr-mobility-domain` and `rrm-link-measurement-responder` | On air: link measurement answered both ways in under 10 ms |
+| Wireless network management (802.11v): BSS transition, WNM sleep | The network can suggest a better access point; clients sleep longer | hostapd; our `btm-query-candidates` answers a client's query with a candidate list | On air: a query gets a candidate list in under 7 ms |
+| Interworking (802.11u): ANQP, QoS map | Clients query network details before joining, and mark their traffic as the network does (RFC 8325) | Our `anqp-neighbor-report` adds the Neighbor Report ANQP-element | On air: the neighbor reports and the QoS map reach the client |
+| Agile Multiband (MBO) | Band and access point steering hints | hostapd; our `mbo-cell-pref-optional` sends the cellular preference only to cellular clients | On air |
+| Optimized Connectivity (OCE) | Faster, more reliable connections: broadcast probe responses, RSSI-based rejection, transmit power and IP subnet hints | Our `oce-ap-probe-handling`, `oce-tx-power-ip-subnet`, `oce-colocated-rnr-ap-channel-report`, `oce-rssi-reject-single-ie`; OFDM-only beacons on WPA3 2.4 GHz SSIDs | On air: capability, transmit power and IP subnet attributes, OFDM-only beacons; RSSI rejection and broadcast probe responses untested |
 
 **Speed, QoS and efficiency**
 
 | Standard | What it gives clients | How it is done here | Status |
 |---|---|---|---|
-| 802.11ax (Wi-Fi 6/6E): MU-MIMO, BSS color, OBSS-PD spatial reuse, TWT responder | Higher throughput in busy air, longer battery life | hostapd and ath11k; 802.11n/ac capabilities listed per radio so older clients use LDPC, STBC and beamforming | On air for HE; TWT and spatial reuse advertised |
-| WMM (802.11e) with U-APSD and admission control | Priority queues and power save | Our `wmm-downlink-medium-time` admits downlink traffic streams with a medium time of zero, as the spec requires | hwsim |
-| Wi-Fi QoS Management: DSCP policy | The network tells clients how to mark their traffic | Our `dscp-policy-fixes`; our ath11k patch 0187 maps DSCP to the radio's queues for offloaded frames as cfg80211 does | hwsim; few clients ask for it |
-| BSS Load and Estimated Service Parameters | Clients estimate load and throughput when choosing an access point | Our `esp-element` (the element is new in hostapd) and `bss-load-unchanged` | hwsim |
+| 802.11ax (Wi-Fi 6/6E): MU-MIMO, BSS color, OBSS-PD spatial reuse, TWT responder | Higher throughput in busy air, longer battery life | hostapd and ath11k; 802.11n/ac capabilities listed per radio so older clients use LDPC, STBC and beamforming | On air: HE, BSS color and the spatial reuse parameters; TWT advertised (the test client cannot request it) |
+| WMM (802.11e) with U-APSD and admission control | Priority queues and power save | Our `wmm-downlink-medium-time` admits downlink traffic streams with a medium time of zero, as the spec requires | Unused: admission control is off on every access category, so clients never ask; a downlink request sent anyway got no response (under investigation) |
+| Wi-Fi QoS Management: DSCP policy | The network tells clients how to mark their traffic | Our `dscp-policy-fixes`; our ath11k patch 0187 maps DSCP to the radio's queues for offloaded frames as cfg80211 does | On air: a policy reaches a client that supports it; few clients do |
+| BSS Load and Estimated Service Parameters | Clients estimate load and throughput when choosing an access point | Our `esp-element` (the element is new in hostapd) and `bss-load-unchanged` | On air in probe responses; in beacons the radio firmware replaces the ESP element with one claiming no available airtime (under investigation) |
 | Airtime fairness (not a standard) | No slow client takes the airtime of the others | Our ath11k patch 0183: the radio firmware schedules airtime per station | Measured: a fair share costs no throughput |
 
 **6 GHz, regulatory and location**
@@ -91,11 +91,11 @@ These are the 802.11 amendments and Wi-Fi Alliance programs the access points us
 | Standard | What it gives clients | How it is done here | Status |
 |---|---|---|---|
 | Reduced Neighbor Report (802.11ax) | Clients find the 6 GHz networks from the 2.4 and 5 GHz beacons, without scanning 6 GHz | hostapd; our `rnr-6ghz-psd` and `rnr-member-colocated-6ghz-ess` fill the fields that let clients skip 6 GHz scans | On air |
-| FILS Discovery (802.11ai) and unsolicited probe responses | Faster 6 GHz scans | Every 20 ms on 6 GHz; our `fils-req-params-length` accepts short FILS Request Parameters | On air |
+| FILS Discovery (802.11ai) | Faster 6 GHz scans | Every 20 ms on 6 GHz; our `fils-req-params-length` accepts short FILS Request Parameters | On air: one frame every 20 ms |
 | 6 GHz transmit power (Transmit Power Envelope, low-power indoor) | Correct power limits under 6 GHz rules | Our ath11k patches 0186 and 0188 send the per-20 MHz limits for an access point | On air |
-| Multiple BSSID (optional) | All 6 GHz SSIDs in one beacon | hostapd with `WIFI_6_MBSSID`; our `mbssid-aid-pool` and `mbssid-nontx-mde` | Optional, off by default |
-| 802.11d and 802.11h | The country and a power constraint advertised on every band | hostapd | On air |
-| Fine timing measurement (802.11mc) responder | Time-of-flight ranging for indoor location | All three radios offer it | Advertised |
+| Multiple BSSID (optional) | All 6 GHz SSIDs in one beacon | hostapd with `WIFI_6_MBSSID`; our `mbssid-aid-pool` and `mbssid-nontx-mde` | On air where enabled |
+| 802.11d and 802.11h | The country on every band, and a power constraint on 5 and 6 GHz | hostapd | On air |
+| Fine timing measurement (802.11mc) responder | Time-of-flight ranging for indoor location | All three radios offer it | Advertised (the test client's driver has no ranging support) |
 
 The full list of our hostapd patches is in [hostapd](docs/components/hostapd.md), and the feature settings are explained in [Wi-Fi](docs/wifi.md).
 

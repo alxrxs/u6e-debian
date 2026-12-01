@@ -79,6 +79,8 @@ With a driver that offloads VLANs, our hostapd patch changes how VLANs are set u
 
 The last two matter because the NSS hands a unicast frame to whichever station has its destination address. A frame a VLAN's bridge flooded out of its Wi-Fi port would otherwise reach a station of another VLAN, still carrying the foreign VLAN tag. (`pkg/hostapd/vlan-offload-8021q.patch`)
 
+Since no BSS interface is in a bridge, fast roaming needs one more setting: hostapd sends the frames it exchanges with the other access points during a fast transition (RRB and the FT OUI frames) on the BSS's bridge by default. `ft_iface=br<VLAN>` (our `pkg/hostapd/ft-iface.patch`) sends them on the SSID's VLAN bridge instead, which reaches the other access points over the uplink.
+
 ### 6. The Wi-Fi configuration ties it together
 
 `boot/wifi-up.sh` gives every SSID a VLAN file that maps each of `WIFI_VLANS` to an interface `<bss>.<id>` in bridge `br<id>`:
