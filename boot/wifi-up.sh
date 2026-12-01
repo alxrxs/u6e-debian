@@ -63,7 +63,6 @@ bss_transition=1
 wnm_sleep_mode=1
 bridge_hairpin=1
 prune_roamed_sta=1
-wpa_deny_ptk0_rekey=2
 bss_load_update_period=50
 esp=2
 interworking=1
@@ -89,9 +88,6 @@ qos_map_set=8,1,18,3,20,3,22,3,24,4,26,4,28,4,30,4,32,4,34,4,36,4,38,4,40,5,44,6
 # the other AP is dropped here when that AP's Layer 2 Update frame arrives;
 # otherwise one that still ACKs some frames on this channel (Apple devices
 # on AWDL) stays a ghost the NSS forwards its BSS neighbours' traffic to.
-# wpa_deny_ptk0_rekey=2: never rekey a client's pairwise key in place (the
-# driver can't replace it safely: traffic stops until the client is dropped);
-# a client asking for one is disconnected and reconnects instead.
 
 # Every BSS with protected management frames (sae, ent, owe): Agile Multiband
 # and Optimized Connectivity require them. OWE has no FT.
@@ -243,15 +239,13 @@ SAE
 		pmf "$3" ;;
 	ent)
 		# WPA3-Enterprise Only Mode (WPA3 3.5 3.2): 802.1X with SHA-256 plus
-		# FT, never SHA-1. No periodic EAP reauthentication: each one ends in
-		# an in-place pairwise rekey.
+		# FT, never SHA-1.
 		cat <<ENT
 mobility_domain=$(mdid "$1")
 ft_iface=br$3
 transition_disable=0x04
 wpa_key_mgmt=WPA-EAP-SHA256 FT-EAP
 ieee8021x=1
-eap_reauth_period=0
 radius_request_cui=1
 dynamic_vlan=2
 vlan_file=/run/hostapd-u6e/$4.vlan
@@ -342,15 +336,22 @@ radio_lines() { # <band>
 	   [ "${WIFI_6_MBSSID:-0}" = 0 ] || echo mbssid=1 ;;
 	esac
 }
+# A client's pairwise key is rekeyed in place (an EAP reauthentication, the
+# client's request) on 5 and 6 GHz, whose driver replaces it safely
+# (wpa_deny_ptk0_rekey=1; backports/patches/0202). On 2.4 GHz the radio never
+# delivers the rekey's first EAPOL-Key message, so such a client is
+# disconnected and reconnects instead (=2), and an ent client is not
+# reauthenticated periodically there.
 bss_extra() { # <band> <kind> <BSS number on the radio>
 	case $1 in
 	24)
-		printf 'rnr=1\ndtim_period=1\n'
+		printf 'rnr=1\ndtim_period=1\nwpa_deny_ptk0_rekey=2\n'
+		[ "$2" != ent ] || echo eap_reauth_period=0
 		[ "$2" = psk-mab ] ||
 			printf 'supported_rates=60 90 120 180 240 360 480 540\nbasic_rates=60 120 240\n' ;;
-	5) printf 'rnr=1\ndtim_period=3\n' ;;
+	5) printf 'rnr=1\ndtim_period=3\nwpa_deny_ptk0_rekey=1\n' ;;
 	6)
-		printf 'dtim_period=3\nmember_of_colocated_6ghz_ess=1\n'
+		printf 'dtim_period=3\nmember_of_colocated_6ghz_ess=1\nwpa_deny_ptk0_rekey=1\n'
 		# In a Multiple BSSID set only the transmitted BSS sends FILS Discovery.
 		[ "${WIFI_6_MBSSID:-0}" = 0 ] || [ "$3" = 0 ] &&
 			echo fils_discovery_max_interval=20 ;;
