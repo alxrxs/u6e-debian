@@ -1,0 +1,84 @@
+From 6b65954f9a84a5b47ac5785afb9c9f16dd02abdf Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Tue, 1 Dec 2026 18:35:08 +0200
+Subject: [PATCH] AP: Set the FTM bit in the own neighbor report
+
+The BSSID Information field of a Neighbor Report element has an FTM
+subfield (IEEE Std 802.11-2024, 9.4.2.35) that indicates that the
+reported AP is an FTM responder, so that a STA can pick the APs to range
+with from a neighbor report, a BSS Transition Management Request
+candidate list or the Neighbor Report ANQP-element. hostapd advertised
+an FTM responder (ftm_responder=1 with a driver that supports one) only
+in the Extended Capabilities element and left the subfield zero in the
+own neighbor report, from which all these entries are built.
+
+Set the FTM subfield in the own neighbor report when the BSS is
+configured as an FTM responder and the driver supports one, which is
+when hostapd enables the responder in the driver.
+
+Assisted-by: LLM
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+ hostapd/hostapd.conf    |  6 ++++--
+ src/ap/neighbor_db.c    |  3 +++
+ tests/hwsim/test_rrm.py | 13 +++++++++++++
+ 3 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/hostapd/hostapd.conf b/hostapd/hostapd.conf
+index 15441aaa5..159713151 100644
+--- a/hostapd/hostapd.conf
++++ b/hostapd/hostapd.conf
+@@ -3594,8 +3594,10 @@ own_ip_addr=127.0.0.1
+ #rrm_beacon_report=1
+ 
+ # Publish fine timing measurement (FTM) responder functionality
+-# This parameter only controls publishing via Extended Capabilities element.
+-# Actual functionality is managed outside hostapd.
++# This parameter controls publishing via Extended Capabilities element and, if
++# the driver supports an FTM responder, the FTM subfield of the BSSID
++# Information field in the own neighbor report. Actual functionality is managed
++# outside hostapd.
+ #ftm_responder=0
+ 
+ # Publish fine timing measurement (FTM) initiator functionality
+diff --git a/src/ap/neighbor_db.c b/src/ap/neighbor_db.c
+index 7f049b899..f2c1ce105 100644
+--- a/src/ap/neighbor_db.c
++++ b/src/ap/neighbor_db.c
+@@ -276,6 +276,9 @@ void hostapd_neighbor_set_own_report(struct hostapd_data *hapd)
+ 		bssid_info |= NEI_REP_BSSID_INFO_HE;
+ 	if (eht)
+ 		bssid_info |= NEI_REP_BSSID_INFO_EHT;
++	if (hapd->conf->ftm_responder &&
++	    (hapd->iface->drv_flags & WPA_DRIVER_FLAGS_FTM_RESPONDER))
++		bssid_info |= NEI_REP_BSSID_INFO_FTM;
+ #ifdef CONFIG_IEEE80211R_AP
+ 	/* The own MDE is identical to itself (IEEE Std 802.11-2024, 9.4.2.35) */
+ 	if (hapd->conf->wpa && wpa_key_mgmt_ft(hapd->conf->wpa_key_mgmt))
+diff --git a/tests/hwsim/test_rrm.py b/tests/hwsim/test_rrm.py
+index 14a42d40c..09f19c10b 100644
+--- a/tests/hwsim/test_rrm.py
++++ b/tests/hwsim/test_rrm.py
+@@ -85,6 +85,19 @@ def test_rrm_own_nr_mobility_domain(dev, apdev):
+     if own_nr_bssid_info(hapd2) & (1 << 10):
+         raise Exception("Mobility Domain bit set without FT")
+ 
++def test_rrm_own_nr_ftm(dev, apdev):
++    """Own neighbor report and the FTM bit"""
++    params = {"ssid": "test", "rrm_neighbor_report": "1",
++              "ftm_responder": "1"}
++    hapd = hostapd.add_ap(apdev[0], params)
++    if not own_nr_bssid_info(hapd) & (1 << 13):
++        raise Exception("FTM bit not set with an FTM responder")
++
++    params = {"ssid": "test", "rrm_neighbor_report": "1"}
++    hapd2 = hostapd.add_ap(apdev[1], params)
++    if own_nr_bssid_info(hapd2) & (1 << 13):
++        raise Exception("FTM bit set without an FTM responder")
++
+ def test_rrm_neighbor_db(dev, apdev):
+     """hostapd ctrl_iface SET_NEIGHBOR"""
+     params = {"ssid": "test", "rrm_neighbor_report": "1"}
+-- 
+2.47.3
+

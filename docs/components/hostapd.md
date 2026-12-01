@@ -10,7 +10,7 @@ The hostapd package the images run: a pinned upstream development snapshot, buil
 |---|---|
 | Upstream source | hostap `main` at commit `5b156e272a0266ca6be0f394192bad42b0ff176c` (newer than the 2.12 release: AP-side Wi-Fi QoS Management) |
 | Packaging | Debian's `wpa` 2.11-2 (experimental), fetched from snapshot.debian.org and checked against its SHA-256 |
-| Package version | `2:2.13~git20261001-0+u6e27` |
+| Package version | `2:2.13~git20261001-0+u6e28` |
 | Build profile | `pkg.wpa.nogui noudeb nodoc`, `nocheck`, without hostapd's testing options |
 | Extra features | `pkg/hostapd/hostapd.config`: RADIUS over TLS, proxy ARP, `prune_roamed_sta`, PASN, DPP 3, EAP-TEAP, PMKSA privacy, taxonomy, encrypted association, 802.11be, NAN USD, SQLite, epoll, syslog debug, robust AV |
 
@@ -22,7 +22,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 
 ## The patches
 
-35 patches in `pkg/hostapd/`, applied in the order `build.sh` lists them. 34 are ours, written for upstream submission; each patch's message says what and why. One is an upstream commit newer than the pinned snapshot.
+38 patches in `pkg/hostapd/`, applied in the order `build.sh` lists them. 37 are ours, written for upstream submission; each patch's message says what and why. One is an upstream commit newer than the pinned snapshot.
 
 **Radio and discovery**
 
@@ -35,6 +35,8 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 | `mbssid-aid-pool` | A Multiple BSSID set's association IDs return to the pool they came from, so a new client never gets the ID of one still associated |
 | `bss-load-unchanged` | The BSS Load refresh updates the beacon only when the element changes |
 | `esp-element` | The Estimated Service Parameters element |
+| `esp-probe-resp-only` | `esp=2`: the Estimated Service Parameters element in probe responses only, for radio firmware that rewrites it in every beacon with values of its own |
+| `fils-discovery-mbssid-present` | FILS Discovery frames of a Multiple BSSID set say so in their capabilities (the Multiple BSSIDs Presence Indicator) |
 
 **Roaming and steering**
 
@@ -44,6 +46,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 | `btm-query-candidates` | BSS Transition Management Query candidates |
 | `rrm-link-measurement-responder` | A Link Measurement responder |
 | `nr-mobility-domain` | The Mobility Domain bit in neighbor reports |
+| `nr-ftm-responder` | The FTM bit in the own neighbor report of an FTM responder, so every neighbor report, candidate list and ANQP neighbor report entry marks it |
 | `anqp-neighbor-report` | The Neighbor Report ANQP element |
 | `ft-pmksa-xxkey` | An FT 4-way handshake keeps the key it took from a PMKSA cache entry, which a client returning to a stale association would otherwise replace mid-handshake |
 | `sa-query-replace-assoc` | A client returning after the SA Query timed out starts a new association instead of being refused or disconnected |

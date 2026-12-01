@@ -1,0 +1,180 @@
+From 621b17d87f0b241a0fd5077de99c75d791d70c61 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Tue, 1 Dec 2026 18:36:20 +0200
+Subject: [PATCH] AP: Allow the ESP element in Probe Response frames only
+
+Some drivers offload beaconing to firmware that has an Estimated
+Service Parameters Inbound element of its own: Qualcomm 802.11ax
+firmware (ath11k, IPQ5018 and QCN9074) finds the element in the Beacon
+template and overwrites its ESP Information field with values of its
+own (on air, AC_BE with A-MSDU and A-MPDU, a 16 MPDU block ack window,
+an Estimated Air Time Fraction of 0 and a 5 ms PPDU duration target)
+on every BSS, whatever the template carried. Its air time fraction is a
+single value for the radio, where hostapd's estimate is per BSS, so the
+two cannot be made consistent, and a Beacon frame that claims no
+available air time makes STAs that read it pass the AP over.
+
+Add esp=2, which includes the element in Probe Response frames only,
+where hostapd's own estimate reaches the STAs.
+
+Assisted-by: LLM
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+ hostapd/config_file.c       |  9 ++++++++-
+ hostapd/hostapd.conf        |  4 +++-
+ src/ap/ap_config.h          |  2 +-
+ src/ap/beacon.c             |  4 ++--
+ src/ap/ieee802_11.h         |  2 +-
+ src/ap/ieee802_11_shared.c  |  5 +++--
+ tests/hwsim/test_ap_open.py | 30 ++++++++++++++++++++++++++++++
+ 7 files changed, 48 insertions(+), 8 deletions(-)
+
+diff --git a/hostapd/config_file.c b/hostapd/config_file.c
+index e2b5c788e..7c09ea3f9 100644
+--- a/hostapd/config_file.c
++++ b/hostapd/config_file.c
+@@ -3460,7 +3460,14 @@ static int hostapd_config_fill(struct hostapd_config *conf,
+ 		}
+ 		bss->bss_load_update_period = val;
+ 	} else if (os_strcmp(buf, "esp") == 0) {
+-		bss->esp = atoi(pos);
++		int val = atoi(pos);
++
++		if (val < 0 || val > 2) {
++			wpa_printf(MSG_ERROR, "Line %d: invalid esp %d",
++				   line, val);
++			return 1;
++		}
++		bss->esp = val;
+ 	} else if (os_strcmp(buf, "chan_util_avg_period") == 0) {
+ 		int val = atoi(pos);
+ 
+diff --git a/hostapd/hostapd.conf b/hostapd/hostapd.conf
+index 159713151..e01812619 100644
+--- a/hostapd/hostapd.conf
++++ b/hostapd/hostapd.conf
+@@ -601,7 +601,9 @@ wmm_ac_vo_acm=0
+ # equally between it and the associated STAs. This requires
+ # bss_load_update_period to be set.
+ # 0 = disabled (default)
+-# 1 = enabled
++# 1 = in Beacon and Probe Response frames
++# 2 = in Probe Response frames only, for a driver whose firmware replaces the
++#     element in the Beacon frames it transmits with values of its own
+ #esp=0
+ 
+ # Channel utilization averaging period (in BUs)
+diff --git a/src/ap/ap_config.h b/src/ap/ap_config.h
+index eb3f98535..1b6a0c081 100644
+--- a/src/ap/ap_config.h
++++ b/src/ap/ap_config.h
+@@ -302,7 +302,7 @@ struct hostapd_bss_config {
+ 	int dtim_period;
+ 	unsigned int bss_load_update_period;
+ 	unsigned int chan_util_avg_period;
+-	bool esp; /* Estimated Service Parameters Inbound element */
++	u8 esp; /* Estimated Service Parameters Inbound element */
+ 
+ 	int ieee802_1x; /* use IEEE 802.1X */
+ 	int eapol_version;
+diff --git a/src/ap/beacon.c b/src/ap/beacon.c
+index 4e1a82777..098d69b37 100644
+--- a/src/ap/beacon.c
++++ b/src/ap/beacon.c
+@@ -969,7 +969,7 @@ static u8 * hostapd_probe_resp_fill_elems(struct hostapd_data *hapd,
+ 	pos = hostapd_eid_chsw_wrapper(hapd, pos);
+ 
+ 	pos = hostapd_eid_rnr(hapd, pos, WLAN_FC_STYPE_PROBE_RESP, true);
+-	pos = hostapd_eid_esp(hapd, pos);
++	pos = hostapd_eid_esp(hapd, pos, WLAN_FC_STYPE_PROBE_RESP);
+ 	pos = hostapd_eid_fils_indic(hapd, pos, 0);
+ 
+ 	/* Max Channel Switch Time element */
+@@ -2598,7 +2598,7 @@ int ieee802_11_build_ap_params(struct hostapd_data *hapd,
+ 	tailpos = hostapd_eid_chsw_wrapper(hapd, tailpos);
+ 
+ 	tailpos = hostapd_eid_rnr(hapd, tailpos, WLAN_FC_STYPE_BEACON, true);
+-	tailpos = hostapd_eid_esp(hapd, tailpos);
++	tailpos = hostapd_eid_esp(hapd, tailpos, WLAN_FC_STYPE_BEACON);
+ 	tailpos = hostapd_eid_fils_indic(hapd, tailpos, 0);
+ 
+ 	/* Max Channel Switch Time element */
+diff --git a/src/ap/ieee802_11.h b/src/ap/ieee802_11.h
+index d5fbb2c22..21e628ec2 100644
+--- a/src/ap/ieee802_11.h
++++ b/src/ap/ieee802_11.h
+@@ -234,7 +234,7 @@ void ap_copy_sta_supp_op_classes(struct sta_info *sta,
+ 				 size_t supp_op_classes_len);
+ 
+ u8 * hostapd_eid_fils_indic(struct hostapd_data *hapd, u8 *eid, int hessid);
+-u8 * hostapd_eid_esp(struct hostapd_data *hapd, u8 *eid);
++u8 * hostapd_eid_esp(struct hostapd_data *hapd, u8 *eid, u16 stype);
+ bool hostapd_oce_lower_band(struct hostapd_data *hapd);
+ size_t hostapd_eid_ap_channel_report_len(struct hostapd_data *hapd);
+ u8 * hostapd_eid_ap_channel_report(struct hostapd_data *hapd, u8 *eid);
+diff --git a/src/ap/ieee802_11_shared.c b/src/ap/ieee802_11_shared.c
+index c33798a67..0192f0a2c 100644
+--- a/src/ap/ieee802_11_shared.c
++++ b/src/ap/ieee802_11_shared.c
+@@ -1011,14 +1011,15 @@ void ap_copy_sta_supp_op_classes(struct sta_info *sta,
+ }
+ 
+ 
+-u8 * hostapd_eid_esp(struct hostapd_data *hapd, u8 *eid)
++u8 * hostapd_eid_esp(struct hostapd_data *hapd, u8 *eid, u16 stype)
+ {
+ 	struct hostapd_iface *iface = hapd->iface;
+ 	unsigned int other, avail, fraction;
+ 	u8 ac_info;
+ 	bool ht;
+ 
+-	if (!hapd->conf->esp || !hapd->conf->bss_load_update_period)
++	if (!hapd->conf->esp || !hapd->conf->bss_load_update_period ||
++	    (hapd->conf->esp == 2 && stype == WLAN_FC_STYPE_BEACON))
+ 		return eid;
+ 
+ 	ht = hapd->iconf->ieee80211n && !hapd->conf->disable_11n;
+diff --git a/tests/hwsim/test_ap_open.py b/tests/hwsim/test_ap_open.py
+index 40d2f9015..271449eda 100644
+--- a/tests/hwsim/test_ap_open.py
++++ b/tests/hwsim/test_ap_open.py
+@@ -297,6 +297,36 @@ def test_ap_esp_disabled(dev, apdev):
+             raise Exception("Unexpected ESP element")
+         pos = pos[2 + pos[1]:]
+ 
++def test_ap_esp_probe_resp_only(dev, apdev):
++    """AP with the ESP element in Probe Response frames only"""
++    hapd = hostapd.add_ap(apdev[0],
++                          {"ssid": "open",
++                           "bss_load_update_period": "10",
++                           "esp": "2"})
++    bssid = hapd.own_addr()
++    dev[0].flush_scan_cache()
++    for i in range(10):
++        dev[0].scan(freq="2412")
++        bss = dev[0].get_bss(bssid)
++        if bss and 'beacon_ie' in bss:
++            break
++        time.sleep(0.2)
++    if not bss or 'beacon_ie' not in bss:
++        raise Exception("Did not find Beacon IEs")
++
++    def has_esp(ies):
++        pos = bytes.fromhex(ies)
++        while len(pos) >= 3:
++            if pos[0] == 255 and pos[1] >= 1 and pos[2] == 11:
++                return True
++            pos = pos[2 + pos[1]:]
++        return False
++
++    if not has_esp(bss['ie']):
++        raise Exception("No ESP element in Probe Response frames")
++    if has_esp(bss['beacon_ie']):
++        raise Exception("Unexpected ESP element in Beacon frames")
++
+ def test_ap_bss_load_fail(dev, apdev):
+     """BSS Load update failing to get survey data"""
+     hapd = hostapd.add_ap(apdev[0],
+-- 
+2.47.3
+

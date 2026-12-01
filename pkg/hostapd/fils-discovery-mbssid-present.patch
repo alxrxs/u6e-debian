@@ -1,0 +1,40 @@
+From d18d652f0aeaf2b0b1cf2192a8802afcafe38fde Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Tue, 1 Dec 2026 18:35:26 +0200
+Subject: [PATCH] AP: Indicate a Multiple BSSID set in FILS Discovery frames
+
+The FD Capability subfield of a FILS Discovery frame has a Multiple
+BSSIDs Presence Indicator (IEEE Std 802.11-2024, FILS Discovery frame
+format) that is set to 1 when the AP that transmits the frame is a
+member of a multiple BSSID set; in such a set only the transmitted BSSID
+sends FILS Discovery frames, and the indicator tells a scanning STA that
+the Beacon or Probe Response frame it would get carries the other BSSs
+of the set in a Multiple BSSID element. hostapd defined the bit but
+never set it, so a 6 GHz AP running a set (mbssid=1) told STAs that it
+had a single BSS.
+
+Set the indicator when Multiple BSSID is enabled and the interface has
+more than one BSS, as the Multiple BSSID element is then included.
+
+Assisted-by: LLM
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+ src/ap/beacon.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/ap/beacon.c b/src/ap/beacon.c
+index 7152db64b..4e1a82777 100644
+--- a/src/ap/beacon.c
++++ b/src/ap/beacon.c
+@@ -2149,6 +2149,8 @@ static u16 hostapd_fils_discovery_cap(struct hostapd_data *hapd)
+ 	cap_info = FD_CAP_ESS;
+ 	if (hapd->conf->wpa)
+ 		cap_info |= FD_CAP_PRIVACY;
++	if (hapd->iconf->mbssid && hapd->iface->num_bss > 1)
++		cap_info |= FD_CAP_MULTI_BSSID_PRESENT;
+ 
+ 	if (is_6ghz_op_class(hapd->iconf->op_class)) {
+ 		switch (hapd->iconf->op_class) {
+-- 
+2.47.3
+
