@@ -32,7 +32,7 @@ Each SSID in `WIFI_SSIDS` has one of four kinds, and some kinds take options, ea
 | Client VLAN | The SSID's VLAN, through the password | Assigned by RADIUS; refused without one | Assigned by RADIUS; refused without one | The SSID's VLAN (`default_vlanid`) |
 | Bands | 2.4, 5, 6 GHz | 2.4, 5, 6 GHz | 2.4 and 5 GHz only | 2.4, 5, 6 GHz |
 | OCE, MBO, FT | Yes | Yes | No | OCE and MBO; no FT, which OWE does not have |
-| Options | `sae-pk` | | | `transition` |
+| Options | `sae-pk` | `hs20` | | `transition` |
 
 **`sae`.** SAE runs with groups 19, 20 and 21 and hash-to-element only (`sae_pwe=1`), as 6 GHz admits no other method. Clients that support SAE-EXT-KEY with GCMP-256 use it; the others keep SAE. WPA3 is used on every band, because 6 GHz admits nothing else and clients only treat the 6 GHz network as the same one when 2.4 and 5 GHz offer the same security.
 
@@ -49,6 +49,8 @@ The transition-disable indication is set on the WPA3 kinds and on `owe` without 
 **`sae-pk` (on `sae`).** SAE-PK (WPA3): the SSID's password carries the fingerprint of a key the access point holds, and the access point proves it holds that key in every SAE exchange. Someone who knows the password cannot produce the key, so clients that support SAE-PK refuse a lookalike network. The password is made from the key by `sae_pk_gen` (see [SAE-PK keys](configuration.md#sae-pk-keys)).
 
 The transition-disable indication carries the SAE-PK bit too, so a client that joined once requires SAE-PK for the SSID from then on. Clients without SAE-PK join with the same password as plain SAE.
+
+**`hs20` (on `ent`).** Hotspot 2.0 (Wi-Fi Passpoint): the beacons carry the HS 2.0 indication, and the access point answers clients' ANQP queries (over the Interworking every BSS runs) with the operator's domains, NAI realms and the EAP methods each takes, roaming consortium OIs, the venue and the operator's name (`WIFI_HS20_*`). A device with a Passpoint credential for one of those realms or domains selects the network and joins it without a user choosing it; the authentication is the SSID's own 802.1X over RadSec, with the VLAN from RADIUS.
 
 **`transition` (on `owe`).** OWE transition mode, for sites with clients that lack OWE: on 2.4 and 5 GHz the SSID is a visible open BSS plus a hidden OWE BSS. Each names the other in its OWE Transition Mode element, so an OWE client that sees the open SSID joins the OWE BSS instead, and a client without OWE joins the open BSS. Both put their clients in the SSID's VLAN. 6 GHz admits no open network, so there the OWE BSS runs alone under the SSID's name. Neighbor reports pair the OWE BSSs with each other and the open ones with each other.
 

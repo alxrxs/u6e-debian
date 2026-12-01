@@ -4,7 +4,8 @@
 #   sae      WPA3-Personal with FT; option sae-pk: SAE-PK, the AP proves its
 #            key to clients
 #   ent      WPA3-Enterprise with FT, authenticated over RadSec (RADIUS over
-#            TLS, RFC 6614) to the site's RADIUS server
+#            TLS, RFC 6614) to the site's RADIUS server; option hs20: Hotspot
+#            2.0 (Passpoint) with the site's WIFI_HS20_* settings
 #   psk-mab  WPA2-Personal plus RADIUS MAC authentication, for clients that can
 #            do nothing newer
 #   owe      Enhanced Open (OWE); option transition: OWE transition mode, an
@@ -153,6 +154,56 @@ fi
 # Whether an SSID line's options name one.
 has() { case " $1 " in *" $2 "*) ;; *) return 1 ;; esac; }
 
+# Hotspot 2.0 (Passpoint) for the ent SSIDs with the hs20 option: the
+# Interworking every BSS has, plus the HS 2.0 indication and the ANQP answers a
+# client picks its credential by: the operator's domains, its NAI realms with
+# the EAP methods each takes, roaming consortium OIs, the venue and the
+# operator's name.
+hs20=
+for e in "${WIFI_SSIDS[@]}"; do
+	IFS='|' read -r _ k _ _ o <<<"$e"
+	[ "$k" != ent ] || ! has "$o" hs20 || hs20=y
+done
+if [ -n "$hs20" ]; then
+	: "${WIFI_HS20_DOMAINS:?needed by the hs20 option}"
+	: "${WIFI_HS20_REALMS:?needed by the hs20 option}"
+	hs20="hs20=1
+domain_name=$(tr ' ' , <<<"$WIFI_HS20_DOMAINS")"
+	# NAI Realm EAP methods (802.11-2024 9.4.5.10): EAP-TLS with a
+	# certificate; EAP-TTLS with MSCHAPv2 and PEAP with EAP-MSCHAPv2, each
+	# with a username and password.
+	for r in $WIFI_HS20_REALMS; do
+		case $r in
+		?*:?*) ;;
+		*) echo "WIFI_HS20_REALMS: $r is not <realm>:<methods>" >&2; exit 1 ;;
+		esac
+		m=
+		for x in $(tr , ' ' <<<"${r#*:}"); do
+			case $x in
+			tls) m="$m,13[5:6]" ;;
+			ttls) m="$m,21[2:4][5:7]" ;;
+			peap) m="$m,25[3:26][5:7]" ;;
+			*) echo "WIFI_HS20_REALMS: $r: unknown EAP method $x" >&2; exit 1 ;;
+			esac
+		done
+		hs20="$hs20
+nai_realm=0,${r%%:*}$m"
+	done
+	for oi in ${WIFI_HS20_OIS:-}; do
+		hs20="$hs20
+roaming_consortium=$oi"
+	done
+	if [ -n "${WIFI_HS20_VENUE:-}" ]; then
+		read -r vg vt vn <<<"$WIFI_HS20_VENUE"
+		hs20="$hs20
+venue_group=$vg
+venue_type=$vt${vn:+
+venue_name=$vn}"
+	fi
+	[ -z "${WIFI_HS20_OPERATOR:-}" ] || hs20="$hs20
+hs20_oper_friendly_name=$WIFI_HS20_OPERATOR"
+fi
+
 # One SSID's own lines, by kind; open is the open BSS of an owe SSID in
 # transition mode, given its OWE BSS's interface, and an owe BSS given the
 # open one's is the hidden OWE BSS beside it.
@@ -206,6 +257,7 @@ dynamic_vlan=2
 vlan_file=/run/hostapd-u6e/$4.vlan
 $radius
 ENT
+		! has "$5" hs20 || echo "$hs20"
 		pmf "$3" ;;
 	psk-mab)
 		# WPA2-Personal without PMF, plus RADIUS MAC authentication (which
@@ -323,7 +375,7 @@ radio_conf() { # <band>
 		[ "$1:$kind" != 6:psk-mab ] || { echo "$name: 6 GHz admits only WPA3" >&2; exit 1; }
 		for o in $opts; do
 			case $kind:$o in
-			sae:sae-pk | owe:transition) ;;
+			sae:sae-pk | ent:hs20 | owe:transition) ;;
 			*) echo "$name: no option $o for kind $kind" >&2; exit 1 ;;
 			esac
 		done

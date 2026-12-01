@@ -61,6 +61,7 @@ The bridges run without multicast snooping: with no multicast querier on a VLAN,
 | `WIFI_6_MBSSID` | `1` | `1` puts all 6 GHz networks in one Multiple BSSID set (one beacon for all). `0` gives each its own. |
 | `WIFI_COLORS` | `"11 22 33"` | Each radio's HE BSS colour (2.4, 5, 6 GHz), different from any access point in range on the same channel. Set per access point. |
 | `WIFI_RADSEC_SERVER` | `radius.example.org` | The RADIUS server for `ent` and `psk-mab` SSIDs, reached over TLS (RadSec) on port 2083. Its IPv4 address is resolved at build time. |
+| `WIFI_HS20_*` | see below | Hotspot 2.0 (Passpoint) for the `ent` SSIDs with the `hs20` option. Unset unless such an SSID exists. |
 
 ### The SSID list
 
@@ -80,20 +81,21 @@ WIFI_SSIDS=(
 | `kind` | `sae` (WPA3-Personal), `ent` (WPA3-Enterprise over RadSec), `psk-mab` (WPA2-Personal plus RADIUS MAC authentication) or `owe` (Enhanced Open) |
 | `bands` | Any of `24`, `5` and `6`. 6 GHz admits only WPA3 and OWE, so `psk-mab` cannot use it. |
 | `VLAN` | The SSID's default VLAN. A `sae` or `owe` client always lands here; RADIUS assigns `ent` and `psk-mab` clients to one of `WIFI_VLANS`. |
-| `options` | Optional, space-separated; each is off unless named. `sae-pk` on a `sae` SSID, `transition` on an `owe` SSID (see below). Any other option is refused. |
+| `options` | Optional, space-separated; each is off unless named. `sae-pk` on a `sae` SSID, `hs20` on an `ent` SSID, `transition` on an `owe` SSID (see below). Any other option is refused. |
 
 The first SSID on a radio uses the radio's own interface (`wlan5`); each further one gets a BSS of its own (`wlan5-1`, `wlan5-2`, …). An `owe` SSID with `transition` takes two BSSs on 2.4 and 5 GHz.
 
 | Option | Kind | What it does |
 |---|---|---|
 | `sae-pk` | `sae` | SAE-PK: the access point proves it holds the key whose fingerprint the password carries. `wifi_psk` prints the SAE-PK password and `wifi_sae_pk` its key; see [SAE-PK keys](#sae-pk-keys). |
+| `hs20` | `ent` | Hotspot 2.0 (Passpoint), described by `WIFI_HS20_*`; see [Hotspot 2.0](#hotspot-20-passpoint). Authentication stays the SSID's 802.1X over RadSec. |
 | `transition` | `owe` | OWE transition mode: on 2.4 and 5 GHz, a visible open BSS for clients without OWE beside a hidden OWE BSS (SSID `owe-<4 hex digits>`, from the name). 6 GHz runs the OWE BSS alone. |
 
 Both BSSs of transition mode put their clients in the SSID's VLAN, but with the NSS offload a client of the open BSS passes no data; see [VLANs and the NSS offload](vlans-and-offload.md#what-it-means-for-the-rest-of-the-system). [Wi-Fi](wifi.md#options) describes each option.
 
 ```sh
 WIFI_SSIDS=(
-	"example-enterprise|ent|5 6|20"
+	"example-enterprise|ent|5 6|20|hs20"
 	"example-open|owe|24 5 6|20|transition"
 	"example|sae|24 5 6|20|sae-pk"
 )
@@ -109,6 +111,18 @@ openssl ecparam -name prime256v1 -genkey -noout -outform der -out example.der
 ```
 
 The second argument is `Sec`, how hard a key with the same fingerprint is to find: `3` takes seconds to generate, `5` far longer. The tool prints a line `sae_password=<password>|pk=<m>:<key>` and, in comments, longer forms of the same password. Have `wifi_psk` print the password and `wifi_sae_pk` print everything after `pk=`; both are secrets, and the key is bound to the SSID's name, so a renamed SSID needs a new one. Clients type the password as it is, hyphens included.
+
+### Hotspot 2.0 (Passpoint)
+
+Settings for the `ent` SSIDs with the `hs20` option, as plain values. With such an SSID, `WIFI_HS20_DOMAINS` and `WIFI_HS20_REALMS` are required and the build stops without them.
+
+| Setting | Example | What it does |
+|---|---|---|
+| `WIFI_HS20_DOMAINS` | `"example.org"` | The operator's domains, space-separated (the ANQP Domain Name list). A client whose credential names one treats the network as its home network. |
+| `WIFI_HS20_REALMS` | `"example.org:peap,ttls"` | The NAI realms, space-separated, each `<realm>:<methods>` with the EAP methods comma-separated: `tls` (EAP-TLS), `ttls` (EAP-TTLS with MSCHAPv2), `peap` (PEAP with EAP-MSCHAPv2). List those your RADIUS server accepts. |
+| `WIFI_HS20_OIS` | `"aabbcc"` | Optional. Roaming consortium OIs, hex, space-separated. |
+| `WIFI_HS20_VENUE` | `"2 7 eng:Example office"` | Optional. The venue group and type (IEEE 802.11 venue codes; `2 7` is a professional office) and its name as `<language>:<name>`. |
+| `WIFI_HS20_OPERATOR` | `"eng:Example"` | Optional. The operator's friendly name, `<language>:<name>`. |
 
 ### Radio lines
 
