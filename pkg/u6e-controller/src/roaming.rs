@@ -87,6 +87,7 @@ pub enum Kind {
     /// A passphrase (with RADIUS MAC authentication).
     Psk,
     Sae,
+    /// No authentication: an open network or Enhanced Open (OWE).
     Open,
 }
 
@@ -120,7 +121,7 @@ impl Kind {
             AuthKind::Eap => Kind::Cached,
             AuthKind::MacAuth => Kind::Psk,
             AuthKind::Sae => Kind::Sae,
-            AuthKind::Other => Kind::Open,
+            AuthKind::Owe | AuthKind::Other => Kind::Open,
         }
     }
 }

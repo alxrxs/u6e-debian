@@ -406,7 +406,7 @@ All of it is in RAM, since the controller started.
 
 **Roams.** Each roam the sessions decide, onto another access point or another band of one, with:
 
-- **How the client signed in where it went**: `ft` (fast transition), `eap` (a full EAP sign-in, when an EAP exchange started there within the roam), `cached` (802.1X without one: cached keys), `psk` (passphrase with MAC authentication), `sae`, `open`; unknown until the new access point authorized it.
+- **How the client signed in where it went**: `ft` (fast transition), `eap` (a full EAP sign-in, when an EAP exchange started there within the roam), `cached` (802.1X without one: cached keys), `psk` (passphrase with MAC authentication), `sae`, `open` (an open network or Enhanced Open); unknown until the new access point authorized it.
 - **How long it was between the two**: from the old access point's last sign of it to the new one authorizing it.
 - Its bands, its average signal on the old access point last and on the new one first, and the steering request it followed.
 - **Whether it failed**: a sign-in refused or timed out, or a passphrase that did not match, on another access point or band while the client is on one or within 10 s of leaving one (once per network within 30 s); or a roam whose session ended within 30 s other than by another roam, an admin or unobserved.

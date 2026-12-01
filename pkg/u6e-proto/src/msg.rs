@@ -248,7 +248,9 @@ pub enum AuthKind {
     MacAuth,
     /// WPA3-Personal.
     Sae,
-    /// Anything else: an open network, OWE, FILS.
+    /// Enhanced Open (OWE): no authentication, but a key of its own.
+    Owe,
+    /// Anything else: an open network, FILS.
     Other,
 }
 
@@ -267,6 +269,7 @@ impl StationAuth {
             2 | 4 | 6 => AuthKind::MacAuth,
             // SAE, FT-SAE, and their extended-key forms.
             8 | 9 | 24 | 25 => AuthKind::Sae,
+            18 => AuthKind::Owe,
             _ => AuthKind::Other,
         }
     }
@@ -1429,7 +1432,8 @@ mod tests {
     }
 
     /// The AKM suites u6e-wifi configures (ent: WPA-EAP-SHA256 and FT-EAP;
-    /// psk-mab: WPA-PSK; sae: SAE and FT-SAE) and a few it does not.
+    /// psk-mab: WPA-PSK; sae: SAE and FT-SAE; owe: OWE) and a few it does
+    /// not.
     #[test]
     fn the_akm_suite_says_how_a_client_authenticates() {
         let kind = |akm| {
@@ -1450,7 +1454,8 @@ mod tests {
             (0x000f_ac02, AuthKind::MacAuth),
             (0x000f_ac08, AuthKind::Sae),
             (0x000f_ac09, AuthKind::Sae),
-            (0x000f_ac12, AuthKind::Other),
+            (0x000f_ac12, AuthKind::Owe),
+            (0x000f_ac0e, AuthKind::Other),
             (0x0050_f201, AuthKind::Other),
             (0, AuthKind::Other),
         ] {
