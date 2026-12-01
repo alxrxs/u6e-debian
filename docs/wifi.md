@@ -82,8 +82,8 @@ These features help clients choose the best band and mark their traffic correctl
 | QoS map | `qos_map_set` | RFC 8325's DSCP to user-priority mapping (CS6 and CS7 stay best effort), so clients mark their uplink as the network does |
 | Beacon protection | `beacon_prot=1` | Stops forged beacons. It takes effect on 5 and 6 GHz; hostapd drops it on the 2.4 GHz radio, whose firmware cannot sign beacons. |
 | Operating channel validation, SSID protection | `ocv=1`, `ssid_protection=1` | Bind the channel and the SSID into the key exchange |
-| Fine timing measurement | `ftm_responder=1` | Time-of-flight ranging for indoor location |
-| Estimated service parameters | `esp=1` | Lets clients estimate their throughput |
+| Fine timing measurement | `ftm_responder=1` | Time-of-flight ranging for indoor location; every neighbor report entry marks the access point an FTM responder |
+| Estimated service parameters | `esp=2` | Lets clients estimate their throughput. Probe responses only: the radio firmware rewrites the element in every beacon with values of its own, no available airtime among them. |
 | BSS load | `bss_load_update_period=50` | Advertises the channel load |
 | Link measurement | `rrm_link_measurement_report=1` | Answers link measurement requests |
 
