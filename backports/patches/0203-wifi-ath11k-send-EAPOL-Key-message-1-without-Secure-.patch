@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 2 Dec 2026 03:02:10 +0200
+Subject: [PATCH] wifi: ath11k: send EAPOL-Key message 1 without Secure to
+ WLAN.HK.2.7
+
+The IPQ5018's firmware (WLAN.HK.2.7.0.1-01744) follows the EAPOL-Key
+frames it transmits to a station. Once the station's 4-way handshake is
+complete, it drops a message 1 with the Secure bit set, which is how
+hostapd (since 2.10) starts every PTK rekey: the frame never goes on
+air, the station's TX failure counter (the firmware's TQM drops) rises
+by one per copy and the client's driver receives nothing. hostapd
+retries for about 3 s and disconnects the station, so no PTK rekey, and
+no EAP reauthentication ending in one, completed on 2.4 GHz.
+
+EAPOL-Key frames injected on the BSS netdev after a fresh association
+show the rule. Message 1 with Secure (Key Information 0x0288) is
+dropped, and every Secure frame after it too. Message 1 without Secure
+(0x0088) is sent, and a Secure message 1 and message 3 after it are as
+well. A group message 1 (0x1380) is sent while no 4-way handshake is
+open and dropped while one is. The QCN9074 with WLAN.HK.2.13 sends all
+of them. Tagging the frames with the station's VLAN, or CCMP instead of
+GCMP-256, changes nothing.
+
+Clear the Secure bit in an AP's message 1 for firmware before the 2.13
+line. No MIC covers message 1, wpa_supplicant ignores the bit there and
+iwd only warns, and hostapd sent it clear before 2.10. A PTK rekey then
+completes, and the group key handshake still goes out after it.
+
+Assisted-by: LLM
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+ drivers/net/wireless/ath/ath11k/mac.c | 51 +++++++++++++++++++++++++++
+ 1 file changed, 51 insertions(+)
+
+diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
+index bb215e7..9cd3daa 100644
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -7107,6 +7107,54 @@ static int ath11k_mac_tx_over_wmi(struct ath11k *ar, struct sk_buff *skb,
+ 	return 0;
+ }
+ 
++#define ATH11K_EAPOL_KEY_INFO_KEY_TYPE	BIT(3)
++#define ATH11K_EAPOL_KEY_INFO_INSTALL	BIT(6)
++#define ATH11K_EAPOL_KEY_INFO_ACK	BIT(7)
++#define ATH11K_EAPOL_KEY_INFO_MIC	BIT(8)
++#define ATH11K_EAPOL_KEY_INFO_SECURE	BIT(9)
++
++/* Firmware before the WLAN.HK.2.13 line (the top byte of fw_version: 0x27
++ * for the IPQ5018's 2.7, 0x2d for 2.13) drops an EAPOL-Key message 1 with
++ * the Secure bit, which starts every PTK rekey, once the station's 4-way
++ * handshake is complete. Send it without the bit, as hostapd did before
++ * 2.10: no MIC covers message 1, wpa_supplicant ignores the bit there and
++ * iwd only warns.
++ */
++static void ath11k_mac_tx_eapol_m1_clear_secure(struct ath11k *ar,
++						struct sk_buff *skb)
++{
++	const u16 mask = ATH11K_EAPOL_KEY_INFO_KEY_TYPE |
++			 ATH11K_EAPOL_KEY_INFO_INSTALL |
++			 ATH11K_EAPOL_KEY_INFO_ACK |
++			 ATH11K_EAPOL_KEY_INFO_MIC |
++			 ATH11K_EAPOL_KEY_INFO_SECURE;
++	/* EAPOL header (4 bytes), descriptor type, Key Information */
++	const unsigned int info_off = ETH_HLEN + 5;
++	u8 *pdu = skb->data + ETH_HLEN;
++	u16 key_info;
++
++	if (ar->ab->qmi.target.fw_version >> 24 >= 0x2d ||
++	    skb_headlen(skb) < info_off + 2 ||
++	    ((struct ethhdr *)skb->data)->h_proto != cpu_to_be16(ETH_P_PAE))
++		return;
++
++	/* EAPOL-Key (packet type 3), RSN descriptor (type 2) */
++	if (pdu[1] != 3 || pdu[4] != 2)
++		return;
++
++	key_info = get_unaligned_be16(pdu + 5);
++	if ((key_info & mask) != (ATH11K_EAPOL_KEY_INFO_KEY_TYPE |
++				  ATH11K_EAPOL_KEY_INFO_ACK |
++				  ATH11K_EAPOL_KEY_INFO_SECURE))
++		return;
++
++	if (skb_ensure_writable(skb, info_off + 2))
++		return;
++
++	put_unaligned_be16(key_info & ~ATH11K_EAPOL_KEY_INFO_SECURE,
++			   skb->data + info_off);
++}
++
+ static void ath11k_mac_op_tx(struct ieee80211_hw *hw,
+ 			     struct ieee80211_tx_control *control,
+ 			     struct sk_buff *skb)
+@@ -7180,6 +7228,9 @@ static void ath11k_mac_op_tx(struct ieee80211_hw *hw,
+ 	    test_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags))
+ 		skb_cb->flags |= ATH11K_SKB_TX_STATUS;
+ 
++	if (info_flags & IEEE80211_TX_CTL_HW_80211_ENCAP)
++		ath11k_mac_tx_eapol_m1_clear_secure(ar, skb);
++
+ 	if (ar->ab->nss.enabled)
+ 		ret = ath11k_nss_tx(arvif, skb);
+ 	else
