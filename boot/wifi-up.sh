@@ -337,21 +337,18 @@ radio_lines() { # <band>
 	esac
 }
 # A client's pairwise key is rekeyed in place (an EAP reauthentication, the
-# client's request) on 5 and 6 GHz, whose driver replaces it safely
-# (wpa_deny_ptk0_rekey=1; backports/patches/0202). On 2.4 GHz the radio never
-# delivers the rekey's first EAPOL-Key message, so such a client is
-# disconnected and reconnects instead (=2), and an ent client is not
-# reauthenticated periodically there.
+# client's request), which the driver does safely (wpa_deny_ptk0_rekey=1;
+# backports/patches/0202, and 0203 for the 2.4 GHz radio's firmware).
 bss_extra() { # <band> <kind> <BSS number on the radio>
+	echo wpa_deny_ptk0_rekey=1
 	case $1 in
 	24)
-		printf 'rnr=1\ndtim_period=1\nwpa_deny_ptk0_rekey=2\n'
-		[ "$2" != ent ] || echo eap_reauth_period=0
+		printf 'rnr=1\ndtim_period=1\n'
 		[ "$2" = psk-mab ] ||
 			printf 'supported_rates=60 90 120 180 240 360 480 540\nbasic_rates=60 120 240\n' ;;
-	5) printf 'rnr=1\ndtim_period=3\nwpa_deny_ptk0_rekey=1\n' ;;
+	5) printf 'rnr=1\ndtim_period=3\n' ;;
 	6)
-		printf 'dtim_period=3\nmember_of_colocated_6ghz_ess=1\nwpa_deny_ptk0_rekey=1\n'
+		printf 'dtim_period=3\nmember_of_colocated_6ghz_ess=1\n'
 		# In a Multiple BSSID set only the transmitted BSS sends FILS Discovery.
 		[ "${WIFI_6_MBSSID:-0}" = 0 ] || [ "$3" = 0 ] &&
 			echo fils_discovery_max_interval=20 ;;

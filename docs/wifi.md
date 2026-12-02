@@ -36,7 +36,7 @@ Each SSID in `WIFI_SSIDS` has one of four kinds, and some kinds take options, ea
 
 **`sae`.** SAE runs with groups 19, 20 and 21 and hash-to-element only (`sae_pwe=1`), as 6 GHz admits no other method. Clients that support SAE-EXT-KEY with GCMP-256 use it; the others keep SAE. WPA3 is used on every band, because 6 GHz admits nothing else and clients only treat the 6 GHz network as the same one when 2.4 and 5 GHz offer the same security.
 
-**`ent`.** Clients reauthenticate over EAP every hour (hostapd's default), which ends in an in-place pairwise rekey; on 2.4 GHz, where such a rekey cannot complete, there is no periodic reauthentication (`eap_reauth_period=0`). hostapd asks RADIUS for a Chargeable User Identity.
+**`ent`.** Clients reauthenticate over EAP every hour (hostapd's default), which ends in an in-place pairwise rekey. hostapd asks RADIUS for a Chargeable User Identity.
 
 **`psk-mab`.** This is for clients that can do nothing newer. RADIUS checks the client's MAC address and assigns its VLAN. Without protected management frames, it offers no Agile Multiband, Optimized Connectivity or fast transition.
 
@@ -102,7 +102,7 @@ These features help clients choose the best band and mark their traffic correctl
 
 Two settings protect clients from disruptive rekeys:
 
-- **In-place pairwise rekeys only where they work** (`wpa_deny_ptk0_rekey`): on 5 and 6 GHz (`1`) the driver installs a client's new pairwise key over the old one, which the radio switches to without a gap (`backports/patches/0202`), so an EAP reauthentication or a rekey the client asks for leaves its traffic flowing. On 2.4 GHz (`2`) the radio never delivers the rekey's first EAPOL-Key message, so a client asking for one is disconnected and reconnects instead. Extended Key ID is not offered: the radio firmware holds one pairwise key per client and sends with the last one installed.
+- **In-place pairwise rekeys** (`wpa_deny_ptk0_rekey=1`): the driver installs a client's new pairwise key over the old one, which the radio switches to without a gap (`backports/patches/0202`), so an EAP reauthentication or a rekey the client asks for leaves its traffic flowing. The 2.4 GHz radio's firmware (WLAN.HK.2.7) drops the first EAPOL-Key message of a rekey when its Secure bit is set, as hostapd sets it since 2.10, so the driver sends that message without the bit there, as hostapd did before (`backports/patches/0203`). Extended Key ID is not offered: the radio firmware holds one pairwise key per client and sends with the last one installed.
 - **No group rekey on every departure** (no `wpa_strict_rekey`): each one would wake every client, and sleeping phones that miss the retries would be disconnected.
 
 ## 6 GHz
