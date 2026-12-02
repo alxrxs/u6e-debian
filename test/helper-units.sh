@@ -1,15 +1,16 @@
 #!/bin/bash
-# Starts the image's u6e-shaper@ and u6e-capture@ units on this host, their
-# sandboxes exactly as prep-rootfs.sh writes them, and checks that both of
+# Starts the image's u6e-shaper@, u6e-capture@ and u6e-qos@ units on this
+# host, their sandboxes exactly as prep-rootfs.sh writes them, and checks that
 # each one's commands ran: ExecStart (the helper's own complaint, as no agent
-# talks to it) and ExecStopPost (its undo, which must end 0). A sandbox
-# systemd cannot set up fails them before they run (226/NAMESPACE).
+# or hostapd talks to it) and, where the unit has one, ExecStopPost (its undo,
+# which must end 0). A sandbox systemd cannot set up fails them before they
+# run (226/NAMESPACE).
 #   sudo test/helper-units.sh
 # Needs root and systemd, and host builds of the helpers (cargo build -p
-# u6e-shaper -p u6e-capture). Only what an AP has and a build host lacks is
-# swapped: the helpers' binaries, the sockets' group, and ECM's /proc/sys
-# files where ECM is not loaded, for files of the same kind (the helpers
-# write none of them here). Everything it adds it removes.
+# u6e-shaper -p u6e-capture -p u6e-qos). Only what an AP has and a build host
+# lacks is swapped: the helpers' binaries, the sockets' group, and ECM's
+# /proc/sys files where ECM is not loaded, for files of the same kind (the
+# helpers write none of them here). Everything it adds it removes.
 set -u
 repo=$(cd "$(dirname "$0")/.." && pwd)
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
@@ -18,7 +19,7 @@ units=/run/systemd/system
 made=()
 # shellcheck disable=SC2317 # the EXIT trap's
 cleanup() {
-	for h in shaper capture; do
+	for h in shaper capture qos; do
 		systemctl stop "u6e-unit-test-$h.socket" 2> /dev/null
 		systemctl reset-failed "u6e-unit-test-$h@*" "u6e-unit-test-$h.socket" 2> /dev/null
 		rm -f "$units/u6e-unit-test-$h.socket" "$units/u6e-unit-test-$h@.service"
@@ -29,7 +30,7 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$bin"
-for h in shaper capture; do
+for h in shaper capture qos; do
 	cp "$repo/target/debug/u6e-$h" "$bin/" || { echo "no host build of u6e-$h" >&2; exit 1; }
 	# Their run directories, as the image's tmpfiles.d makes them.
 	[ -d "/run/u6e-$h" ] || { mkdir -m0750 "/run/u6e-$h" && made+=("/run/u6e-$h"); }
@@ -49,7 +50,7 @@ else
 fi
 
 bad=0
-for h in shaper capture; do
+for h in shaper capture qos; do
 	unit "u6e-$h.socket" | sed -e "s#^SocketGroup=u6e-agent#SocketGroup=root#" > "$units/u6e-unit-test-$h.socket"
 	unit "u6e-$h@.service" | sed "${stand_in[@]}" -e "s#/usr/local/sbin/u6e-$h#$bin/u6e-$h#" > "$units/u6e-unit-test-$h@.service"
 	for f in "$units/u6e-unit-test-$h.socket" "$units/u6e-unit-test-$h@.service"; do
@@ -57,7 +58,7 @@ for h in shaper capture; do
 	done
 done
 systemctl daemon-reload
-for h in shaper capture; do
+for h in shaper capture qos; do
 	systemctl start "u6e-unit-test-$h.socket" || { echo "FAIL: u6e-$h.socket does not start"; bad=1; continue; }
 	sock=$(systemctl show -P Listen "u6e-unit-test-$h.socket" | cut -d' ' -f1)
 	python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.close()' "$sock"
@@ -79,7 +80,9 @@ for h in shaper capture; do
 	else
 		echo "ok:   u6e-$h@ ExecStart ran in its sandbox, status $main: $said"
 	fi
-	if [ "$post" = "code=exited ; status=0" ]; then
+	if ! grep -q '^ExecStopPost=' "$units/u6e-unit-test-$h@.service"; then
+		:
+	elif [ "$post" = "code=exited ; status=0" ]; then
 		echo "ok:   u6e-$h@ ExecStopPost ran in its sandbox, $post"
 	else
 		echo "FAIL: u6e-$h@ ExecStopPost: ${post:-did not run}"

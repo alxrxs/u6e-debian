@@ -93,6 +93,7 @@ See [hostapd](components/hostapd.md) for the current series.
 | [`u6e-guard`](../pkg/u6e-guard/README.md) | `u6e-guard` | Access point |
 | [`u6e-shaper`](../pkg/u6e-shaper/README.md) | `u6e-shaper` | Access point |
 | [`u6e-capture`](../pkg/u6e-capture/README.md) | `u6e-capture` | Access point |
+| [`u6e-qos`](../pkg/u6e-qos/README.md) | `u6e-qos` | Access point |
 | [`u6e-git`](../pkg/u6e-git/README.md) | Library | Controller |
 | [`u6e-controller`](../pkg/u6e-controller/README.md) | `u6e-controller` | Controller host |
 
@@ -100,7 +101,7 @@ Every member is edition 2024 and GPL-2.0-only. The release profile optimizes for
 
 ```sh
 cargo zigbuild --release --locked --target aarch64-unknown-linux-musl \
-  -p u6e-agent -p u6e-spectral -p u6e-guard -p u6e-shaper -p u6e-capture
+  -p u6e-agent -p u6e-spectral -p u6e-guard -p u6e-shaper -p u6e-capture -p u6e-qos
 ```
 
 Day to day, on the build machine:

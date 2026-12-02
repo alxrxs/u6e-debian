@@ -58,11 +58,11 @@ test/ap-image.sh
 **`test/helper-units.sh`** needs no access point either, but root, systemd and host builds of the helpers:
 
 ```sh
-cargo build -p u6e-shaper -p u6e-capture
+cargo build -p u6e-shaper -p u6e-capture -p u6e-qos
 sudo test/helper-units.sh
 ```
 
-It starts the `u6e-shaper@` and `u6e-capture@` units with their sandboxes exactly as `prep-rootfs.sh` writes them, and checks that each one's command and last step both ran, so a sandbox systemd cannot set up (`226/NAMESPACE`) fails here rather than on an access point. Only what an access point has and a build machine lacks is swapped: the binaries, the sockets' group and, where ECM is not loaded, its `/proc/sys` files. It removes everything it adds.
+It starts the `u6e-shaper@`, `u6e-capture@` and `u6e-qos@` units with their sandboxes exactly as `prep-rootfs.sh` writes them, and checks that each one's command and, where it has one, its last step ran, so a sandbox systemd cannot set up (`226/NAMESPACE`) fails here rather than on an access point. Only what an access point has and a build machine lacks is swapped: the binaries, the sockets' group and, where ECM is not loaded, its `/proc/sys` files. It removes everything it adds.
 
 ## Rust tests
 
@@ -77,6 +77,7 @@ cargo test --workspace
 | `u6e-guard` | Rules, enforcement plans and the mDNS table offline; the `live` tests against a real kernel in a network namespace of their own |
 | `u6e-capture` | Filters (through the BPF interpreter), pcapng, restore logic; the `live` tests in a network namespace |
 | `u6e-shaper` | Planning and applying against a faked host |
+| `u6e-qos` | Strict parsing of hostapd's requests; the nftables table rendered for MSCS and SCS, and the DSCP of each user priority checked against the radio's DSCP-to-TID table; applying and undoing against a faked host |
 | `u6e-spectral` | Decoding a recorded 80 MHz scan (`tests/fixtures/radio5-80mhz.relay`) |
 | `u6e-controller` | Integration tests of the controller (`tests/controller.rs`), mutual TLS with generated certificates (`tests/fixtures/mtls/make.sh`), and the RF planner against scratch git repositories (`tests/rf.rs`) |
 

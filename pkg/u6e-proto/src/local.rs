@@ -1,7 +1,7 @@
-//! What the AP's root helpers (`u6e-spectral`, `u6e-guard`) share about the
-//! sockets they serve the agent on: the listening socket systemd passes,
-//! the agent's group, the check that a client is in it, and the signals
-//! that end them gracefully.
+//! What the AP's root helpers (`u6e-spectral`, `u6e-guard`, `u6e-qos`) share
+//! about the sockets they serve on: the listening socket systemd passes, the
+//! agent's group, the checks of who a client is, and the signals that end
+//! them gracefully.
 
 use std::env;
 use std::io;
@@ -29,26 +29,36 @@ pub fn group_id(etc_group: &str, name: &str) -> Option<u32> {
     })
 }
 
-/// Whether the process at the other end of `sock` is a member of `gid`, as
-/// its primary group or one of the others.
-pub fn member(sock: &impl AsRawFd, gid: u32) -> bool {
-    let fd = sock.as_raw_fd();
+/// The credentials of the process at the other end of `sock`.
+fn peer(sock: &impl AsRawFd) -> Option<libc::ucred> {
     // SAFETY: a zeroed ucred is a valid one for getsockopt to fill.
     let mut cred: libc::ucred = unsafe { mem::zeroed() };
     let mut len = mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: `cred` and `len` describe a buffer of the size the call takes.
     let r = unsafe {
         libc::getsockopt(
-            fd,
+            sock.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_PEERCRED,
             (&raw mut cred).cast(),
             &mut len,
         )
     };
-    if r != 0 {
+    (r == 0).then_some(cred)
+}
+
+/// The user id of the process at the other end of `sock`.
+pub fn peer_uid(sock: &impl AsRawFd) -> Option<u32> {
+    peer(sock).map(|c| c.uid)
+}
+
+/// Whether the process at the other end of `sock` is a member of `gid`, as
+/// its primary group or one of the others.
+pub fn member(sock: &impl AsRawFd, gid: u32) -> bool {
+    let fd = sock.as_raw_fd();
+    let Some(cred) = peer(sock) else {
         return false;
-    }
+    };
     if cred.gid == gid {
         return true;
     }
@@ -110,5 +120,12 @@ mod tests {
         let gid = unsafe { libc::getgid() };
         assert!(member(&a, gid));
         assert!(!member(&a, gid.wrapping_add(54_321)));
+    }
+
+    #[test]
+    fn a_peer_is_known_by_its_user() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        // SAFETY: getuid cannot fail.
+        assert_eq!(peer_uid(&a), Some(unsafe { libc::getuid() }));
     }
 }

@@ -628,13 +628,13 @@ ln -sf /etc/systemd/system/u6e-guard.service $W/u6e-guard.service
 # socket only the agent's group may open: nsshtb trees on the BSSs' netdevs
 # and the uplink, their classes, and the nftables netdev table that tags the
 # limited clients' packets (nf_tables is loaded at boot, as neither its
-# sandbox nor u6e-capture's, whose marks need it too, loads a module). A sync
-# that built the uplink's tree waits for the agent's confirmation and is
-# undone without it (a teardown and a rebuild of the shaping before from its
-# spec); its last step undoes a sync it died in. It runs as root with
-# CAP_NET_ADMIN alone and writes only its run directory and ECM's two
-# deceleration files; every other sandbox setting is at its most restrictive
-# but where a comment says what it needs instead.
+# sandbox nor u6e-capture's or u6e-qos's, whose tables need it too, loads a
+# module). A sync that built the uplink's tree waits for the agent's
+# confirmation and is undone without it (a teardown and a rebuild of the
+# shaping before from its spec); its last step undoes a sync it died in. It
+# runs as root with CAP_NET_ADMIN alone and writes only its run directory and
+# ECM's two deceleration files; every other sandbox setting is at its most
+# restrictive but where a comment says what it needs instead.
 install -m0755 target/aarch64-unknown-linux-musl/release/u6e-shaper $RF/usr/local/sbin/
 printf 'd /run/u6e-shaper 0750 root u6e-agent -\n' > $RF/usr/lib/tmpfiles.d/u6e-shaper.conf
 printf 'nf_tables\n' > $RF/etc/modules-load.d/u6e-shaper.conf
@@ -785,6 +785,84 @@ MemoryDenyWriteExecute=yes
 # The agent's connection (UNIX), the packets (PACKET), the interfaces'
 # names and indices and nft (NETLINK).
 RestrictAddressFamilies=AF_UNIX AF_PACKET AF_NETLINK
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+SystemCallFilter=@system-service
+SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @privileged @raw-io @reboot @resources @swap memfd_create
+UNIT
+
+# u6e-qos (pkg/u6e-qos): the MSCS and SCS classification hostapd agrees with
+# each client (pkg/hostapd/mscs-scs.patch), which hostapd hands it whole, one
+# line per change (hostapd's qos_mgmt_socket, boot/wifi-up.sh): a nftables
+# netdev table that learns MSCS streams from the clients' uplink UPs and
+# rewrites matching downlink frames' DSCP to the one the radio maps to the UP
+# asked for, marking them so ECM (patch 905) has the NSS rewrite the rest of
+# each connection alike; the changed clients are decelerated. Socket-
+# activated, one helper per connection, on a socket only root (hostapd) may
+# open. It runs as root with CAP_NET_ADMIN (nft) alone and writes only its
+# run directory and ECM's deceleration file; every other sandbox setting is
+# at its most restrictive but where a comment says what it needs instead.
+install -m0755 target/aarch64-unknown-linux-musl/release/u6e-qos $RF/usr/local/sbin/
+printf 'd /run/u6e-qos 0700 root root -\n' > $RF/usr/lib/tmpfiles.d/u6e-qos.conf
+cat > $RF/etc/systemd/system/u6e-qos.socket <<'UNIT'
+[Unit]
+Description=U6E Wi-Fi QoS Management helper socket, for hostapd
+
+[Socket]
+ListenStream=/run/u6e-qos/sock
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target
+UNIT
+ln -sf /etc/systemd/system/u6e-qos.socket $RF/etc/systemd/system/sockets.target.wants/u6e-qos.socket
+cat > $RF/etc/systemd/system/u6e-qos@.service <<'UNIT'
+[Unit]
+Description=U6E Wi-Fi QoS Management helper: MSCS and SCS classification for hostapd
+
+[Service]
+ExecStart=/usr/local/sbin/u6e-qos serve
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+# hostapd waits 0.8 s for the answer.
+RuntimeMaxSec=10s
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=
+NoNewPrivileges=yes
+UMask=0077
+KeyringMode=private
+ProtectSystem=strict
+ReadWritePaths=/run/u6e-qos /proc/sys/net/ecm/defunct_by_mac
+ProtectHome=yes
+PrivateTmp=yes
+ProtectProc=invisible
+# ECM's deceleration file lives in /proc/sys, which ProcSubset=pid hides:
+# the ReadWritePaths above could not be mounted (226/NAMESPACE).
+ProcSubset=all
+PrivateDevices=yes
+DevicePolicy=closed
+# nft acts on the AP's own interfaces; nothing is sent anywhere.
+IPAddressDeny=any
+PrivateIPC=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=strict
+PrivateMounts=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# hostapd's connection (UNIX), nft (NETLINK).
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
 SystemCallArchitectures=native
 SystemCallErrorNumber=EPERM
 SystemCallFilter=@system-service

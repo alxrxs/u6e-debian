@@ -345,11 +345,19 @@ radio_lines() { # <band>
 # with WIFI_TIME_ZONE, the time zone in probe responses too. The driver reads
 # the TSF from the radio firmware (backports/patches/0206), which the 2.4 GHz
 # radio's (WLAN.HK.2.7) cannot report.
+# mscs, scs on 5 and 6 GHz BSSs with protected management frames: Wi-Fi QoS
+# Management MSCS and SCS (pkg/hostapd/mscs-scs.patch). hostapd answers a
+# client's requests and u6e-qos (pkg/u6e-qos), on qos_mgmt_socket, gives its
+# matching downlink frames, offloaded ones too, the DSCP the radio maps to the
+# user priority asked for. Not on 2.4 GHz, whose radio maps DSCP to TIDs
+# otherwise than the driver programs it.
 bss_extra() { # <band> <kind> <BSS number on the radio>
 	echo wpa_deny_ptk0_rekey=1
 	if [ "$1" != 24 ]; then
 		echo time_advertisement=2
 		[ -z "${WIFI_TIME_ZONE:-}" ] || echo "time_zone=$WIFI_TIME_ZONE"
+		[ "$2" = psk-mab ] ||
+			printf 'mscs=1\nscs=1\nqos_mgmt_socket=/run/u6e-qos/sock\n'
 	fi
 	case $1 in
 	24)

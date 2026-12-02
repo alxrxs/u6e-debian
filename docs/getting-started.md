@@ -116,7 +116,7 @@ flowchart TD
 | 6 | `pkg/iproute2-nss/build.sh` | Builds `iproute2` with the NSS qdiscs in `tc` | Its pinned version changes |
 | 7 | `pkg/netlogd/build.sh` | Builds `systemd-netlogd` with its rotation fix | Its pinned version changes |
 | 8 | `mkrootfs.sh` | Creates the Debian root filesystem | A package version or `mkrootfs.sh` changes |
-| 9 | `cargo zigbuild` | Builds `u6e-agent`, `u6e-spectral`, `u6e-guard`, `u6e-shaper` and `u6e-capture` as static arm64 binaries | The workspace files, the toolchain pins or any of their packages change |
+| 9 | `cargo zigbuild` | Builds `u6e-agent`, `u6e-spectral`, `u6e-guard`, `u6e-shaper`, `u6e-capture` and `u6e-qos` as static arm64 binaries | The workspace files, the toolchain pins or any of their packages change |
 | 10 | `prep-rootfs.sh`, `boot/stage.sh` | Builds each access point's image if needed, boots it and waits until all three radios are up | The access point runs an image of other inputs |
 | 11 | `prune-images.py` | Removes the kept images nothing needs | After every access point went through |
 

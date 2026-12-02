@@ -42,6 +42,9 @@ const CTRL_INTERFACE: &str = "/run/hostapd";
 const CTRL_GROUP: &str = "u6e-agent";
 /// The only directory a configuration may name files in: u6e-wifi's.
 const FILES: &str = "/run/hostapd-u6e/";
+/// The socket hostapd hands each client's MSCS and SCS classification to:
+/// u6e-qos's, the one service it may hand them to.
+const QOS_MGMT_SOCKET: &str = "/run/u6e-qos/sock";
 /// Where systemd-timesyncd marks the clock synchronized: until it is, the
 /// clock may still be at the image's build date (the AP has no RTC).
 pub const SYNCHRONIZED: &str = "/run/systemd/timesync/synchronized";
@@ -201,13 +204,15 @@ pub fn parse(band: Band, text: &str) -> Result<Conf, String> {
 
 /// What keeps a configuration from making root (hostapd, u6e-wifi's render)
 /// touch anything but hostapd's own files: the control sockets and their
-/// group are fixed, a VLAN file is its BSS's, a bridge and FT's interface
-/// are a client VLAN's, an OWE transition partner is another of the AP's
-/// BSSs, and any other path lies in [`FILES`].
+/// group are fixed, as is the QoS Management service's socket, a VLAN file
+/// is its BSS's, a bridge and FT's interface are a client VLAN's, an OWE
+/// transition partner is another of the AP's BSSs, and any other path lies
+/// in [`FILES`].
 fn allowed(bss: &str, k: &str, v: &str) -> bool {
     match k {
         "ctrl_interface" => v == CTRL_INTERFACE,
         "ctrl_interface_group" => v == CTRL_GROUP,
+        "qos_mgmt_socket" => v == QOS_MGMT_SOCKET,
         "vlan_file" => v == format!("{FILES}{bss}.vlan"),
         "bridge" | "ft_iface" => v.strip_prefix("br").is_some_and(digits),
         "default_vlanid" => digits(v),
@@ -655,6 +660,14 @@ pub mod tests {
         assert!(refused("ft_iface=", "ft_iface=lan").contains("not allowed"));
         assert!(refused("bssid=", "bssid=@LA1;reboot@").contains("not allowed"));
         assert!(refused("ssid=", "eap_sim_db=unix:/tmp/sim").contains("not allowed"));
+        for socket in [
+            "/run/u6e-shaper/sock",
+            "/run/hostapd-u6e/sock",
+            "/run/u6e-qos/../x",
+        ] {
+            let line = format!("qos_mgmt_socket={socket}");
+            assert!(refused("qos_mgmt_socket=", &line).contains("not allowed"));
+        }
         assert!(refused("ssid=", "default_vlanid=42 x").contains("not allowed"));
         for partner in ["wlan5-1", "eth0", "wlan5-x", "wlan7"] {
             let line = format!("owe_transition_ifname={partner}");

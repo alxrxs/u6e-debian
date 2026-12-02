@@ -21,7 +21,7 @@ u6e-shaper revert    # the unit's last step: undo a sync the helper died in
 | Writes | `/run/u6e-shaper`, and ECM's `/proc/sys/net/ecm/defunct_by_mac` and `defunct_by_iface` only |
 | Network | `IPAddressDeny=any`; `AF_UNIX` and `AF_NETLINK` only |
 | Runtime limit | 1 minute: a sync, and the 20 s its confirmation may take |
-| Kernel modules | `nf_tables` is loaded at boot, since neither this sandbox nor `u6e-capture`'s loads a module |
+| Kernel modules | `nf_tables` is loaded at boot, since neither this sandbox nor `u6e-capture`'s or `u6e-qos`'s loads a module |
 | Last step | `u6e-shaper revert`, whatever ended the helper |
 
 `tc` and `nft` are run by argument vector, never through a shell. Every other sandbox setting is at its most restrictive; `ProcSubset=all` stays because `tc` reads its clock rate from `/proc/net/psched`.
@@ -43,6 +43,8 @@ u6e-shaper revert    # the unit's last step: undo a sync the helper died in
 A client's own limit replaces its SSID's, direction by direction. On a BSS, the SSID's download limit is the default class's rate, shared by the clients without a limit of their own; an SSID's download limit therefore holds on each of its radios apart. A client keeps its slot `n` as long as it is limited, so the classes its connections are tagged with stay.
 
 **Tagging.** The NSS takes a connection's class from its QoS tag, which ECM takes from the first packet of each direction (`skb->priority`; our ECM patch `903` lets a bridged flow without conntrack opt in this way).
+
+The QoS tag is the shaper's alone. The user priority a client asks for with MSCS or SCS ([u6e-qos](../u6e-qos/README.md)) travels in another field, the DSCP the NSS rewrites (ECM patch `905`), and the NSS rule of a connection carries both, so a limited client's flows keep their class and their requested priority alike. The radio's HLOS TID override, which would take the TID from the tag, stays off: it reads the low 3 bits of every tag, a class handle included.
 
 An nftables `netdev` table, `u6e-shaper`, tags the limited clients' packets as they come in from the Wi-Fi ports (upload) and the VLAN interfaces (download), in both directions, an unlimited direction with its tree's default class, so every connection of the client opts in with its first packet. The ports of an SSID with an upload limit are tagged with its class.
 
