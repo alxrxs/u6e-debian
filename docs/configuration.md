@@ -31,7 +31,7 @@ The access point is managed over a tagged VLAN on its uplink with a static addre
 | `MGMT_GW` | `192.0.2.1` | The default gateway. The agent's [network check](booting.md#fallback-to-stock) also watches it. |
 | `MGMT_DNS` | `192.0.2.53` | The resolver written to `/etc/resolv.conf` (no resolver daemon runs). |
 | `MGMT_DOMAIN` | `example.net` | The search domain in `/etc/resolv.conf`. |
-| `MGMT_NTP` | `192.0.2.123` | The NTP server(s). The access point has no battery-backed clock. |
+| `MGMT_NTP` | `192.0.2.123` | The NTP server(s), names or addresses separated by spaces, which chronyd keeps the time from. The access point has no battery-backed clock. |
 | `LOG_SERVER` | `192.0.2.10:514` | The syslog collector (`address:port`) the whole journal is sent to, over UDP in RFC 5424 format. |
 | `ROOT_AUTHORIZED_KEYS` | `/root/.ssh/id_ed25519.pub` | The file installed as root's `authorized_keys` in the image. |
 

@@ -1584,7 +1584,7 @@ mod tests {
         wificonf::write_hash(&paths.wifi, None).unwrap();
         assert_eq!(c.snapshot(12).config_sha256, None);
 
-        // The clock, synchronized once timesyncd says so.
+        // The clock, synchronized once it is marked so.
         assert!(!c.snapshot(13).clock_synced);
         let synced = paths.root.join(&wificonf::SYNCHRONIZED[1..]);
         fs::create_dir_all(synced.parent().unwrap()).unwrap();

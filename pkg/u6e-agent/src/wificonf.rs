@@ -45,8 +45,9 @@ const FILES: &str = "/run/hostapd-u6e/";
 /// The socket hostapd hands each client's MSCS and SCS classification to:
 /// u6e-qos's, the one service it may hand them to.
 const QOS_MGMT_SOCKET: &str = "/run/u6e-qos/sock";
-/// Where systemd-timesyncd marks the clock synchronized: until it is, the
-/// clock may still be at the image's build date (the AP has no RTC).
+/// Where the clock is marked synchronized (u6e-clock-synced, once chronyd has
+/// synchronized it): until it is, the clock may still be at the image's build
+/// date (the AP has no RTC).
 pub const SYNCHRONIZED: &str = "/run/systemd/timesync/synchronized";
 const TEXT_MAX: usize = 64 << 10;
 

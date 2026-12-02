@@ -27,7 +27,7 @@ mmdebstrap --variant=minbase --architectures=arm64 --components=main,non-free-fi
 	--customize-hook='chroot "$1" sh -c "apt-get install -y /tmp/u6e-debs/*.deb && rm -r /tmp/u6e-debs"' \
 	--customize-hook='chroot "$1" apt-mark hold iproute2 hostapd systemd-netlogd' \
 	--include=systemd-sysv,udev,kmod,procps,iproute2,iputils-ping,less,vim-tiny,tzdata,ca-certificates \
-	--include=openssh-server,systemd-timesyncd,ethtool,pciutils,mmc-utils,mtd-utils,nftables,tcpdump,iperf3 \
+	--include=openssh-server,chrony,ethtool,pciutils,mmc-utils,mtd-utils,nftables,tcpdump,iperf3 \
 	--include=iw,hostapd,wireless-regdb,firmware-atheros,qrtr-tools,libubootenv-tool,fastfetch,bluez \
 	--include=systemd-netlogd \
 	--customize-hook='chroot "$1" systemctl disable hostapd' \

@@ -74,8 +74,8 @@ done
 # interfaces.
 printf '[Match]\nPath=platform-39d00000.ethernet\n\n[Link]\nName=lan\n' > $N/30-lan.link
 printf '[NetDev]\nName=%s\nKind=vlan\n\n[VLAN]\nId=%s\n' $MGMT_IF $MGMT_VLAN > $N/20-$MGMT_IF.netdev
-printf '[Match]\nName=%s\n\n[Network]\nAddress=%s\nGateway=%s\nNTP=%s\n' \
-	$MGMT_IF "$MGMT_ADDR" "$MGMT_GW" "$MGMT_NTP" > $N/20-$MGMT_IF.network
+printf '[Match]\nName=%s\n\n[Network]\nAddress=%s\nGateway=%s\n' \
+	$MGMT_IF "$MGMT_ADDR" "$MGMT_GW" > $N/20-$MGMT_IF.network
 # The AP resolves a name only now and then (the NTP server): the static
 # resolver, no resident daemon.
 rm -f $RF/etc/resolv.conf
@@ -220,18 +220,96 @@ printf '[Unit]\nWants=systemd-networkd-wait-online@%s:routable.service\nAfter=sy
 	$MGMT_IF $MGMT_IF > $RF/etc/systemd/system/systemd-netlogd.service.d/u6e.conf
 ln -sf /usr/lib/systemd/system/systemd-netlogd.service $W/systemd-netlogd.service
 
+# Time: chronyd, from the site's NTP server(s). At each update it hands the
+# kernel the clock's maximum error, the server's root distance and the offset
+# still to slew included (the kernel grows it by 500 ppm in between), which
+# hostapd advertises with the time (the Time Advertisement element). The AP
+# has no RTC and boots at systemd's build date, so the first updates step the
+# clock; rtcsync is what lets chronyd mark the kernel's clock synchronized on
+# Linux (there is no RTC to copy to). It starts once the management network
+# is routable, as a name it fails to resolve is retried only 28 s later, and
+# takes commands on its root-only socket alone (cmdport 0).
+for s in $MGMT_NTP; do printf 'server %s iburst\n' "$s"; done > $RF/etc/chrony/chrony.conf
+printf 'makestep 1 3\nrtcsync\ncmdport 0\n' >> $RF/etc/chrony/chrony.conf
+install -d $RF/etc/systemd/system/chrony.service.d
+printf '[Unit]\nWants=systemd-networkd-wait-online@%s:routable.service\nAfter=systemd-networkd-wait-online@%s:routable.service\n' \
+	$MGMT_IF $MGMT_IF > $RF/etc/systemd/system/chrony.service.d/u6e.conf
+# hostapd checks the RADIUS server's certificate, so Wi-Fi waits for the clock
+# (time-sync.target): u6e-clock-synced holds the target until chronyd reports
+# its first synchronization, for 60 s at most, so an AP that cannot reach NTP
+# still starts its Wi-Fi; restarted, it waits on. Once synchronized, it creates
+# /run/systemd/timesync/synchronized (systemd's flag for it), which stays until
+# the next boot: the agent and its config helper, which cannot read the
+# kernel's clock state (no @clock system calls), go by it. It asks chronyd on
+# its socket, as chronyd's user; every other sandbox setting is at its most
+# restrictive.
+cat > $RF/etc/systemd/system/u6e-clock-synced.service <<'UNIT'
+[Unit]
+Description=U6E clock synchronized (time-sync.target), once chronyd has synchronized the clock
+Wants=chrony.service time-sync.target
+After=chrony.service
+Before=time-sync.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/chronyc -n -h /run/chrony/chronyd.sock waitsync 0 0.1 0 1
+ExecStartPost=/usr/bin/touch /run/systemd/timesync/synchronized
+TimeoutStartSec=60
+Restart=on-failure
+RestartSec=1
+StandardOutput=null
+User=_chrony
+Group=_chrony
+RuntimeDirectory=systemd/timesync
+RuntimeDirectoryPreserve=yes
+# chronyc's own socket, which chronyd answers to.
+ReadWritePaths=/run/chrony
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+UMask=0077
+KeyringMode=private
+RemoveIPC=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+DevicePolicy=closed
+PrivateNetwork=yes
+IPAddressDeny=any
+PrivateIPC=yes
+PrivateUsers=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=strict
+PrivateMounts=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+SystemCallFilter=@system-service
+SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @privileged @raw-io @reboot @resources @swap memfd_create
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+ln -sf /etc/systemd/system/u6e-clock-synced.service $W/u6e-clock-synced.service
+
 # Wi-Fi comes up on its own on every boot: u6e-wifi is boot/wifi-up.sh's AP
 # side (with the site's Wi-Fi secrets, so root-only, as is the image), and the
 # unit runs hostapd under it, restarted if it exits.
 (umask 077; boot/wifi-up.sh --print > $RF/usr/local/sbin/u6e-wifi)
 chmod 0700 $RF/usr/local/sbin/u6e-wifi
-# hostapd checks the RADIUS server's certificate, and the AP has no RTC: it
-# boots with the clock at systemd's build date, so Wi-Fi waits for NTP. The
-# wait is bounded, so an AP that cannot reach NTP still starts its Wi-Fi.
-ln -sf /usr/lib/systemd/system/systemd-time-wait-sync.service \
-	$RF/etc/systemd/system/sysinit.target.wants/systemd-time-wait-sync.service
-install -d $RF/etc/systemd/system/systemd-time-wait-sync.service.d
-printf '[Service]\nTimeoutStartSec=60\n' > $RF/etc/systemd/system/systemd-time-wait-sync.service.d/u6e.conf
 cat > $RF/etc/systemd/system/u6e-wifi.service <<'UNIT'
 [Unit]
 Description=U6E Wi-Fi (hostapd)

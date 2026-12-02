@@ -77,7 +77,7 @@ See [hostapd](components/hostapd.md) for the current series.
 
 - host name, root's authorized key, SSH host key, serial console;
 - networking (the management VLAN, the client VLAN bridges, the uplink named `lan`);
-- every unit: boot traces, watchdog, netconsole, LED, journal forwarding, Wi-Fi, the agent and its helpers with their sandboxes, `u6e-arm` and `u6e-fallback`, calibration, Bluetooth, crash dumps, NSS start-up;
+- every unit: boot traces, watchdog, netconsole, LED, journal forwarding, time (chronyd), Wi-Fi, the agent and its helpers with their sandboxes, `u6e-arm` and `u6e-fallback`, calibration, Bluetooth, crash dumps, NSS start-up;
 - firmware and board data, and only the kernel modules the access point uses (the closure of a fixed list and the NSS and wireless modules);
 - `/etc/u6e-image`, then a reproducible zstd initrd, the kernel, the shim and the device tree, kept under `images/` with a `MANIFEST`.
 

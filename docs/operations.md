@@ -104,7 +104,7 @@ A step that fails is undone, and the previous configuration is put back if the r
 
 **Where it lives.** The configuration is installed in `/run/u6e-wifi`, root's alone (it holds the passphrases and keys). A restart of `u6e-wifi` keeps it; the next boot returns to the image's own. Running `boot/wifi-up.sh` against the access point drops it.
 
-**Replay protection.** Sequence numbers are the controller's signing times in milliseconds, and the image's build time is their floor: a configuration signed before the image was built never applies on it, not even after a reboot has forgotten the last one applied. Nothing applies until `systemd-timesyncd` has synchronized the clock, because the access point boots with its clock at its image's build date.
+**Replay protection.** Sequence numbers are the controller's signing times in milliseconds, and the image's build time is their floor: a configuration signed before the image was built never applies on it, not even after a reboot has forgotten the last one applied. Nothing applies until chronyd has synchronized the clock, because the access point boots with its clock at its image's build date.
 
 See [u6e-agent](../pkg/u6e-agent/README.md#live-wi-fi-configuration) for the agent's and its helper's side, and [The controller](controller.md#live-configuration) for how to send one.
 
