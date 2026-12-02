@@ -29,7 +29,7 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  
  #include "utils/common.h"
  #include "vlan_util.h"
-@@ -122,25 +123,90 @@
+@@ -122,25 +123,92 @@
  }
  
  
@@ -69,7 +69,9 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 +static void vlan_fdb_unpin_elsewhere(struct nl_sock *handle,
 +				     const char *if_name, const u8 *addr)
 +{
-+	char path[128], master[128], *br;
++	char master[128];
++	char path[sizeof("/sys/class/net//master") + sizeof(master)];
++	char *br;
 +	struct dirent *d;
 +	ssize_t len;
 +	DIR *dir;
@@ -130,7 +132,7 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  
  	handle = nl_socket_alloc();
  	if (!handle)
-@@ -154,18 +220,12 @@
+@@ -154,18 +222,12 @@
  			   if_name, nl_geterror(err));
  		goto out;
  	}
@@ -153,7 +155,7 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  	if (err < 0 && !(err == -NLE_OBJ_NOTFOUND && !add)) {
  		wpa_printf(MSG_ERROR, "VLAN: %s forwarding entry " MACSTR
  			   " on %s: %s", add ? "Adding" : "Deleting",
-@@ -174,7 +234,6 @@
+@@ -174,7 +236,6 @@
  	}
  	ret = 0;
  out:
