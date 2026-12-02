@@ -1,4 +1,4 @@
-From 06eae2f75744b70f573459657ca27e35f618469a Mon Sep 17 00:00:00 2001
+From 3c6d7c6c6a4ef960fac06de83a344f8a35b979dc Mon Sep 17 00:00:00 2001
 From: Andrei-Alexandru Bleortu <me@andrei-z.com>
 Date: Tue, 27 Oct 2026 21:51:46 +0200
 Subject: [PATCH] AP: Remove a STA that associated with another AP of the ESS
@@ -44,23 +44,26 @@ is refused, and one for an idle STA removes it until it reassociates.
 
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 ---
- hostapd/Makefile      |   5 +
- hostapd/config_file.c |   2 +
- hostapd/defconfig     |   4 +
- hostapd/hostapd.conf  |  11 +++
- src/ap/ap_config.h    |   1 +
- src/ap/hostapd.c      |   9 ++
- src/ap/hostapd.h      |   1 +
- src/ap/roam_prune.c   | 225 ++++++++++++++++++++++++++++++++++++++++++
- src/ap/roam_prune.h   |  35 +++++++
- src/ap/sta_info.c     |   2 +
- src/ap/sta_info.h     |   1 +
- 11 files changed, 296 insertions(+)
+ hostapd/Makefile                   |   5 +
+ hostapd/config_file.c              |   4 +
+ hostapd/defconfig                  |   4 +
+ hostapd/hostapd.conf               |  11 ++
+ src/ap/ap_config.h                 |   1 +
+ src/ap/hostapd.c                   |   9 ++
+ src/ap/hostapd.h                   |   1 +
+ src/ap/roam_prune.c                | 251 +++++++++++++++++++++++++++++
+ src/ap/roam_prune.h                |  35 ++++
+ src/ap/sta_info.c                  |   2 +
+ src/ap/sta_info.h                  |   1 +
+ tests/hwsim/example-hostapd.config |   1 +
+ tests/hwsim/test_ap_roam_prune.py  |  87 ++++++++++
+ 13 files changed, 412 insertions(+)
  create mode 100644 src/ap/roam_prune.c
  create mode 100644 src/ap/roam_prune.h
+ create mode 100644 tests/hwsim/test_ap_roam_prune.py
 
 diff --git a/hostapd/Makefile b/hostapd/Makefile
-index 1ecafdc..9c06e0f 100644
+index 1ecafdc55..9c06e0f10 100644
 --- a/hostapd/Makefile
 +++ b/hostapd/Makefile
 @@ -1302,6 +1302,11 @@ OBJS += ../src/common/gas.o
@@ -76,20 +79,22 @@ index 1ecafdc..9c06e0f 100644
  CFLAGS += -DCONFIG_PROXYARP
  OBJS += ../src/ap/x_snoop.o
 diff --git a/hostapd/config_file.c b/hostapd/config_file.c
-index f386deb..e9b704e 100644
+index f386debab..b07b6ae20 100644
 --- a/hostapd/config_file.c
 +++ b/hostapd/config_file.c
-@@ -4220,6 +4220,8 @@ static int hostapd_config_fill(struct hostapd_config *conf,
+@@ -4220,6 +4220,10 @@ static int hostapd_config_fill(struct hostapd_config *conf,
  #endif /* CONFIG_P2P_MANAGER */
  	} else if (os_strcmp(buf, "disassoc_low_ack") == 0) {
  		bss->disassoc_low_ack = atoi(pos);
++#ifdef CONFIG_ROAM_PRUNE
 +	} else if (os_strcmp(buf, "prune_roamed_sta") == 0) {
 +		bss->prune_roamed_sta = atoi(pos);
++#endif /* CONFIG_ROAM_PRUNE */
  	} else if (os_strcmp(buf, "tdls_prohibit") == 0) {
  		if (atoi(pos))
  			bss->tdls |= TDLS_PROHIBIT;
 diff --git a/hostapd/defconfig b/hostapd/defconfig
-index cecfc7c..92fc360 100644
+index cecfc7c8a..92fc3604d 100644
 --- a/hostapd/defconfig
 +++ b/hostapd/defconfig
 @@ -356,6 +356,10 @@ CONFIG_IPV6=y
@@ -104,7 +109,7 @@ index cecfc7c..92fc360 100644
  # These extensions facilitate efficient use of multiple frequency bands
  # available to the AP and the devices that may associate with it.
 diff --git a/hostapd/hostapd.conf b/hostapd/hostapd.conf
-index a004718..fac04c2 100644
+index a00471871..fac04c2b7 100644
 --- a/hostapd/hostapd.conf
 +++ b/hostapd/hostapd.conf
 @@ -555,6 +555,17 @@ wmm_ac_vo_acm=0
@@ -126,7 +131,7 @@ index a004718..fac04c2 100644
  # remain asleep). Default: 65535 (no limit apart from field size)
  #max_listen_interval=100
 diff --git a/src/ap/ap_config.h b/src/ap/ap_config.h
-index c9152d2..9b18b58 100644
+index c9152d2e6..9b18b58bc 100644
 --- a/src/ap/ap_config.h
 +++ b/src/ap/ap_config.h
 @@ -572,6 +572,7 @@ struct hostapd_bss_config {
@@ -138,7 +143,7 @@ index c9152d2..9b18b58 100644
  
  #define TDLS_PROHIBIT BIT(0)
 diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
-index a4394f7..7e4f3fd 100644
+index a4394f73d..7e4f3fdd8 100644
 --- a/src/ap/hostapd.c
 +++ b/src/ap/hostapd.c
 @@ -48,6 +48,7 @@
@@ -179,7 +184,7 @@ index a4394f7..7e4f3fd 100644
  	dl_list_init(&hapd->l2_queue);
  	dl_list_init(&hapd->l2_oui_queue);
 diff --git a/src/ap/hostapd.h b/src/ap/hostapd.h
-index 7e67ac7..d9284b0 100644
+index 7e67ac7ac..d9284b0f9 100644
 --- a/src/ap/hostapd.h
 +++ b/src/ap/hostapd.h
 @@ -442,6 +442,7 @@ struct hostapd_data {
@@ -192,10 +197,10 @@ index 7e67ac7..d9284b0 100644
  
 diff --git a/src/ap/roam_prune.c b/src/ap/roam_prune.c
 new file mode 100644
-index 0000000..46c8c15
+index 000000000..d36d09393
 --- /dev/null
 +++ b/src/ap/roam_prune.c
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,251 @@
 +/*
 + * Removal of STAs that reassociated to another AP of the ESS
 + *
@@ -261,17 +266,44 @@ index 0000000..46c8c15
 +};
 +
 +
-+/* Whether netdev ifname is a bridge port that is not a wireless interface:
-+ * a frame received on it comes from the distribution system. */
-+static bool from_ds_port(const char *ifname)
++/* The bridge netdev ifname is a port of, into br */
++static int bridge_of(const char *ifname, char *br, size_t len)
 +{
-+	char path[128];
++	char path[128], target[128];
++	const char *name;
++	ssize_t res;
++
++	os_snprintf(path, sizeof(path), "/sys/class/net/%s/master", ifname);
++	res = readlink(path, target, sizeof(target) - 1);
++	if (res < 0)
++		return -1;
++	target[res] = '\0';
++	name = os_strrchr(target, '/');
++	os_strlcpy(br, name ? name + 1 : target, len);
++	return 0;
++}
++
++
++/* Whether netdev ifname is a port, but not a wireless interface, of the bridge
++ * the STA's interface is in: a frame received on it comes from the STA's
++ * distribution system. */
++static bool from_ds_port(struct hostapd_data *hapd, struct sta_info *sta,
++			 const char *ifname)
++{
++	char path[128], br[IF_NAMESIZE], sta_br[IF_NAMESIZE];
++	const char *sta_ifname = NULL;
 +
 +	os_snprintf(path, sizeof(path), "/sys/class/net/%s/phy80211", ifname);
 +	if (access(path, F_OK) == 0)
 +		return false;
-+	os_snprintf(path, sizeof(path), "/sys/class/net/%s/brport", ifname);
-+	return access(path, F_OK) == 0;
++	if (sta->vlan_id > 0)
++		sta_ifname = hostapd_get_vlan_id_ifname(hapd->conf->vlan,
++							sta->vlan_id);
++	if (!sta_ifname)
++		sta_ifname = hapd->conf->iface;
++	return bridge_of(ifname, br, sizeof(br)) == 0 &&
++		bridge_of(sta_ifname, sta_br, sizeof(sta_br)) == 0 &&
++		os_strcmp(br, sta_br) == 0;
 +}
 +
 +
@@ -353,13 +385,12 @@ index 0000000..46c8c15
 +				   strerror(errno));
 +		return;
 +	}
-+	if (!if_indextoname(ll.sll_ifindex, ifname) || !from_ds_port(ifname))
-+		return;
-+
 +	sta = ap_get_sta(hapd, &buf[ETH_ALEN]);
 +	if (!sta || !(sta->flags & WLAN_STA_ASSOC) ||
 +	    eloop_is_timeout_registered(roam_prune_settled, hapd, sta) ||
-+	    eloop_is_timeout_registered(roam_prune_check, hapd, sta))
++	    eloop_is_timeout_registered(roam_prune_check, hapd, sta) ||
++	    !if_indextoname(ll.sll_ifindex, ifname) ||
++	    !from_ds_port(hapd, sta, ifname))
 +		return;
 +
 +	wpa_printf(MSG_DEBUG,
@@ -423,7 +454,7 @@ index 0000000..46c8c15
 +}
 diff --git a/src/ap/roam_prune.h b/src/ap/roam_prune.h
 new file mode 100644
-index 0000000..ea0c1ee
+index 000000000..ea0c1ee6d
 --- /dev/null
 +++ b/src/ap/roam_prune.h
 @@ -0,0 +1,35 @@
@@ -463,7 +494,7 @@ index 0000000..ea0c1ee
 +
 +#endif /* ROAM_PRUNE_H */
 diff --git a/src/ap/sta_info.c b/src/ap/sta_info.c
-index dd8181e..52bfa66 100644
+index dd8181e08..52bfa6652 100644
 --- a/src/ap/sta_info.c
 +++ b/src/ap/sta_info.c
 @@ -36,6 +36,7 @@
@@ -483,7 +514,7 @@ index dd8181e..52bfa66 100644
  	ap_sta_clear_assoc_timeout(hapd, sta);
  	sae_clear_retransmit_timer(hapd, sta);
 diff --git a/src/ap/sta_info.h b/src/ap/sta_info.h
-index 1204eed..a223007 100644
+index 1204eed7d..a223007aa 100644
 --- a/src/ap/sta_info.h
 +++ b/src/ap/sta_info.h
 @@ -254,6 +254,7 @@ struct sta_info {
@@ -494,6 +525,105 @@ index 1204eed..a223007 100644
  
  #ifdef CONFIG_SAE
  	struct sae_data *sae;
--- 
-2.47.3
-
+diff --git a/tests/hwsim/example-hostapd.config b/tests/hwsim/example-hostapd.config
+index 92338aae0..5709f8076 100644
+--- a/tests/hwsim/example-hostapd.config
++++ b/tests/hwsim/example-hostapd.config
+@@ -132,3 +132,4 @@ CONFIG_PMKSA_PRIVACY=y
+ CONFIG_IEEE8021X_AUTH=y
+ CONFIG_ROBUST_AV=y
+ CONFIG_AFC=y
++CONFIG_ROAM_PRUNE=y
+diff --git a/tests/hwsim/test_ap_roam_prune.py b/tests/hwsim/test_ap_roam_prune.py
+new file mode 100644
+index 000000000..8870657b4
+--- /dev/null
++++ b/tests/hwsim/test_ap_roam_prune.py
+@@ -0,0 +1,87 @@
++# Test cases for removing a STA that associated with another AP of the ESS
++#
++# This software may be distributed under the terms of the BSD license.
++# See README for more details.
++
++import socket
++import subprocess
++import time
++
++import hostapd
++import hwsim_utils
++from utils import *
++
++def l2_update(sta):
++    """The Layer 2 Update frame another AP sends for a STA it associated"""
++    return bytes.fromhex("ffffffffffff" + sta.replace(':', '') +
++                         "0006" + "0001af810100")
++
++def send_from_ds(ifname, sta):
++    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
++    try:
++        s.bind((ifname, 0))
++        s.send(l2_update(sta))
++    finally:
++        s.close()
++
++def add_ds_port(br, name):
++    """A wired port of bridge br, <name>0, whose far end is <name>1"""
++    subprocess.check_call(["ip", "link", "add", name + "0", "type", "veth",
++                           "peer", "name", name + "1"])
++    subprocess.check_call(["ip", "link", "set", "dev", name + "0", "up"])
++    subprocess.check_call(["ip", "link", "set", "dev", name + "1", "up"])
++    subprocess.check_call(["brctl", "addif", br, name + "0"])
++
++def test_ap_roam_prune(dev, apdev):
++    """prune_roamed_sta and a Layer 2 Update frame from the DS"""
++    br = "ap-br0"
++    try:
++        params = {"ssid": "prune", "bridge": br, "prune_roamed_sta": "1"}
++        hapd = hostapd.add_ap(apdev[0], params)
++        subprocess.call(['brctl', 'setfd', br, '0'])
++        subprocess.call(['ip', 'link', 'set', 'dev', br, 'up'])
++        try:
++            add_ds_port(br, "vprune")
++            subprocess.check_call(['brctl', 'addbr', 'ap-br1'])
++            subprocess.check_call(['ip', 'link', 'set', 'dev', 'ap-br1',
++                                   'up'])
++            add_ds_port('ap-br1', "vother")
++        except subprocess.CalledProcessError:
++            raise HwsimSkip("Bridge or veth not supported (kernel CONFIG_VETH)")
++
++        dev[0].connect("prune", key_mgmt="NONE", scan_freq="2412")
++        hapd.wait_sta()
++        sta = dev[0].own_addr()
++
++        # A frame on a port of another bridge is not about this BSS, even
++        # for an idle STA
++        time.sleep(2)
++        send_from_ds("vother1", sta)
++        ev = hapd.wait_event(["AP-STA-DISCONNECTED"], timeout=5)
++        if ev is not None:
++            raise Exception("STA removed on a frame from another bridge")
++
++        # A STA that transmits here after the frame stays
++        send_from_ds("vprune1", sta)
++        for i in range(8):
++            hwsim_utils.test_connectivity_iface(dev[0], hapd, br)
++            time.sleep(0.5)
++        ev = hapd.wait_event(["AP-STA-DISCONNECTED"], timeout=0.1)
++        if ev is not None:
++            raise Exception("An active STA was removed")
++
++        # An idle STA is removed
++        time.sleep(2)
++        send_from_ds("vprune1", sta)
++        ev = hapd.wait_event(["AP-STA-DISCONNECTED"], timeout=5)
++        if ev is None:
++            raise Exception("The STA was not removed")
++    finally:
++        for ifname in ["vprune0", "vother0"]:
++            subprocess.call(["ip", "link", "del", ifname],
++                            stderr=open('/dev/null', 'w'))
++        for b in ['ap-br1', br]:
++            subprocess.call(['ip', 'link', 'set', 'dev', b, 'down'],
++                            stderr=open('/dev/null', 'w'))
++            subprocess.call(['brctl', 'delbr', b],
++                            stderr=open('/dev/null', 'w'))

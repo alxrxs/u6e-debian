@@ -20,7 +20,7 @@ u6e-qos serve     # answer one request on the connection systemd passes as stdin
 | User | root, `CapabilityBoundingSet=CAP_NET_ADMIN` only |
 | Writes | `/run/u6e-qos` (its lock and state), and ECM's `/proc/sys/net/ecm/defunct_by_mac` only |
 | Network | `IPAddressDeny=any`; `AF_UNIX` and `AF_NETLINK` only |
-| Runtime limit | 10 s; hostapd waits 0.8 s for the answer |
+| Runtime limit | 10 s; hostapd declines a request not answered within 0.8 s |
 
 `nft` is run by argument vector, never through a shell. Every other sandbox setting is at its most restrictive; `ProcSubset=all` stays because ECM's deceleration file lives in `/proc/sys`.
 
@@ -49,7 +49,7 @@ Downlink frames are read as they come in from the uplink, on the VLAN's netdev (
 
 ## Protocol
 
-One request line per connection, then one answer line: `ok`, or `err <why>`.
+One request line per connection, then one answer line: `ok`, or `err <why>`. hostapd makes one connection at a time, the next once the last is answered, and keeps serving its clients meanwhile.
 
 | Request | What it does |
 |---|---|

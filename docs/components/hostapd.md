@@ -10,7 +10,7 @@ The hostapd package the images run: a pinned upstream development snapshot, buil
 |---|---|
 | Upstream source | hostap `main` at commit `5b156e272a0266ca6be0f394192bad42b0ff176c` (newer than the 2.12 release: AP-side Wi-Fi QoS Management) |
 | Packaging | Debian's `wpa` 2.11-2 (experimental), fetched from snapshot.debian.org and checked against its SHA-256 |
-| Package version | `2:2.13~git20261001-0+u6e32` |
+| Package version | `2:2.13~git20261001-0+u6e33` |
 | Build profile | `pkg.wpa.nogui noudeb nodoc`, `nocheck`, without hostapd's testing options |
 | Extra features | `pkg/hostapd/hostapd.config`: RADIUS over TLS, proxy ARP, `prune_roamed_sta`, PASN, DPP 3, EAP-TEAP, PMKSA privacy, taxonomy, encrypted association, 802.11be, NAN USD, SQLite, epoll, syslog debug, robust AV |
 | Features of Debian's configuration | OWE, SAE-PK, Hotspot 2.0 and Interworking, among others |
@@ -45,7 +45,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 
 | Patch | What it does |
 |---|---|
-| `roam-prune` | `prune_roamed_sta`: remove a client that associated with another access point of the ESS when that access point's Layer 2 Update frame arrives from the wire, unless the client still transmits here in the two seconds after the next one |
+| `roam-prune` | `prune_roamed_sta`: remove a client that associated with another access point of the ESS when that access point's Layer 2 Update frame arrives from the wire (a wired port of the bridge the client's interface is in), unless the client still transmits here in the two seconds after the next one |
 | `btm-query-candidates` | BSS Transition Management Query candidates |
 | `rrm-link-measurement-responder` | A Link Measurement responder |
 | `nr-mobility-domain` | The Mobility Domain bit in neighbor reports |
@@ -65,7 +65,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 | `fils-req-params-length` | FILS Request Parameters parsing |
 | `mbo-cell-pref-optional` | The BTM cellular preference only for cellular clients |
 | `dscp-policy-fixes` | DSCP policy (Wi-Fi QoS Management) fixes |
-| `mscs-scs` | MSCS and SCS (Wi-Fi QoS Management) on an AP: `mscs`, `scs` and `qos_mgmt_socket`. Each request of a client with PMF is checked, answered and kept per client; the client's whole classification goes, one line per change, to the service on `qos_mgmt_socket` ([u6e-qos](../../pkg/u6e-qos/README.md)), and a request succeeds once that service has applied it. A client that leaves or associates again loses its streams |
+| `mscs-scs` | MSCS and SCS (Wi-Fi QoS Management) on an AP: `mscs`, `scs` and `qos_mgmt_socket`. Each request of a client with PMF is checked, answered and kept per client; the client's whole classification goes, one line per change, to the service on `qos_mgmt_socket` ([u6e-qos](../../pkg/u6e-qos/README.md)), and a request succeeds once that service has applied it. hostapd asks the service one request at a time, in order, and does not wait for it: a request is answered when the service has replied, or declined after 0.8 s. The request frames are registered only for a BSS with `mscs` or `scs`. A client that leaves or associates again loses its streams |
 | `wmm-downlink-medium-time` | A zero Medium Time for downlink TSPECs |
 
 **Keys and associations**
@@ -94,7 +94,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 | `ft-iface` | `ft_iface` names the interface FT's frames to other access points (RRB and the FT OUI frames) use, instead of the bridge: with VLAN offload no BSS is in a bridge, and these frames must reach the other access points. |
 | `default-vlanid` | `default_vlanid`: the VLAN of a station that gets none from RADIUS, a password or the MAC address lists, so an open or OWE BSS puts its clients in a VLAN |
 | `vlan-br-port-attrs` | Bridge port parameters (`bridge_hairpin`) on dynamic VLAN interfaces too |
-| `nl80211-sta-dump-mac` | Station reads use only the requested station of a dump, which a kernel without per-link station stats returns whole |
+| `nl80211-sta-dump-mac` | Station reads use only the requested station of a dump, which a kernel without per-link station stats returns whole; a client's MLO connection is read under the AP MLD address |
 | `nl80211-sta-vlan-get` | A station on an AP_VLAN interface, which such a dump leaves out, is read with a get |
 | `nl80211-spurious-link-id` | Unexpected-frame events of a non-MLD BSS are not dropped as coming from an unknown link |
 | `nl80211-get-tsf` | The `get_tsf` driver operation: the BSS's TSF timer with the system time it was read at, through `NL80211_ATTR_TSF` in a `NL80211_CMD_GET_INTERFACE` request, which our backports patch 0204 adds to the kernel |

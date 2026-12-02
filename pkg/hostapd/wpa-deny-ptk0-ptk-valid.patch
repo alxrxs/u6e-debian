@@ -1,4 +1,4 @@
-From 9ab82000ba9c7a396a4db5ed09964e7671022908 Mon Sep 17 00:00:00 2001
+From 5dc920f8fbeb17185b68e98ca5c7d20afe88afab Mon Sep 17 00:00:00 2001
 From: Andrei-Alexandru Bleortu <me@andrei-z.com>
 Date: Sun, 1 Nov 2026 16:26:50 +0200
 Subject: [PATCH] AP: Deny a PTK0 rekey only when a PTK is installed
@@ -30,7 +30,7 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  1 file changed, 4 insertions(+), 1 deletion(-)
 
 diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
-index eadcbfa..0609b21 100644
+index eadcbfa7d..8a1f6fead 100644
 --- a/src/ap/wpa_auth.c
 +++ b/src/ap/wpa_auth.c
 @@ -2619,7 +2619,10 @@ int wpa_auth_sm_event(struct wpa_state_machine *sm, enum wpa_event event)
@@ -38,13 +38,10 @@ index eadcbfa..0609b21 100644
  		}
  
 -		if (!sm->use_ext_key_id &&
-+		/* Only a PTK that is installed can be rekeyed in place; a STA
-+		 * that (re)associates before completing a 4-way handshake has
-+		 * none, so there is nothing to protect. */
++		/* Only a STA with a PTK (PTK_valid: its msg 2/4 was verified)
++		 * can have it rekeyed in place; one that (re)associates before
++		 * that has none, so there is nothing to protect. */
 +		if (!sm->use_ext_key_id && sm->PTK_valid &&
  		    sm->wpa_auth->conf.wpa_deny_ptk0_rekey) {
  			wpa_printf(MSG_INFO,
  				   "WPA: PTK0 rekey not allowed, disconnect "
--- 
-2.47.3
-

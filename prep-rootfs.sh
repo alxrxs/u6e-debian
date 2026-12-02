@@ -907,7 +907,7 @@ ExecStart=/usr/local/sbin/u6e-qos serve
 StandardInput=socket
 StandardOutput=journal
 StandardError=journal
-# hostapd waits 0.8 s for the answer.
+# hostapd declines a request not answered within 0.8 s.
 RuntimeMaxSec=10s
 CapabilityBoundingSet=CAP_NET_ADMIN
 AmbientCapabilities=
