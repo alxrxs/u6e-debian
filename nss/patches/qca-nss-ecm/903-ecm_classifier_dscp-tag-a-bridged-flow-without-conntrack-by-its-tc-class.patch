@@ -29,6 +29,12 @@ ingress map) have no major and never opt in. Since the first packet
 decides, a flow is tagged whichever side speaks first only when both
 directions carry a class: a direction without a limit carries its
 shaper's default class. No IGS tag is set, and igs_enabled is untouched.
+
+The time a connection became relevant is read before the classifier's
+lock is taken, as the conntrack path reads it: ecm_db_time_get() takes
+ecm_db_lock, which ECM holds around a classifier's ref(), so reading it
+under the classifier's lock deadlocks both CPUs against a packet of
+another connection.
 ---
 --- a/ecm_classifier_dscp.c
 +++ b/ecm_classifier_dscp.c
@@ -40,7 +46,7 @@ shaper's default class. No IGS tag is set, and igs_enabled is untouched.
  	int refs;						/* Integer to trap we never go negative */
  #if (DEBUG_LEVEL > 0)
  	uint16_t magic;
-@@ -224,6 +225,89 @@
+@@ -224,6 +225,90 @@
  }
  
  /*
@@ -74,13 +80,14 @@ shaper's default class. No IGS tag is set, and igs_enabled is untouched.
 +static void ecm_classifier_dscp_process_no_ct(struct ecm_classifier_dscp_instance *cdscpi,
 +					      ecm_tracker_sender_type_t sender,
 +					      struct sk_buff *skb, int protocol,
-+					      uint64_t slow_pkts, bool unidir_accel_en)
++					      uint64_t slow_pkts, bool unidir_accel_en,
++					      uint32_t became_relevant)
 +{
 +	struct ecm_classifier_process_response *pr = &cdscpi->process_response;
 +
 +	cdscpi->tc_tagged = true;
 +	pr->relevance = ECM_CLASSIFIER_RELEVANCE_YES;
-+	pr->became_relevant = ecm_db_time_get();
++	pr->became_relevant = became_relevant;
 +	pr->process_actions |= ECM_CLASSIFIER_PROCESS_ACTION_ACCEL_MODE;
 +	pr->accel_mode = ECM_CLASSIFIER_ACCELERATION_MODE_ACCEL;
 +
@@ -130,7 +137,7 @@ shaper's default class. No IGS tag is set, and igs_enabled is untouched.
   * ecm_classifier_dscp_update()
   *	Called from the frontend files to update the classifier instance.
   */
-@@ -282,6 +366,7 @@
+@@ -282,6 +367,7 @@
  	struct nf_ct_dscpremark_ext *dscpcte;
  	bool dscp_marked = false;
  	uint64_t slow_pkts;
@@ -138,7 +145,7 @@ shaper's default class. No IGS tag is set, and igs_enabled is untouched.
  
  	cdscpi = (struct ecm_classifier_dscp_instance *)aci;
  	DEBUG_CHECK_MAGIC(cdscpi, ECM_CLASSIFIER_DSCP_INSTANCE_MAGIC, "%px: magic failed\n", cdscpi);
-@@ -335,6 +420,7 @@
+@@ -335,6 +421,7 @@
  	slow_pkts = ecm_front_end_get_slow_packet_count(feci);
  	ecm_front_end_connection_deref(feci);
  	protocol = ecm_db_connection_protocol_get(ci);
@@ -146,12 +153,17 @@ shaper's default class. No IGS tag is set, and igs_enabled is untouched.
  	ecm_db_connection_deref(ci);
  	if (ECM_FRONT_END_ACCELERATION_NOT_POSSIBLE(accel_mode)) {
  		spin_lock_bh(&ecm_classifier_dscp_lock);
-@@ -347,8 +433,18 @@
+@@ -347,8 +434,25 @@
  	 */
  	ct = nf_ct_get(skb, &ctinfo);
  	if (!ct) {
--		DEBUG_WARN("%px: no conntrack found\n", cdscpi);
- 		spin_lock_bh(&ecm_classifier_dscp_lock);
++		/*
++		 * The time is read before our lock is taken, as the conntrack
++		 * path does: it takes ecm_db_lock, which ECM holds around our
++		 * ref(), so the other order deadlocks.
++		 */
++		became_relevant = ecm_db_time_get();
++		spin_lock_bh(&ecm_classifier_dscp_lock);
 +
 +		/*
 +		 * Without conntrack, a connection whose first packet here names
@@ -159,10 +171,12 @@ shaper's default class. No IGS tag is set, and igs_enabled is untouched.
 +		 */
 +		if (cdscpi->tc_tagged || TC_H_MAJ(skb->priority)) {
 +			ecm_classifier_dscp_process_no_ct(cdscpi, sender, skb, protocol,
-+							  slow_pkts, unidir_accel_en);
++							  slow_pkts, unidir_accel_en,
++							  became_relevant);
 +			goto dscp_classifier_out;
 +		}
-+		DEBUG_WARN("%px: no conntrack found\n", cdscpi);
+ 		DEBUG_WARN("%px: no conntrack found\n", cdscpi);
+-		spin_lock_bh(&ecm_classifier_dscp_lock);
  		cdscpi->process_response.relevance = ECM_CLASSIFIER_RELEVANCE_NO;
  		goto dscp_classifier_out;
  	}

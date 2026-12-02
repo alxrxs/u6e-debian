@@ -16,6 +16,8 @@ no-conntrack path, the conntrack path, or not relevant and unassigned).
 Its existing accelerated connections are decelerated by the capture
 (defunct_by_mac); an accelerated packet never reaches the classifier.
 Every packet without the mark takes exactly the path it took before.
+
+The time is read before the classifier's lock, as 903 reads it.
 ---
 --- a/ecm_classifier_dscp.c
 +++ b/ecm_classifier_dscp.c
@@ -33,7 +35,7 @@ Every packet without the mark takes exactly the path it took before.
   * struct ecm_classifier_dscp_instance
   * 	State to allow tracking of dynamic qos for a connection
   */
-@@ -425,6 +432,21 @@
+@@ -426,6 +433,22 @@
  	if (ECM_FRONT_END_ACCELERATION_NOT_POSSIBLE(accel_mode)) {
  		spin_lock_bh(&ecm_classifier_dscp_lock);
  		cdscpi->process_response.relevance = ECM_CLASSIFIER_RELEVANCE_NO;
@@ -47,9 +49,10 @@ Every packet without the mark takes exactly the path it took before.
 +	 * connection is classified as any other.
 +	 */
 +	if (skb->mark == ECM_CLASSIFIER_DSCP_NO_ACCEL_MARK) {
++		became_relevant = ecm_db_time_get();	/* before our lock, as below */
 +		spin_lock_bh(&ecm_classifier_dscp_lock);
 +		cdscpi->process_response.relevance = ECM_CLASSIFIER_RELEVANCE_YES;
-+		cdscpi->process_response.became_relevant = ecm_db_time_get();
++		cdscpi->process_response.became_relevant = became_relevant;
 +		cdscpi->process_response.process_actions |= ECM_CLASSIFIER_PROCESS_ACTION_ACCEL_MODE;
 +		cdscpi->process_response.accel_mode = ECM_CLASSIFIER_ACCELERATION_MODE_NO;
  		goto dscp_classifier_out;
