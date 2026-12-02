@@ -26,7 +26,7 @@ u6e-qos serve     # answer one request on the connection systemd passes as stdin
 
 ## How a priority reaches the air
 
-The radio takes an offloaded frame's TID from the DSCP it carries, through its DSCP-to-TID table (`backports/patches/0187`, RFC 8325's mapping). Measured on an access point, nothing else the host can set changes it: not the QoS tag of the connection's NSS rule, not the priority of a frame the host sends, not the 802.1Q PCP. The NSS Wi-Fi vdev's HLOS TID override takes the TID from the low 3 bits of every frame's QoS tag instead; it would drop the DSCP mapping for every other frame and turn [u6e-shaper](../u6e-shaper/README.md)'s classes into TIDs, so it stays off.
+The radio takes an offloaded frame's TID from the DSCP it carries, through its DSCP-to-TID table (`backports/patches/0187`, RFC 8325's mapping; `0207` keeps the 2.4 GHz radio's table from being overwritten). Measured on an access point, nothing else the host can set changes it: not the QoS tag of the connection's NSS rule, not the priority of a frame the host sends, not the 802.1Q PCP. The NSS Wi-Fi vdev's HLOS TID override takes the TID from the low 3 bits of every frame's QoS tag instead; it would drop the DSCP mapping for every other frame and turn [u6e-shaper](../u6e-shaper/README.md)'s classes into TIDs, so it stays off.
 
 So a frame gets the priority asked for by carrying the DSCP the table maps to it:
 
@@ -34,7 +34,7 @@ So a frame gets the priority asked for by carrying the DSCP the table maps to it
 |---|---|---|---|---|---|---|---|---|
 | DSCP | 0 (CS0) | 8 (CS1) | 17 | 18 (AF21) | 32 (CS4) | 40 (CS5) | 46 (EF) | 48 (CS6) |
 
-No standard code point maps to user priority 2 there. The 2.4 GHz radio does not use this table (measured: DSCP 0, CS1, CS4 and EF at TID 3, 5, 2 and 7), so `boot/wifi-up.sh` offers MSCS and SCS on the 5 and 6 GHz BSSs only. The first frames of a connection take the CPU path, where the table's rules rewrite their DSCP and mark them (`0x75370000`). ECM's patch `905` then gives the connection's NSS rule each direction's DSCP as its first marked frame carried it, so the NSS rewrites every later downlink frame alike while the uplink keeps the DSCP it has. Such a connection is accelerated once both directions have been seen; one whose return direction stays silent stays on the CPU, where the rules rewrite each frame. The client receives its downlink frames with the rewritten DSCP; nothing beyond the access point does.
+No standard code point maps to user priority 2 there. All three radios use this table, so `boot/wifi-up.sh` offers MSCS and SCS on every band. The first frames of a connection take the CPU path, where the table's rules rewrite their DSCP and mark them (`0x75370000`). ECM's patch `905` then gives the connection's NSS rule each direction's DSCP as its first marked frame carried it, so the NSS rewrites every later downlink frame alike while the uplink keeps the DSCP it has. Such a connection is accelerated once both directions have been seen; one whose return direction stays silent stays on the CPU, where the rules rewrite each frame. The client receives its downlink frames with the rewritten DSCP; nothing beyond the access point does.
 
 The QoS tag of the same NSS rule stays u6e-shaper's, so a rate-limited client's flows keep their class and their requested priority alike.
 
