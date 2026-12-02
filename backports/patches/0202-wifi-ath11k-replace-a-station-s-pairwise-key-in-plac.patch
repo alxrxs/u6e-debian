@@ -18,14 +18,20 @@ operation that removed it, unless a new key for the station was
 installed over it in between. Advertise
 NL80211_EXT_FEATURE_CAN_REPLACE_PTK0, which hostapd and wpa_supplicant
 read as a safe PTK0 rekey. Frames decrypted with the old key in that
-window reach mac80211 with their PN already checked by the REO.
+window reach mac80211 with their PN already checked by the REO; a TKIP
+fragment chain completed in it, whose MIC ath11k checks itself, is
+dropped, as the key is no longer in peer->keys. A firmware restart, after
+which mac80211 adds the station again, cancels a removal still queued
+before the station's ath11k state is cleared. In raw mode mac80211 does
+the crypto and assigns the PN, so the feature is not advertised there.
 
 For the rekey, mac80211 also ends the station's block-ack agreements on
 both sides, but with protected management frames the DELBAs go out
 under the replaced key and are dropped, so neither side learns of the
-other's teardown. A Linux station ends its receive agreements that way,
-the firmware keeps aggregating to it, and its downlink falls from 75 to
-2 Mbit/s for as long as it stays associated. After an in-place rekey,
+other's teardown. A Linux station ends its receive agreements that way
+while the firmware keeps aggregating to it, and its downlink collapsed to
+a few Mbit/s for as long as it stayed associated (seen with an iwlwifi
+station; no log of that measurement was kept). After an in-place rekey,
 restart the firmware's agreements with the station: a DELBA and an
 ADDBA for each data TID, sent by the firmware under the new key.
 
@@ -38,9 +44,10 @@ only.
 Assisted-by: LLM
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 ---
- drivers/net/wireless/ath/ath11k/core.h |   8 ++
- drivers/net/wireless/ath/ath11k/mac.c  | 111 ++++++++++++++++++++++++-
- 2 files changed, 118 insertions(+), 1 deletion(-)
+ drivers/net/wireless/ath/ath11k/core.h  |   8 ++
+ drivers/net/wireless/ath/ath11k/dp_rx.c |   5 +
+ drivers/net/wireless/ath/ath11k/mac.c   | 119 +++++++++++++++++++++++-
+ 3 files changed, 131 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/ath11k/core.h
 index 018482e..b5ae995 100644
@@ -61,8 +68,24 @@ index 018482e..b5ae995 100644
  	struct rate_info txrate;
  	u32 peer_nss;
  	struct rate_info last_txrate;
+diff --git a/drivers/net/wireless/ath/ath11k/dp_rx.c b/drivers/net/wireless/ath/ath11k/dp_rx.c
+index dd1cbdf..185c64d 100644
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
+@@ -4302,6 +4302,11 @@ static int ath11k_dp_rx_h_verify_tkip_mic(struct ath11k *ar, struct ath11k_peer
+ 		key_idx = peer->mcast_keyidx;
+ 
+ 	key_conf = peer->keys[key_idx];
++	/* None while a replaced pairwise key waits for its removal */
++	if (!key_conf) {
++		dev_kfree_skb_any(msdu);
++		return -EINVAL;
++	}
+ 
+ 	data = msdu->data + head_len;
+ 	data_len = msdu->len - head_len - tail_len;
 diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
-index ece693e..bb215e7 100644
+index ece693e..4ed8b80 100644
 --- a/drivers/net/wireless/ath/ath11k/mac.c
 +++ b/drivers/net/wireless/ath/ath11k/mac.c
 @@ -4602,6 +4602,83 @@ static int ath11k_clear_peer_keys(struct ath11k_vif *arvif,
@@ -198,7 +221,7 @@ index ece693e..bb215e7 100644
  exit:
  	mutex_unlock(&ar->conf_mutex);
  	return ret;
-@@ -10779,6 +10882,8 @@ static int ath11k_mac_op_sta_state(struct ieee80211_hw *hw,
+@@ -10779,18 +10882,26 @@ static int ath11k_mac_op_sta_state(struct ieee80211_hw *hw,
  	     new_state == IEEE80211_STA_NOTEXIST)) {
  		cancel_work_sync(&arsta->update_wk);
  		cancel_work_sync(&arsta->set_4addr_wk);
@@ -207,7 +230,17 @@ index ece693e..bb215e7 100644
  	}
  
  	mutex_lock(&ar->conf_mutex);
-@@ -10791,6 +10896,7 @@ static int ath11k_mac_op_sta_state(struct ieee80211_hw *hw,
+ 
+ 	if (old_state == IEEE80211_STA_NOTEXIST &&
+ 	    new_state == IEEE80211_STA_NONE) {
++		/* After a firmware restart mac80211 adds its stations again,
++		 * and a key removal may still be queued (wiphy lock held)
++		 */
++		if (arsta->ptk_del_wk.func)
++			wiphy_work_cancel(hw->wiphy, &arsta->ptk_del_wk);
+ 		memset(arsta, 0, sizeof(*arsta));
+ 		arsta->arvif = arvif;
+ 		arsta->airtime_weight = IEEE80211_DEFAULT_AIRTIME_WEIGHT;
  		arsta->peer_ps_state = WMI_PEER_PS_STATE_DISABLED;
  		INIT_WORK(&arsta->update_wk, ath11k_sta_rc_update_wk);
  		INIT_WORK(&arsta->set_4addr_wk, ath11k_sta_set_4addr_wk);
@@ -215,13 +248,16 @@ index ece693e..bb215e7 100644
  
  		ret = ath11k_mac_station_add(ar, vif, sta);
  		if (ret)
-@@ -11529,6 +11635,9 @@ static int __ath11k_mac_register(struct ath11k *ar)
+@@ -11529,6 +11640,12 @@ static int __ath11k_mac_register(struct ath11k *ar)
  
  	wiphy_ext_feature_set(ar->hw->wiphy, NL80211_EXT_FEATURE_CQM_RSSI_LIST);
  	wiphy_ext_feature_set(ar->hw->wiphy, NL80211_EXT_FEATURE_STA_TX_PWR);
-+	/* a rekey replaces a pairwise key in place (ath11k_mac_ptk_del_work) */
-+	wiphy_ext_feature_set(ar->hw->wiphy,
-+			      NL80211_EXT_FEATURE_CAN_REPLACE_PTK0);
++	/* a rekey replaces a pairwise key in place (ath11k_mac_ptk_del_work);
++	 * in raw mode mac80211 does the crypto
++	 */
++	if (!test_bit(ATH11K_FLAG_RAW_MODE, &ar->ab->dev_flags))
++		wiphy_ext_feature_set(ar->hw->wiphy,
++				      NL80211_EXT_FEATURE_CAN_REPLACE_PTK0);
  	if (test_bit(WMI_TLV_SERVICE_BSS_COLOR_OFFLOAD,
  		     ar->ab->wmi_ab.svc_map)) {
  		wiphy_ext_feature_set(ar->hw->wiphy,

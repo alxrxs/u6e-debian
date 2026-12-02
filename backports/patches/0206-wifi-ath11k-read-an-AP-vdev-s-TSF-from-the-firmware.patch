@@ -13,30 +13,34 @@ carry, and reports it on request: WMI_VDEV_TSF_TSTAMP_ACTION_CMDID with
 the TSF_TSTAMP_READ_VALUE action is answered by WMI_VDEV_TSF_REPORT_EVENTID
 with the vdev's current TSF. Send that for an AP vdev that is up and wait
 up to 100 ms for the report. Only the report of the vdev waited for
-completes the wait, and only while it is waited for, so a late report of
-a timed-out read cannot answer a later one. Of the report, only the vdev
-ID and the TSF are read.
+completes the wait. A read that timed out may still be answered, so the
+vdev is not asked again until that report has come or a second has
+passed; a late report then cannot answer a later read. Of the report,
+only the vdev ID and the TSF are read.
 
 The QCN9074's WLAN.HK.2.13 answers in 0.3 to 1.2 ms once the vdev is up;
 asked during AP start, before the vdev is up, it does not answer. The
 IPQ5018's WLAN.HK.2.7 answers no TSF action at all (READ_VALUE,
-CAPTURE_REQ and QTIMER_CAPTURE_REQ alike time out), so only firmware of
-the 2.13 line is asked, as known by the top byte of its version, as for
-the other differences between the two lines; elsewhere, and for a vdev
-not up, get_tsf reports no TSF without asking.
+CAPTURE_REQ and QTIMER_CAPTURE_REQ alike time out), so only the
+QCN9074 with firmware of the 2.13 line is asked, as known by the top
+byte of its version; elsewhere, and for a vdev not up, get_tsf reports
+no TSF without asking.
 
-The firmware is asked only when mac80211 calls get_tsf (a user's
-request); nothing changes on the Beacon path.
+mac80211 calls get_tsf at AP start (no TSF: the vdev is not up), on a
+user's request, and for every beacon a mesh interface receives, which
+its neighbour offset sync reads with the TSF when the driver gives no RX
+timestamp. A mesh vdev is an AP vdev to the firmware; it is not asked,
+so the mesh beacon path keeps working as before, without a TSF.
 
 Assisted-by: LLM
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 ---
  drivers/net/wireless/ath/ath11k/core.c |  1 +
- drivers/net/wireless/ath/ath11k/core.h | 10 ++++
- drivers/net/wireless/ath/ath11k/mac.c  | 46 ++++++++++++++++
- drivers/net/wireless/ath/ath11k/wmi.c  | 76 ++++++++++++++++++++++++++
+ drivers/net/wireless/ath/ath11k/core.h | 13 +++++
+ drivers/net/wireless/ath/ath11k/mac.c  | 60 ++++++++++++++++++++
+ drivers/net/wireless/ath/ath11k/wmi.c  | 78 ++++++++++++++++++++++++++
  drivers/net/wireless/ath/ath11k/wmi.h  | 17 ++++++
- 5 files changed, 150 insertions(+)
+ 5 files changed, 169 insertions(+)
 
 diff --git a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/wireless/ath/ath11k/core.c
 index c0c079e..7057e02 100644
@@ -51,7 +55,7 @@ index c0c079e..7057e02 100644
  		wake_up(&ar->dp.tx_empty_waitq);
  		idr_for_each(&ar->txmgmt_idr,
 diff --git a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/ath11k/core.h
-index b5ae995..71144c4 100644
+index b5ae995..05e2571 100644
 --- a/drivers/net/wireless/ath/ath11k/core.h
 +++ b/drivers/net/wireless/ath/ath11k/core.h
 @@ -70,6 +70,8 @@ extern unsigned int ath11k_frame_mode;
@@ -63,26 +67,29 @@ index b5ae995..71144c4 100644
  
  #define ATH11K_MON_TIMER_INTERVAL  10
  #define ATH11K_RESET_TIMEOUT_HZ (20 * HZ)
-@@ -904,6 +906,14 @@ struct ath11k {
+@@ -904,6 +906,17 @@ struct ath11k {
  #endif
  	bool dfs_block_radar_events;
  	struct ath11k_thermal thermal;
-+	/* A vdev TSF read: the vdev read (-1: none pending) and its TSF,
-+	 * protected by data_lock.
++	/* A vdev TSF read: the vdev read (-1: none pending) and its TSF;
++	 * the vdev of a read that timed out (-1: none), whose report may
++	 * still come until late_until. Protected by data_lock.
 +	 */
 +	struct {
 +		struct completion done;
 +		int vdev_id;
 +		u64 tsf;
++		int late_vdev;
++		unsigned long late_until;
 +	} tsf;
  	u32 vdev_id_11d_scan;
  	struct completion completed_11d_scan;
  	enum ath11k_11d_state state_11d;
 diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
-index 9cd3daa..951b818 100644
+index 18ecf19..c0d7854 100644
 --- a/drivers/net/wireless/ath/ath11k/mac.c
 +++ b/drivers/net/wireless/ath/ath11k/mac.c
-@@ -4296,6 +4296,49 @@ err_fallback:
+@@ -4296,6 +4296,62 @@ err_fallback:
  	return 0;
  }
  
@@ -98,15 +105,24 @@ index 9cd3daa..951b818 100644
 +
 +	/* Each AP vdev has its own TSF, the one its Beacon frames carry, which
 +	 * the firmware reports once the vdev is up (not yet when mac80211 asks
-+	 * at AP start). Only firmware of the WLAN.HK.2.13 line (the top byte
-+	 * of fw_version: 0x2d) is known to report it; the IPQ5018's WLAN.HK.2.7
-+	 * (0x27) answers no TSF action at all.
++	 * at AP start). Only the QCN9074's firmware of the WLAN.HK.2.13 line
++	 * (the top byte of fw_version: 0x2d) is known to report it; the
++	 * IPQ5018's WLAN.HK.2.7 (0x27) answers no TSF action at all. A mesh
++	 * vdev is an AP vdev to the firmware, but mac80211 asks its TSF for
++	 * every mesh beacon: it gets none.
 +	 */
-+	if (ar->ab->qmi.target.fw_version >> 24 < 0x2d ||
-+	    arvif->vdev_type != WMI_VDEV_TYPE_AP || !arvif->is_up)
++	if (ar->ab->hw_rev != ATH11K_HW_QCN9074_HW10 ||
++	    ar->ab->qmi.target.fw_version >> 24 < 0x2d ||
++	    vif->type != NL80211_IFTYPE_AP || !arvif->is_up)
 +		goto out;
 +
 +	spin_lock_bh(&ar->data_lock);
++	/* The report owed to a read that timed out would answer this one */
++	if (ar->tsf.late_vdev == arvif->vdev_id &&
++	    time_before(jiffies, ar->tsf.late_until)) {
++		spin_unlock_bh(&ar->data_lock);
++		goto out;
++	}
 +	reinit_completion(&ar->tsf.done);
 +	ar->tsf.vdev_id = arvif->vdev_id;
 +	spin_unlock_bh(&ar->data_lock);
@@ -119,8 +135,12 @@ index 9cd3daa..951b818 100644
 +
 +	/* The report clears vdev_id; a firmware restart completes without */
 +	spin_lock_bh(&ar->data_lock);
-+	if (!ret && ar->tsf.vdev_id < 0)
++	if (!ret && ar->tsf.vdev_id < 0) {
 +		tsf = ar->tsf.tsf;
++	} else if (!ret) {
++		ar->tsf.late_vdev = arvif->vdev_id;
++		ar->tsf.late_until = jiffies + HZ;
++	}
 +	ar->tsf.vdev_id = -1;
 +	spin_unlock_bh(&ar->data_lock);
 +
@@ -132,7 +152,7 @@ index 9cd3daa..951b818 100644
  static int ath11k_mac_op_get_txpower(struct ieee80211_hw *hw,
  				     struct ieee80211_vif *vif,
  				     unsigned int link_id,
-@@ -11202,6 +11245,7 @@ static const struct ieee80211_ops ath11k_ops = {
+@@ -11207,6 +11263,7 @@ static const struct ieee80211_ops ath11k_ops = {
  	.ipv6_addr_change = ath11k_mac_op_ipv6_changed,
  #endif
  	.get_txpower                    = ath11k_mac_op_get_txpower,
@@ -140,17 +160,18 @@ index 9cd3daa..951b818 100644
  
  	.set_sar_specs			= ath11k_mac_op_set_bios_sar_specs,
  	.remain_on_channel		= ath11k_mac_op_remain_on_channel,
-@@ -11925,6 +11969,8 @@ int ath11k_mac_allocate(struct ath11k_base *ab)
+@@ -11933,6 +11990,9 @@ int ath11k_mac_allocate(struct ath11k_base *ab)
  		init_completion(&ar->scan.completed);
  		init_completion(&ar->scan.on_channel);
  		init_completion(&ar->thermal.wmi_sync);
 +		init_completion(&ar->tsf.done);
 +		ar->tsf.vdev_id = -1;
++		ar->tsf.late_vdev = -1;
  
  		INIT_DELAYED_WORK(&ar->scan.timeout, ath11k_scan_timeout_work);
  		INIT_WORK(&ar->channel_update_work, ath11k_regd_update_chan_list_work);
 diff --git a/drivers/net/wireless/ath/ath11k/wmi.c b/drivers/net/wireless/ath/ath11k/wmi.c
-index 1544581..7663220 100644
+index 1544581..eb7a6cf 100644
 --- a/drivers/net/wireless/ath/ath11k/wmi.c
 +++ b/drivers/net/wireless/ath/ath11k/wmi.c
 @@ -161,6 +161,8 @@ static const struct wmi_tlv_policy wmi_tlv_policies[] = {
@@ -198,7 +219,7 @@ index 1544581..7663220 100644
  int ath11k_wmi_send_bcn_offload_control_cmd(struct ath11k *ar,
  					    u32 vdev_id, u32 bcn_ctrl_op)
  {
-@@ -8867,6 +8898,48 @@ exit:
+@@ -8867,6 +8898,50 @@ exit:
  	kfree(tb);
  }
  
@@ -228,14 +249,16 @@ index 1544581..7663220 100644
 +	rcu_read_lock();
 +	ar = ath11k_mac_get_ar_by_vdev_id(ab, ev->vdev_id);
 +	if (ar) {
-+		/* Only the report a reader waits for: one arriving after its
-+		 * read timed out finds no read pending.
++		/* Only the report a reader waits for; one owed to a read that
++		 * timed out is dropped (no read of its vdev was sent since).
 +		 */
 +		spin_lock_bh(&ar->data_lock);
 +		if (ar->tsf.vdev_id == ev->vdev_id) {
 +			ar->tsf.tsf = ((u64)ev->tsf_high << 32) | ev->tsf_low;
 +			ar->tsf.vdev_id = -1;
 +			complete(&ar->tsf.done);
++		} else if (ar->tsf.late_vdev == ev->vdev_id) {
++			ar->tsf.late_vdev = -1;
 +		}
 +		spin_unlock_bh(&ar->data_lock);
 +	}
@@ -247,7 +270,7 @@ index 1544581..7663220 100644
  static void
  ath11k_wmi_pdev_temperature_event(struct ath11k_base *ab,
  				  struct sk_buff *skb)
-@@ -9400,6 +9473,9 @@ static void ath11k_wmi_tlv_op_rx(struct ath11k_base *ab, struct sk_buff *skb)
+@@ -9400,6 +9475,9 @@ static void ath11k_wmi_tlv_op_rx(struct ath11k_base *ab, struct sk_buff *skb)
  	case WMI_PDEV_TEMPERATURE_EVENTID:
  		ath11k_wmi_pdev_temperature_event(ab, skb);
  		break;
