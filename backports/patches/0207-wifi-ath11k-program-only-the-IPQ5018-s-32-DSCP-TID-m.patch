@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 2 Dec 2026 07:40:02 +0200
+Subject: [PATCH] wifi: ath11k: program only the IPQ5018's 32 DSCP-TID maps
+
+ath11k_dp_alloc() writes all 48 DSCP-TID maps the HAL defines, six
+words each from TCL offset 0x2c. The IPQ5018's TCL holds only 32 of
+them. Read back with DSCP_TID_MAP_PROGRAM_EN set, words 192 to 255 are
+not stored, and words 256 to 287 alias words 0 to 31. So the end of
+map 42 and maps 43 to 47 overwrite maps 0 to 4 and part of map 5, two
+words out of phase: map 0, the one the radio's TCL uses, holds the
+intended map shifted by 64 bits.
+
+On air that made every offloaded downlink frame of the 2.4 GHz radio
+take a TID its DSCP does not map to: DSCP 0, CS1, CS2, CS3, CS4, CS5,
+EF, CS6 and CS7 went out at TID 3, 5, 7, 0, 2, 4, 7, 7 and 1, which is
+what the shifted map gives.
+
+Give the HAL parameters the number of maps a chip holds, 32 for the
+IPQ5018 and the QCN6122, which shares its HAL parameters, and 48 for
+the others as before, and program that many.
+
+Assisted-by: LLM
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+ drivers/net/wireless/ath/ath11k/dp.c  | 2 +-
+ drivers/net/wireless/ath/ath11k/hal.h | 1 +
+ drivers/net/wireless/ath/ath11k/hw.c  | 5 +++++
+ drivers/net/wireless/ath/ath11k/hw.h  | 1 +
+ 4 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/ath/ath11k/dp.c b/drivers/net/wireless/ath/ath11k/dp.c
+index 14cc490..aad89bb 100644
+--- a/drivers/net/wireless/ath/ath11k/dp.c
++++ b/drivers/net/wireless/ath/ath11k/dp.c
+@@ -1140,7 +1140,7 @@ int ath11k_dp_alloc(struct ath11k_base *ab)
+ 		}
+ 	}
+ 
+-	for (i = 0; i < HAL_DSCP_TID_MAP_TBL_NUM_ENTRIES_MAX; i++)
++	for (i = 0; i < ab->hw_params.hal_params->num_dscp_tid_maps; i++)
+ 		ath11k_hal_tx_set_dscp_tid_map(ab, i);
+ 
+ 	/* Init any SOC level resource for DP */
+diff --git a/drivers/net/wireless/ath/ath11k/hal.h b/drivers/net/wireless/ath/ath11k/hal.h
+index a38e51f..cb584e2 100644
+--- a/drivers/net/wireless/ath/ath11k/hal.h
++++ b/drivers/net/wireless/ath/ath11k/hal.h
+@@ -29,6 +29,7 @@ struct ath11k_base;
+ 				       HAL_WBM_IDLE_SCATTER_NEXT_PTR_SIZE)
+ 
+ #define HAL_DSCP_TID_MAP_TBL_NUM_ENTRIES_MAX	48
++#define HAL_DSCP_TID_MAP_TBL_NUM_ENTRIES_IPQ5018	32
+ #define HAL_DSCP_TID_TBL_SIZE			24
+ 
+ /* calculate the register address from bar0 of shadow register x */
+diff --git a/drivers/net/wireless/ath/ath11k/hw.c b/drivers/net/wireless/ath/ath11k/hw.c
+index 5d255b5..0e3a7fa 100644
+--- a/drivers/net/wireless/ath/ath11k/hw.c
++++ b/drivers/net/wireless/ath/ath11k/hw.c
+@@ -3183,6 +3183,8 @@ const struct ath11k_hw_hal_params ath11k_hw_hal_params_ipq5018 = {
+ 	.rx_buf_rbm = HAL_RX_BUF_RBM_SW3_BM,
+ 	.tcl2wbm_rbm_map = ath11k_hw_tcl2wbm_rbm_map_ipq5018,
+ 	.num_tx_rings = ARRAY_SIZE(ath11k_hw_tcl2wbm_rbm_map_ipq5018),
++	/* The TCL holds 32 DSCP-TID maps; writes past 1 KiB wrap onto map 0 */
++	.num_dscp_tid_maps = HAL_DSCP_TID_MAP_TBL_NUM_ENTRIES_IPQ5018,
+ };
+ 
+ const struct ath11k_hw_regs qcn6122_regs = {
+@@ -3264,18 +3266,21 @@ const struct ath11k_hw_hal_params ath11k_hw_hal_params_ipq8074 = {
+ 	.rx_buf_rbm = HAL_RX_BUF_RBM_SW3_BM,
+ 	.tcl2wbm_rbm_map = ath11k_hw_tcl2wbm_rbm_map_ipq8074,
+ 	.num_tx_rings = ARRAY_SIZE(ath11k_hw_tcl2wbm_rbm_map_ipq8074),
++	.num_dscp_tid_maps = HAL_DSCP_TID_MAP_TBL_NUM_ENTRIES_MAX,
+ };
+ 
+ const struct ath11k_hw_hal_params ath11k_hw_hal_params_qca6390 = {
+ 	.rx_buf_rbm = HAL_RX_BUF_RBM_SW1_BM,
+ 	.tcl2wbm_rbm_map = ath11k_hw_tcl2wbm_rbm_map_ipq5018,
+ 	.num_tx_rings = ARRAY_SIZE(ath11k_hw_tcl2wbm_rbm_map_ipq5018),
++	.num_dscp_tid_maps = HAL_DSCP_TID_MAP_TBL_NUM_ENTRIES_MAX,
+ };
+ 
+ const struct ath11k_hw_hal_params ath11k_hw_hal_params_wcn6750 = {
+ 	.rx_buf_rbm = HAL_RX_BUF_RBM_SW1_BM,
+ 	.tcl2wbm_rbm_map = ath11k_hw_tcl2wbm_rbm_map_wcn6750,
+ 	.num_tx_rings = ARRAY_SIZE(ath11k_hw_tcl2wbm_rbm_map_wcn6750),
++	.num_dscp_tid_maps = HAL_DSCP_TID_MAP_TBL_NUM_ENTRIES_MAX,
+ };
+ 
+ static const struct cfg80211_sar_freq_ranges ath11k_hw_sar_freq_ranges_wcn6855[] = {
+diff --git a/drivers/net/wireless/ath/ath11k/hw.h b/drivers/net/wireless/ath/ath11k/hw.h
+index b49b783..a576bac 100644
+--- a/drivers/net/wireless/ath/ath11k/hw.h
++++ b/drivers/net/wireless/ath/ath11k/hw.h
+@@ -169,6 +169,7 @@ struct ath11k_hw_hal_params {
+ 	enum hal_rx_buf_return_buf_manager rx_buf_rbm;
+ 	const struct ath11k_hw_tcl2wbm_rbm_map *tcl2wbm_rbm_map;
+ 	size_t num_tx_rings;
++	u8 num_dscp_tid_maps;
+ };
+ 
+ struct ath11k_hw_params {

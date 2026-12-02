@@ -26,7 +26,7 @@ The kernel and the wireless stack are kept as a download address plus a series o
 | Series | Release (`<series>/source`) | Patches |
 |---|---|---|
 | `kernel/` | Linux 7.2.8 from kernel.org | 126 in `kernel/patches/`: board support for the IPQ5018 and the U6 Enterprise, NSS hooks, remoteproc, ath11k, Bluetooth |
-| `backports/` | OpenWrt's backports of the Linux 7.2 wireless stack | 203 in `backports/patches/`: NSS Wi-Fi offload for ath11k and fixes to ath11k and mac80211 |
+| `backports/` | OpenWrt's backports of the Linux 7.2 wireless stack | 207 in `backports/patches/`: NSS Wi-Fi offload for ath11k and fixes to ath11k and mac80211 |
 
 Each `source` file names the release's URL and SHA-256, and the identity and date of the base commit.
 
