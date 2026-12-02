@@ -68,6 +68,7 @@ Each step reports its own failure in the journal. The module options live in `/e
 | `902` | Writes each connection in brief on request (output mask bit 4096): addresses, ports, nodes, protocol, totals, age, acceleration mode and slow-path count, 14 lines instead of about 175 (the full record costs about 0.4 ms of CPU per connection) | The agent's flows |
 | `903` | Tags a bridged flow without conntrack by its `tc` class (a priority with a non-zero major), so the NSS shaper can classify offloaded packets | [u6e-shaper](../../pkg/u6e-shaper/README.md) |
 | `904` | Keeps a connection whose packets carry the mark `0x75360000` off the NSS | [u6e-capture](../../pkg/u6e-capture/README.md) |
+| `905` | Has the NSS rewrite the DSCP of a bridged flow without conntrack whose packets carry the mark `0x75370000`: each direction leaves with the DSCP of its first packet, so the radio's DSCP-to-TID table gives an offloaded flow the user priority a client asked for. Such a flow is accelerated once both directions have been seen; a tc class still sets its QoS tag in the same rule | Wi-Fi QoS Management: MSCS and SCS |
 
 Patches `900` and `901` make ECM build on kernel 7.2 and without MLO bonds on the mainline bonding driver.
 

@@ -1,0 +1,187 @@
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Subject: [PATCH] ecm_classifier_dscp: rewrite the DSCP of a bridged flow without conntrack on request
+
+An access point answering a Wi-Fi client's MSCS or SCS request must send
+the client's matching downlink frames at the user priority it asked for,
+offloaded ones included. The radio takes an offloaded frame's TID from its
+DSCP-to-TID table alone; the NSS Wi-Fi vdev's HLOS TID override, the one
+per-packet alternative, takes the TID from the low 3 bits of every
+frame's QoS tag and so bypasses that table for all other traffic and
+turns the NSS shaper's class handles into TIDs. The NSS rule's own DSCP
+rewrite (the DSCP marking the conntrack path sets from the DSCPREMARK
+extension) gives a flow the DSCP the table maps to that priority instead,
+and leaves the QoS tag to the shaper.
+
+A packet whose skb mark is ECM_CLASSIFIER_DSCP_REMARK_MARK (0x75370000)
+now opts its connection without conntrack in, as a tc class does (903):
+each direction's DSCP in the rule is that of the first packet seen that
+way, which a nftables rule rewrote on the downlink and left alone on the
+uplink. Such a connection is accelerated once both directions have been
+seen, whatever its protocol, so a direction is never rewritten to a DSCP
+it did not carry; one whose return direction stays silent stays on the
+CPU. tc classes keep setting the QoS tags, in the same rule, and a
+connection opted in by its class alone gets no DSCP rewrite. Every other
+connection takes exactly the path it took before.
+---
+--- a/ecm_classifier_dscp.c
++++ b/ecm_classifier_dscp.c
+@@ -79,6 +79,14 @@
+ #define ECM_CLASSIFIER_DSCP_NO_ACCEL_MARK 0x75360000
+ 
+ /*
++ * The skb mark that opts a connection without conntrack in to the NSS
++ * rewriting its DSCP: each direction's packets leave with the DSCP of the
++ * first packet the classifier saw that way, which a nftables rule set before
++ * (an AP asking the radio's DSCP-to-TID table for a Wi-Fi user priority).
++ */
++#define ECM_CLASSIFIER_DSCP_REMARK_MARK 0x75370000
++
++/*
+  * struct ecm_classifier_dscp_instance
+  * 	State to allow tracking of dynamic qos for a connection
+  */
+@@ -92,6 +100,7 @@
+ 	struct ecm_classifier_process_response process_response;/* Last process response computed */
+ 	bool packet_seen[ECM_CONN_DIR_MAX];			/* Per-direction packet seen flag */
+ 	bool tc_tagged;						/* Opted in by a tc class, no ct */
++	bool remark;						/* Opted in by the remark mark, no ct */
+ 	int refs;						/* Integer to trap we never go negative */
+ #if (DEBUG_LEVEL > 0)
+ 	uint16_t magic;
+@@ -233,64 +242,89 @@
+ 
+ /*
+  * ecm_classifier_dscp_tc_tag()
+- *	Record the QoS tag of one direction of a connection without conntrack:
++ *	Record one direction of a connection without conntrack: its QoS tag,
+  *	the packet's priority when it names a tc class (a non-zero major,
+- *	e.g. set by "tc ... action skbedit priority 1:10"), else 0. The 802.1d
+- *	user priorities (0-7) the Wi-Fi and NSS receive paths write are no class.
++ *	e.g. set by "tc ... action skbedit priority 1:10"), else 0 (the 802.1d
++ *	user priorities (0-7) the Wi-Fi and NSS receive paths write are no
++ *	class), and the packet's DSCP.
+  */
+ static void ecm_classifier_dscp_tc_tag(struct ecm_classifier_dscp_instance *cdscpi,
+-				       ecm_tracker_sender_type_t sender, struct sk_buff *skb)
++				       ecm_tracker_sender_type_t sender, struct sk_buff *skb,
++				       struct ecm_tracker_ip_header *ip_hdr)
+ {
+ 	uint32_t tag = TC_H_MAJ(skb->priority) ? skb->priority : 0;
++	uint8_t dscp = ip_hdr->ds >> XT_DSCP_SHIFT;
+ 
+ 	if (sender == ECM_TRACKER_SENDER_TYPE_SRC) {
+ 		cdscpi->process_response.flow_qos_tag = tag;
++		cdscpi->process_response.flow_dscp = dscp;
+ 		cdscpi->packet_seen[ECM_CONN_DIR_FLOW] = true;
+ 	} else {
+ 		cdscpi->process_response.return_qos_tag = tag;
++		cdscpi->process_response.return_dscp = dscp;
+ 		cdscpi->packet_seen[ECM_CONN_DIR_RETURN] = true;
++	}
++}
++
++/*
++ * ecm_classifier_dscp_no_ct_actions()
++ *	The actions a connection without conntrack opted in to: QoS tags for
++ *	a tc class, the DSCP rewrite for the remark mark.
++ */
++static void ecm_classifier_dscp_no_ct_actions(struct ecm_classifier_dscp_instance *cdscpi)
++{
++	if (cdscpi->tc_tagged) {
++		cdscpi->process_response.process_actions |= ECM_CLASSIFIER_PROCESS_ACTION_QOS_TAG;
++	}
++	if (cdscpi->remark) {
++		cdscpi->process_response.process_actions |= ECM_CLASSIFIER_PROCESS_ACTION_DSCP;
+ 	}
+ }
+ 
+ /*
+  * ecm_classifier_dscp_process_no_ct()
+  *	Tag a connection that has no conntrack (a bridged flow without
+- *	br_netfilter) from its packets' tc classes, gated as the conntrack
+- *	path gates its fallback: TCP waits for both directions, other
+- *	protocols follow accel_delay_pkts. Called with ecm_classifier_dscp_lock held.
++ *	br_netfilter) from its packets' tc classes, and have its DSCP rewritten
++ *	when its packets carry the remark mark, gated as the conntrack path
++ *	gates its fallback: TCP waits for both directions, other protocols
++ *	follow accel_delay_pkts. A rewritten connection waits for both
++ *	directions whatever its protocol, since a direction not yet seen has no
++ *	DSCP to keep. Called with ecm_classifier_dscp_lock held.
+  */
+ static void ecm_classifier_dscp_process_no_ct(struct ecm_classifier_dscp_instance *cdscpi,
+ 					      ecm_tracker_sender_type_t sender,
++					      struct ecm_tracker_ip_header *ip_hdr,
+ 					      struct sk_buff *skb, int protocol,
+ 					      uint64_t slow_pkts, bool unidir_accel_en,
+ 					      uint32_t became_relevant)
+ {
+ 	struct ecm_classifier_process_response *pr = &cdscpi->process_response;
+ 
+-	cdscpi->tc_tagged = true;
++	cdscpi->tc_tagged |= !!TC_H_MAJ(skb->priority);
++	cdscpi->remark |= skb->mark == ECM_CLASSIFIER_DSCP_REMARK_MARK;
+ 	pr->relevance = ECM_CLASSIFIER_RELEVANCE_YES;
+ 	pr->became_relevant = became_relevant;
+ 	pr->process_actions |= ECM_CLASSIFIER_PROCESS_ACTION_ACCEL_MODE;
+ 	pr->accel_mode = ECM_CLASSIFIER_ACCELERATION_MODE_ACCEL;
+ 
+-	if (protocol == IPPROTO_TCP) {
++	if (protocol == IPPROTO_TCP || cdscpi->remark) {
+ 		if (!ecm_classifier_dscp_is_bidi_packet_seen(cdscpi)) {
+-			ecm_classifier_dscp_tc_tag(cdscpi, sender, skb);
++			ecm_classifier_dscp_tc_tag(cdscpi, sender, skb, ip_hdr);
+ 		}
+ 		if (!ecm_classifier_dscp_is_bidi_packet_seen(cdscpi)) {
+ 			pr->accel_mode = ECM_CLASSIFIER_ACCELERATION_MODE_NO;
+ 			return;
+ 		}
+-		pr->process_actions |= ECM_CLASSIFIER_PROCESS_ACTION_QOS_TAG;
++		ecm_classifier_dscp_no_ct_actions(cdscpi);
+ 		return;
+ 	}
+ 
+ 	if (ecm_classifier_accel_delay_pkts) {
+ 		if (!ecm_classifier_dscp_is_bidi_packet_seen(cdscpi)) {
+-			ecm_classifier_dscp_tc_tag(cdscpi, sender, skb);
++			ecm_classifier_dscp_tc_tag(cdscpi, sender, skb, ip_hdr);
+ 		}
+ 		if (ecm_classifier_dscp_is_bidi_packet_seen(cdscpi)) {
+-			pr->process_actions |= ECM_CLASSIFIER_PROCESS_ACTION_QOS_TAG;
++			ecm_classifier_dscp_no_ct_actions(cdscpi);
+ 			return;
+ 		}
+ 		if (ecm_classifier_accel_delay_pkts == 1 ||
+@@ -304,7 +338,7 @@
+ 	 * One direction seen (or no delay): its tag, and for a bidirectional
+ 	 * rule the same tag for the other direction while that has none.
+ 	 */
+-	ecm_classifier_dscp_tc_tag(cdscpi, sender, skb);
++	ecm_classifier_dscp_tc_tag(cdscpi, sender, skb, ip_hdr);
+ 	if (!unidir_accel_en) {
+ 		if (sender == ECM_TRACKER_SENDER_TYPE_SRC && !pr->return_qos_tag) {
+ 			pr->return_qos_tag = pr->flow_qos_tag;
+@@ -312,7 +346,7 @@
+ 			pr->flow_qos_tag = pr->return_qos_tag;
+ 		}
+ 	}
+-	pr->process_actions |= ECM_CLASSIFIER_PROCESS_ACTION_QOS_TAG;
++	ecm_classifier_dscp_no_ct_actions(cdscpi);
+ }
+ 
+ /*
+@@ -467,10 +501,12 @@
+ 
+ 		/*
+ 		 * Without conntrack, a connection whose first packet here names
+-		 * a tc class opts in; any other is not ours, as before.
++		 * a tc class or carries the remark mark opts in; any other is
++		 * not ours, as before.
+ 		 */
+-		if (cdscpi->tc_tagged || TC_H_MAJ(skb->priority)) {
+-			ecm_classifier_dscp_process_no_ct(cdscpi, sender, skb, protocol,
++		if (cdscpi->tc_tagged || cdscpi->remark || TC_H_MAJ(skb->priority) ||
++		    skb->mark == ECM_CLASSIFIER_DSCP_REMARK_MARK) {
++			ecm_classifier_dscp_process_no_ct(cdscpi, sender, ip_hdr, skb, protocol,
+ 							  slow_pkts, unidir_accel_en,
+ 							  became_relevant);
+ 			goto dscp_classifier_out;
