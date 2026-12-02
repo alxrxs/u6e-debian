@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 REV=5b156e272a0266ca6be0f394192bad42b0ff176c  # hostap main, 2026-10-01
-UP=2.13~git20261001 DEBVER=2.11-2 VER=2:2.13~git20261001-0+u6e30
+UP=2.13~git20261001 DEBVER=2.11-2 VER=2:2.13~git20261001-0+u6e31
 [ ! -e work ] || { echo "work exists; remove it first" >&2; exit 1; }
 mkdir work; mkdir -p out
 git clone -q https://w1.fi/hostap.git work/src
@@ -66,7 +66,10 @@ sed -i '/^Bump-DEFAULT_BSS_MAX_COUNT-to-1000.patch$/d; /^CVE-2024-5290-lib_engin
 # Discovery frames of a Multiple BSSID set; and esp=2, the ESP element in
 # Probe Response frames only, for firmware that replaces it in beacons; and
 # default_vlanid, the VLAN of a STA that gets none from RADIUS or a password
-# (an open or OWE BSS's).
+# (an open or OWE BSS's); and the TSF timer of a BSS read with the time it
+# was read (NL80211_ATTR_TSF, which our backports series adds), from which
+# the Time Advertisement element is built: the UTC time at which the TSF
+# timer was 0 and its error.
 # Upstream commits newer than REV, unchanged: 77d1229c5 (eapol-logoff-restart),
 # an EAPOL authenticator that stayed stopped after an EAPOL-Logoff when the STA
 # associated again before its STA entry was removed.
@@ -82,7 +85,7 @@ for p in no-pri-sec-switch-option rnr-6ghz-psd \
 	nl80211-spurious-link-id assoc-resp-implicit-ack ft-pmksa-xxkey openssl-pkcs11-on-demand \
 	roam-prune wpa-deny-ptk0-ptk-valid mbssid-aid-pool vlan-offload-8021q ft-iface \
 	nr-ftm-responder fils-discovery-mbssid-present esp-probe-resp-only default-vlanid vlan-fdb-unpin \
-	eapol-logoff-restart; do
+	eapol-logoff-restart nl80211-get-tsf time-adv-tsf; do
 	cp $p.patch $D/patches/
 	echo $p.patch >> $D/patches/series
 done

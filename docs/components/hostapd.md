@@ -10,7 +10,7 @@ The hostapd package the images run: a pinned upstream development snapshot, buil
 |---|---|
 | Upstream source | hostap `main` at commit `5b156e272a0266ca6be0f394192bad42b0ff176c` (newer than the 2.12 release: AP-side Wi-Fi QoS Management) |
 | Packaging | Debian's `wpa` 2.11-2 (experimental), fetched from snapshot.debian.org and checked against its SHA-256 |
-| Package version | `2:2.13~git20261001-0+u6e30` |
+| Package version | `2:2.13~git20261001-0+u6e31` |
 | Build profile | `pkg.wpa.nogui noudeb nodoc`, `nocheck`, without hostapd's testing options |
 | Extra features | `pkg/hostapd/hostapd.config`: RADIUS over TLS, proxy ARP, `prune_roamed_sta`, PASN, DPP 3, EAP-TEAP, PMKSA privacy, taxonomy, encrypted association, 802.11be, NAN USD, SQLite, epoll, syslog debug, robust AV |
 | Features of Debian's configuration | OWE, SAE-PK, Hotspot 2.0 and Interworking, among others |
@@ -24,7 +24,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 
 ## The patches
 
-40 patches in `pkg/hostapd/`, applied in the order `build.sh` lists them. 39 are ours, written for upstream submission; each patch's message says what and why. One is an upstream commit newer than the pinned snapshot.
+42 patches in `pkg/hostapd/`, applied in the order `build.sh` lists them. 41 are ours, written for upstream submission; each patch's message says what and why. One is an upstream commit newer than the pinned snapshot.
 
 **Radio and discovery**
 
@@ -39,6 +39,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 | `esp-element` | The Estimated Service Parameters element |
 | `esp-probe-resp-only` | `esp=2`: the Estimated Service Parameters element in probe responses only, for radio firmware that rewrites it in every beacon with values of its own |
 | `fils-discovery-mbssid-present` | FILS Discovery frames of a Multiple BSSID set say so in their capabilities (the Multiple BSSIDs Presence Indicator) |
+| `time-adv-tsf` | `time_advertisement=2` advertises the UTC time at which the BSS's TSF timer was 0, from a TSF reading and the system time, with a Time Error from the system time's maximum error; refreshed every 10 seconds, the beacon updated only when the element changes. Without a TSF reading, or while the system time is not synchronized, no element is sent. |
 
 **Roaming and steering**
 
@@ -95,3 +96,4 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 | `nl80211-sta-dump-mac` | Station reads use only the requested station of a dump, which a kernel without per-link station stats returns whole |
 | `nl80211-sta-vlan-get` | A station on an AP_VLAN interface, which such a dump leaves out, is read with a get |
 | `nl80211-spurious-link-id` | Unexpected-frame events of a non-MLD BSS are not dropped as coming from an unknown link |
+| `nl80211-get-tsf` | The `get_tsf` driver operation: the BSS's TSF timer with the system time it was read at, through `NL80211_ATTR_TSF` in a `NL80211_CMD_GET_INTERFACE` request, which our backports patch 0204 adds to the kernel |

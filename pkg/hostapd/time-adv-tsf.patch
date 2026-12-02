@@ -1,0 +1,450 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 2 Dec 2026 04:07:34 +0200
+Subject: [PATCH] Time Advertisement: Anchor the element to the TSF timer
+
+With time_advertisement=2 the Time Advertisement element is to carry
+the UTC time at which the TSF timer of the BSS was 0, and the error of
+that value, so that a STA can tell the time from the timestamp of any
+frame of the BSS. hostapd filled in the current time instead, without
+the TSF, and no error; a STA adding a frame's TSF to it got a time days
+off, as far as the TSF timer had run since the BSS started.
+
+Read the TSF timer of the BSS together with the system time at which it
+had that value (the driver's get_tsf) and advertise their difference,
+rounded to the millisecond the Time Value carries; the value advertised
+stays while it is within a millisecond of a new reading, so reading
+noise around a rounding boundary does not flip it. The Time Error, in
+nanoseconds, is the sum of the system time's maximum error (the kernel's,
+which the time synchronization daemon sets at each update and which grows
+by 500 ppm of the time since), how far the system time of the TSF reading
+can be off, the millisecond the Time Value may be off and what the TSF
+timer's and the system time's drift (+-100 ppm, the 802.11 bound, and
+500 ppm) can add until the next refresh, rounded up to the next 1-2-5
+step.
+
+The element is rebuilt every 10 seconds, since the TSF timer and the
+system time drift apart and the error grows, and the Beacon frame is
+updated only when the element changes, which with the error in 1-2-5
+steps is when the Time Value moves by more than a millisecond or the
+error crosses a step. The Time Update Counter counts the changes of the
+Time Value. Without a TSF reading (a driver that cannot read it, a BSS not started),
+or while the kernel deems the system time not synchronized (a device
+without a battery-backed clock that has not reached its time server yet),
+no element is sent rather than a wrong one, and frames are no longer
+built with a call to the driver in their path. The nontransmitted BSSs
+of a Multiple BSSID set inherit the element of the transmitted BSS,
+whose TSF they share.
+
+Assisted-by: LLM
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+ hostapd/hostapd.conf       |   7 ++
+ src/ap/hostapd.c           |   3 +
+ src/ap/hostapd.h           |   1 +
+ src/ap/ieee802_11.h        |   3 +-
+ src/ap/ieee802_11_shared.c | 173 ++++++++++++++++++++++++++++---------
+ src/utils/os.h             |  13 +++
+ src/utils/os_internal.c    |   5 ++
+ src/utils/os_none.c        |   5 ++
+ src/utils/os_unix.c        |  19 ++++
+ src/utils/os_win32.c       |   5 ++
+ 10 files changed, 190 insertions(+), 44 deletions(-)
+
+diff --git a/hostapd/hostapd.conf b/hostapd/hostapd.conf
+index 27050e1a7..8e98b300a 100644
+--- a/hostapd/hostapd.conf
++++ b/hostapd/hostapd.conf
+@@ -3192,6 +3192,13 @@ own_ip_addr=127.0.0.1
+ # Time advertisement
+ # 0 = disabled (default)
+ # 2 = UTC time at which the TSF timer is 0
++# The Time Advertisement element is built from the BSS's TSF timer, which the
++# driver must be able to read (nl80211: NL80211_ATTR_TSF), and the system time,
++# its Time Error from the system time's maximum error (as the time
++# synchronization daemon keeps it) and the error of reading the TSF. It is
++# refreshed every 10 seconds; the Beacon frame changes only when the element
++# does. Without a TSF reading or while the system time is not synchronized, no
++# element is sent.
+ #time_advertisement=2
+ 
+ # Local time zone as specified in 8.3 of IEEE Std 1003.1-2004:
+diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
+index 7e4f3fdd8..9ad6ce419 100644
+--- a/src/ap/hostapd.c
++++ b/src/ap/hostapd.c
+@@ -602,6 +602,7 @@ void hostapd_free_hapd_data(struct hostapd_data *hapd)
+ 				       hapd->mld_link_id);
+ #endif /* CONFIG_IEEE80211BE */
+ 
++	hostapd_time_adv_deinit(hapd);
+ 	wpabuf_free(hapd->time_adv);
+ 	hapd->time_adv = NULL;
+ 
+@@ -1772,6 +1773,8 @@ setup_mld:
+ 		return -1;
+ 	}
+ 
++	hostapd_time_adv_init(hapd);
++
+ 	if (conf->bridge[0]) {
+ 		/* Set explicitly configured bridge parameters that might have
+ 		 * been lost if the interface has been removed out of the
+diff --git a/src/ap/hostapd.h b/src/ap/hostapd.h
+index d9284b0f9..9bd7fd86b 100644
+--- a/src/ap/hostapd.h
++++ b/src/ap/hostapd.h
+@@ -259,6 +259,7 @@ struct hostapd_data {
+ 	/* Time Advertisement */
+ 	u8 time_update_counter;
+ 	struct wpabuf *time_adv;
++	u64 time_adv_ms; /* its Time Value, in ms since the Epoch */
+ 
+ #ifdef CONFIG_FULL_DYNAMIC_VLAN
+ 	struct full_dynamic_vlan *full_dynamic_vlan;
+diff --git a/src/ap/ieee802_11.h b/src/ap/ieee802_11.h
+index 21e628ec2..dc0b904ae 100644
+--- a/src/ap/ieee802_11.h
++++ b/src/ap/ieee802_11.h
+@@ -188,7 +188,8 @@ u8 * hostapd_eid_adv_proto(struct hostapd_data *hapd, u8 *eid);
+ u8 * hostapd_eid_roaming_consortium(struct hostapd_data *hapd, u8 *eid);
+ u8 * hostapd_eid_time_adv(struct hostapd_data *hapd, u8 *eid);
+ u8 * hostapd_eid_time_zone(struct hostapd_data *hapd, u8 *eid);
+-int hostapd_update_time_adv(struct hostapd_data *hapd);
++void hostapd_time_adv_init(struct hostapd_data *hapd);
++void hostapd_time_adv_deinit(struct hostapd_data *hapd);
+ void hostapd_client_poll_ok(struct hostapd_data *hapd, const u8 *addr);
+ u8 * hostapd_eid_bss_max_idle_period(struct hostapd_data *hapd, u8 *eid,
+ 				     u16 value);
+diff --git a/src/ap/ieee802_11_shared.c b/src/ap/ieee802_11_shared.c
+index 0192f0a2c..94d19b627 100644
+--- a/src/ap/ieee802_11_shared.c
++++ b/src/ap/ieee802_11_shared.c
+@@ -9,6 +9,7 @@
+ #include "utils/includes.h"
+ 
+ #include "utils/common.h"
++#include "utils/eloop.h"
+ #include "common/ieee802_11_defs.h"
+ #include "common/ocv.h"
+ #include "common/wpa_ctrl.h"
+@@ -19,6 +20,7 @@
+ #include "wpa_auth.h"
+ #include "dpp_hostapd.h"
+ #include "robust_av.h"
++#include "beacon.h"
+ #include "ieee802_11.h"
+ 
+ 
+@@ -666,14 +668,7 @@ u8 * hostapd_eid_roaming_consortium(struct hostapd_data *hapd, u8 *eid)
+ 
+ u8 * hostapd_eid_time_adv(struct hostapd_data *hapd, u8 *eid)
+ {
+-	if (hapd->conf->time_advertisement != 2)
+-		return eid;
+-
+-	if (hapd->time_adv == NULL &&
+-	    hostapd_update_time_adv(hapd) < 0)
+-		return eid;
+-
+-	if (hapd->time_adv == NULL)
++	if (hapd->conf->time_advertisement != 2 || !hapd->time_adv)
+ 		return eid;
+ 
+ 	os_memcpy(eid, wpabuf_head(hapd->time_adv),
+@@ -702,56 +697,148 @@ u8 * hostapd_eid_time_zone(struct hostapd_data *hapd, u8 *eid)
+ }
+ 
+ 
+-int hostapd_update_time_adv(struct hostapd_data *hapd)
++/* How often the Time Advertisement element follows the TSF timer and the
++ * system time, which drift apart */
++#define TIME_ADV_REFRESH_SEC 10
++/* What can grow the error until the next refresh: the TSF timer's frequency
++ * (+-0.01 %, the 802.11 bound) and the kernel's bound on the system time's
++ * (500 ppm), both in microseconds per second */
++#define TIME_ADV_DRIFT_US_PER_SEC (100 + 500)
++
++
++/* The next value of the 1-2-5 series at or above ns: the element, and the
++ * Beacon frame with it, change only when the error crosses one. */
++static u64 time_adv_error_step(u64 ns)
++{
++	u64 step;
++
++	for (step = 1000; step < 100000000000ULL; step *= 10) {
++		if (ns <= step)
++			return step;
++		if (ns <= 2 * step)
++			return 2 * step;
++		if (ns <= 5 * step)
++			return 5 * step;
++	}
++	return step;
++}
++
++
++/* Builds the element from the BSS's TSF timer and the system time. Returns 1
++ * if it changed, 0 if not, -1 if the TSF or the time's error is unknown, when
++ * no element is sent. */
++static int hostapd_update_time_adv(struct hostapd_data *hapd)
+ {
+-	const int elen = 2 + 1 + 10 + 5 + 1;
++	u8 elem[2 + 1 + 10 + 5 + 1], *pos = elem;
++	unsigned int t_err, clock_err;
+ 	struct os_time t;
+ 	struct os_tm tm;
+-	u8 *pos;
++	u64 tsf, us, ms, err;
+ 
+-	if (hapd->conf->time_advertisement != 2)
+-		return 0;
+-
+-	if (os_get_time(&t) < 0 || os_gmtime(t.sec, &tm) < 0)
++	if (hostapd_drv_get_tsf(hapd, &tsf, &t, &t_err) < 0 ||
++	    os_get_time_error(&clock_err) < 0 ||
++	    tsf > (u64) t.sec * 1000000 + t.usec) {
++		wpa_printf(MSG_DEBUG,
++			   "Time Advertisement: TSF or time error unknown");
++		wpabuf_free(hapd->time_adv);
++		hapd->time_adv = NULL;
+ 		return -1;
++	}
+ 
+-	if (!hapd->time_adv) {
+-		hapd->time_adv = wpabuf_alloc(elen);
+-		if (hapd->time_adv == NULL)
+-			return -1;
+-		pos = wpabuf_put(hapd->time_adv, elen);
+-	} else
+-		pos = wpabuf_mhead_u8(hapd->time_adv);
++	/* UTC at TSF 0, to the millisecond the Time Value carries. The one
++	 * advertised stays while it is within a millisecond, so that reading
++	 * noise around a rounding boundary does not change the Beacon frame. */
++	us = (u64) t.sec * 1000000 + t.usec - tsf;
++	if (hapd->time_adv && us + 1000 >= hapd->time_adv_ms * 1000 &&
++	    us <= hapd->time_adv_ms * 1000 + 1000)
++		ms = hapd->time_adv_ms;
++	else
++		ms = (us + 500) / 1000;
++	if (os_gmtime(ms / 1000, &tm) < 0)
++		return -1;
++	/* The system time's error, the reading's, the millisecond the Time
++	 * Value may be off and what can grow until the next refresh */
++	err = (u64) clock_err + t_err + 1000 +
++		TIME_ADV_REFRESH_SEC * TIME_ADV_DRIFT_US_PER_SEC;
++	err = time_adv_error_step(err * 1000);
+ 
+ 	*pos++ = WLAN_EID_TIME_ADVERTISEMENT;
+-	*pos++ = 1 + 10 + 5 + 1;
+-
++	*pos++ = sizeof(elem) - 2;
+ 	*pos++ = 2; /* UTC time at which the TSF timer is 0 */
+-
+-	/* Time Value at TSF 0 */
+-	/* FIX: need to calculate this based on the current TSF value */
+-	WPA_PUT_LE16(pos, tm.year); /* Year */
++	WPA_PUT_LE16(pos, tm.year);
+ 	pos += 2;
+-	*pos++ = tm.month; /* Month */
+-	*pos++ = tm.day; /* Day of month */
+-	*pos++ = tm.hour; /* Hours */
+-	*pos++ = tm.min; /* Minutes */
+-	*pos++ = tm.sec; /* Seconds */
+-	WPA_PUT_LE16(pos, 0); /* Milliseconds (not used) */
++	*pos++ = tm.month;
++	*pos++ = tm.day;
++	*pos++ = tm.hour;
++	*pos++ = tm.min;
++	*pos++ = tm.sec;
++	WPA_PUT_LE16(pos, ms % 1000);
+ 	pos += 2;
+ 	*pos++ = 0; /* Reserved */
++	/* Time Error, in nanoseconds */
++	WPA_PUT_LE32(pos, err & 0xffffffff);
++	pos[4] = err >> 32;
++	pos += 5;
+ 
+-	/* Time Error */
+-	/* TODO: fill in an estimate on the error */
+-	*pos++ = 0;
+-	*pos++ = 0;
+-	*pos++ = 0;
+-	*pos++ = 0;
+-	*pos++ = 0;
++	wpa_printf(MSG_DEBUG,
++		   "Time Advertisement: TSF %llu at %ld.%06ld (+-%u us): TSF 0 at %04d-%02d-%02d %02d:%02d:%02d.%03u UTC +-%llu ns",
++		   (unsigned long long) tsf, (long) t.sec, (long) t.usec, t_err,
++		   tm.year, tm.month, tm.day, tm.hour, tm.min, tm.sec,
++		   (unsigned int) (ms % 1000), (unsigned long long) err);
+ 
+-	*pos++ = hapd->time_update_counter++;
++	if (hapd->time_adv &&
++	    os_memcmp(wpabuf_head(hapd->time_adv), elem, sizeof(elem) - 1) == 0)
++		return 0;
+ 
+-	return 0;
++	/* The Time Update Counter counts the changes of the Time Value */
++	if (!hapd->time_adv) {
++		hapd->time_adv = wpabuf_alloc(sizeof(elem));
++		if (!hapd->time_adv)
++			return -1;
++		wpabuf_put(hapd->time_adv, sizeof(elem));
++	} else if (os_memcmp(wpabuf_head_u8(hapd->time_adv) + 3, elem + 3,
++			     10) != 0) {
++		hapd->time_update_counter++;
++	}
++	*pos = hapd->time_update_counter;
++	os_memcpy(wpabuf_mhead(hapd->time_adv), elem, sizeof(elem));
++	hapd->time_adv_ms = ms;
++	return 1;
++}
++
++
++static void hostapd_time_adv_refresh(void *eloop_ctx, void *timeout_ctx)
++{
++	struct hostapd_data *hapd = eloop_ctx;
++
++	/* The nontransmitted BSSs of a Multiple BSSID set inherit the
++	 * transmitted BSS's element, and its TSF. */
++	if (hapd != hostapd_mbssid_get_tx_bss(hapd))
++		return;
++
++	if (hapd->beacon_set_done && hapd->started &&
++	    hostapd_update_time_adv(hapd) != 0)
++		ieee802_11_set_beacon_per_bss_only(hapd);
++
++	eloop_register_timeout(TIME_ADV_REFRESH_SEC, 0,
++			       hostapd_time_adv_refresh, hapd, NULL);
++}
++
++
++void hostapd_time_adv_init(struct hostapd_data *hapd)
++{
++	/* The TSF timer runs once the BSS has started: the first element goes
++	 * into the Beacon frame right after. */
++	hostapd_time_adv_deinit(hapd);
++	if (hapd->conf->time_advertisement == 2)
++		eloop_register_timeout(0, 0, hostapd_time_adv_refresh, hapd,
++				       NULL);
++}
++
++
++void hostapd_time_adv_deinit(struct hostapd_data *hapd)
++{
++	eloop_cancel_timeout(hostapd_time_adv_refresh, hapd, NULL);
+ }
+ 
+ 
+diff --git a/src/utils/os.h b/src/utils/os.h
+index 9d6c34096..f393359dc 100644
+--- a/src/utils/os.h
++++ b/src/utils/os.h
+@@ -42,6 +42,19 @@ int os_get_time(struct os_time *t);
+  */
+ int os_get_reltime(struct os_reltime *t);
+ 
++/**
++ * os_get_time_error - Get the maximum error of the system time
++ * @usec: Buffer for the maximum error, in microseconds
++ * Returns: 0 on success, -1 on failure or if the time is not synchronized
++ *
++ * This is how far the time os_get_time() returns can be off from UTC, as
++ * the clock synchronization keeps it: on Linux, the kernel's maximum error,
++ * which the time synchronization daemon sets at each update and which grows
++ * by 500 ppm of the time since, until the kernel deems the time no longer
++ * synchronized.
++ */
++int os_get_time_error(unsigned int *usec);
++
+ 
+ /* Helpers for handling struct os_time */
+ 
+diff --git a/src/utils/os_internal.c b/src/utils/os_internal.c
+index feade6ee6..41396c21f 100644
+--- a/src/utils/os_internal.c
++++ b/src/utils/os_internal.c
+@@ -48,6 +48,11 @@ int os_get_time(struct os_time *t)
+ 	return res;
+ }
+ 
++int os_get_time_error(unsigned int *usec)
++{
++	return -1;
++}
++
+ 
+ int os_get_reltime(struct os_reltime *t)
+ {
+diff --git a/src/utils/os_none.c b/src/utils/os_none.c
+index 5e0a3ada6..2baf20adc 100644
+--- a/src/utils/os_none.c
++++ b/src/utils/os_none.c
+@@ -25,6 +25,11 @@ int os_get_time(struct os_time *t)
+ 	return -1;
+ }
+ 
++int os_get_time_error(unsigned int *usec)
++{
++	return -1;
++}
++
+ 
+ int os_get_reltime(struct os_reltime *t)
+ {
+diff --git a/src/utils/os_unix.c b/src/utils/os_unix.c
+index b2de091ee..d49d22c0d 100644
+--- a/src/utils/os_unix.c
++++ b/src/utils/os_unix.c
+@@ -10,6 +10,9 @@
+ 
+ #include <time.h>
+ #include <sys/wait.h>
++#ifdef __linux__
++#include <sys/timex.h>
++#endif /* __linux__ */
+ 
+ #ifdef ANDROID
+ #include <sys/capability.h>
+@@ -73,6 +76,22 @@ int os_get_time(struct os_time *t)
+ }
+ 
+ 
++int os_get_time_error(unsigned int *usec)
++{
++#ifdef __linux__
++	struct timex tx;
++
++	os_memset(&tx, 0, sizeof(tx));
++	if (adjtimex(&tx) == TIME_ERROR || tx.status & STA_UNSYNC)
++		return -1;
++	*usec = tx.maxerror;
++	return 0;
++#else /* __linux__ */
++	return -1;
++#endif /* __linux__ */
++}
++
++
+ int os_get_reltime(struct os_reltime *t)
+ {
+ #ifndef __MACH__
+diff --git a/src/utils/os_win32.c b/src/utils/os_win32.c
+index f9e4b308e..da03578ac 100644
+--- a/src/utils/os_win32.c
++++ b/src/utils/os_win32.c
+@@ -47,6 +47,11 @@ int os_get_time(struct os_time *t)
+ 	return 0;
+ }
+ 
++int os_get_time_error(unsigned int *usec)
++{
++	return -1;
++}
++
+ 
+ int os_get_reltime(struct os_reltime *t)
+ {
+-- 
+2.47.3
+

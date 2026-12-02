@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 2 Dec 2026 04:05:27 +0200
+Subject: [PATCH] nl80211: Read the TSF timer of a BSS with the time it was
+ read
+
+Add a get_tsf driver operation that returns the TSF timer of the BSS
+together with the system time (as os_get_time()) at which it had that
+value and how far that time can be off. With nl80211 it is an
+NL80211_CMD_GET_INTERFACE request carrying the NL80211_ATTR_TSF flag,
+which the kernel answers with the TSF and the CLOCK_BOOTTIME of the
+reading in a nested NL80211_ATTR_TSF. The CLOCK_BOOTTIME timestamp is
+moved to the system time by the offset between the two clocks, read
+right after.
+
+The attribute is not in the upstream kernel yet; nl80211_copy.h gets it
+and its nested attributes as the kernel side defines them, after the
+last attribute this copy has.
+
+Assisted-by: LLM
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+ src/ap/ap_drv_ops.h          |  9 +++++
+ src/drivers/driver.h         | 16 +++++++++
+ src/drivers/driver_nl80211.c | 67 ++++++++++++++++++++++++++++++++++++
+ src/drivers/nl80211_copy.h   | 32 +++++++++++++++++
+ 4 files changed, 124 insertions(+)
+
+diff --git a/src/ap/ap_drv_ops.h b/src/ap/ap_drv_ops.h
+index f4821531b..3a8c3eb79 100644
+--- a/src/ap/ap_drv_ops.h
++++ b/src/ap/ap_drv_ops.h
+@@ -423,6 +423,15 @@ static inline int hostapd_drv_channel_info(struct hostapd_data *hapd,
+ 	return hapd->driver->channel_info(hapd->drv_priv, ci);
+ }
+ 
++static inline int hostapd_drv_get_tsf(struct hostapd_data *hapd, u64 *tsf,
++				      struct os_time *t,
++				      unsigned int *t_err_us)
++{
++	if (!hapd->driver || !hapd->driver->get_tsf)
++		return -1;
++	return hapd->driver->get_tsf(hapd->drv_priv, tsf, t, t_err_us);
++}
++
+ static inline int
+ hostapd_drv_send_external_auth_status(struct hostapd_data *hapd,
+ 				      struct external_auth *params)
+diff --git a/src/drivers/driver.h b/src/drivers/driver.h
+index 9485f1856..c80dfbb1d 100644
+--- a/src/drivers/driver.h
++++ b/src/drivers/driver.h
+@@ -4944,6 +4944,22 @@ struct wpa_driver_ops {
+ 	 */
+ 	int (*channel_info)(void *priv, struct wpa_channel_info *channel_info);
+ 
++	/**
++	 * get_tsf - Read the TSF timer of the BSS and when it was read
++	 * @priv: Private driver interface data
++	 * @tsf: Buffer for the TSF timer, in microseconds
++	 * @t: Buffer for the system time (as os_get_time()) at which the TSF
++	 *	timer had that value
++	 * @t_err_us: Buffer for how far @t can be off from that moment, in
++	 *	microseconds
++	 * Returns: 0 on success, -1 on failure
++	 *
++	 * This may wait for the device, so call it when the time is needed,
++	 * not while building frames.
++	 */
++	int (*get_tsf)(void *priv, u64 *tsf, struct os_time *t,
++		       unsigned int *t_err_us);
++
+ #ifdef ANDROID
+ 	/**
+ 	 * driver_cmd - Execute driver-specific command
+diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
+index 7ee7abec4..2c7ce0d17 100644
+--- a/src/drivers/driver_nl80211.c
++++ b/src/drivers/driver_nl80211.c
+@@ -21,6 +21,7 @@
+ #include <linux/rtnetlink.h>
+ #include <netpacket/packet.h>
+ #include <linux/errqueue.h>
++#include <time.h>
+ 
+ #include "common.h"
+ #include "eloop.h"
+@@ -2110,6 +2111,71 @@ static int nl80211_channel_info(void *priv, struct wpa_channel_info *ci)
+ }
+ 
+ 
++struct nl80211_tsf_reading {
++	u64 tsf;
++	u64 boottime_ns;
++	u32 boottime_err_ns;
++	bool valid;
++};
++
++static int get_tsf_handler(struct nl_msg *msg, void *arg)
++{
++	struct nlattr *tb[NL80211_ATTR_MAX + 1];
++	struct nlattr *tsf[NL80211_TSF_MAX + 1];
++	struct genlmsghdr *gnlh = nlmsg_data(nlmsg_hdr(msg));
++	struct nl80211_tsf_reading *r = arg;
++
++	nla_parse(tb, NL80211_ATTR_MAX, genlmsg_attrdata(gnlh, 0),
++		  genlmsg_attrlen(gnlh, 0), NULL);
++	if (!tb[NL80211_ATTR_TSF] ||
++	    nla_parse_nested(tsf, NL80211_TSF_MAX, tb[NL80211_ATTR_TSF],
++			     NULL) ||
++	    !tsf[NL80211_TSF_VALUE] || !tsf[NL80211_TSF_BOOTTIME] ||
++	    !tsf[NL80211_TSF_BOOTTIME_ERROR])
++		return NL_SKIP;
++
++	r->tsf = nla_get_u64(tsf[NL80211_TSF_VALUE]);
++	r->boottime_ns = nla_get_u64(tsf[NL80211_TSF_BOOTTIME]);
++	r->boottime_err_ns = nla_get_u32(tsf[NL80211_TSF_BOOTTIME_ERROR]);
++	r->valid = true;
++	return NL_SKIP;
++}
++
++
++static int nl80211_get_tsf(void *priv, u64 *tsf, struct os_time *t,
++			   unsigned int *t_err_us)
++{
++	struct i802_bss *bss = priv;
++	struct nl80211_tsf_reading r = { 0 };
++	struct timespec real, boot;
++	struct nl_msg *msg;
++	s64 ns;
++
++	msg = nl80211_bss_msg(bss, 0, NL80211_CMD_GET_INTERFACE);
++	if (!msg || nla_put_flag(msg, NL80211_ATTR_TSF)) {
++		nlmsg_free(msg);
++		return -1;
++	}
++	if (send_and_recv_resp(bss->drv, msg, get_tsf_handler, &r) || !r.valid)
++		return -1;
++
++	/* The kernel timestamps the reading in CLOCK_BOOTTIME; the offset of
++	 * the system time from it is the same now as then, short of a clock
++	 * step in between. */
++	if (clock_gettime(CLOCK_REALTIME, &real) < 0 ||
++	    clock_gettime(CLOCK_BOOTTIME, &boot) < 0)
++		return -1;
++	ns = (s64) r.boottime_ns + (s64) (real.tv_sec - boot.tv_sec) *
++		1000000000LL + (real.tv_nsec - boot.tv_nsec);
++	t->sec = ns / 1000000000LL;
++	t->usec = (ns % 1000000000LL) / 1000;
++	*tsf = r.tsf;
++	/* One more microsecond for the two clock reads */
++	*t_err_us = (r.boottime_err_ns + 999) / 1000 + 1;
++	return 0;
++}
++
++
+ static void wpa_driver_nl80211_event_receive(int sock, void *eloop_ctx,
+ 					     void *handle)
+ {
+@@ -16937,6 +17003,7 @@ const struct wpa_driver_ops wpa_driver_nl80211_ops = {
+ 	.signal_poll = nl80211_signal_poll,
+ 	.mlo_signal_poll = nl80211_mlo_signal_poll,
+ 	.channel_info = nl80211_channel_info,
++	.get_tsf = nl80211_get_tsf,
+ 	.set_param = nl80211_set_param,
+ 	.get_radio_name = nl80211_get_radio_name,
+ 	.add_pmkid = nl80211_add_pmkid,
+diff --git a/src/drivers/nl80211_copy.h b/src/drivers/nl80211_copy.h
+index 75d4c5d6a..bf130da5c 100644
+--- a/src/drivers/nl80211_copy.h
++++ b/src/drivers/nl80211_copy.h
+@@ -3228,6 +3228,12 @@ enum nl80211_commands {
+  * @NL80211_ATTR_CIP_CAPABILITIES: The Control Integrity Protocol for the
+  *	station.
+  *
++ * @NL80211_ATTR_TSF: The TSF timer of an interface and when it was read
++ *	(nested, see &enum nl80211_tsf_attrs), in the reply to a
++ *	%NL80211_CMD_GET_INTERFACE request that carries this attribute as a
++ *	flag. The driver reads the TSF for such a request only, never for a
++ *	dump; a driver that cannot read it fails the request.
++ *
+  * @NUM_NL80211_ATTR: total number of nl80211_attrs available
+  * @NL80211_ATTR_MAX: highest attribute number currently defined
+  * @__NL80211_ATTR_AFTER_LAST: internal use
+@@ -3833,6 +3839,8 @@ enum nl80211_attrs {
+ 	NL80211_ATTR_ASSOC_CIP,
+ 	NL80211_ATTR_CIP_CAPABILITIES,
+ 
++	NL80211_ATTR_TSF,
++
+ 	/* add attributes here, update the policy in nl80211.c */
+ 
+ 	__NL80211_ATTR_AFTER_LAST,
+@@ -4478,6 +4486,30 @@ enum nl80211_txq_stats {
+ 	NL80211_TXQ_STATS_MAX = NUM_NL80211_TXQ_STATS - 1
+ };
+ 
++/**
++ * enum nl80211_tsf_attrs - the TSF timer of an interface and when it was read
++ * @__NL80211_TSF_INVALID: attribute number 0 is reserved
++ * @NL80211_TSF_VALUE: the TSF timer, in microseconds (u64)
++ * @NL80211_TSF_BOOTTIME: the CLOCK_BOOTTIME, in nanoseconds, at which the
++ *	TSF timer had that value (u64)
++ * @NL80211_TSF_BOOTTIME_ERROR: the most %NL80211_TSF_BOOTTIME can be off
++ *	from that moment, in nanoseconds (u32): the read took twice as long
++ * @NL80211_TSF_PAD: attribute used for padding for 64-bit alignment
++ * @NUM_NL80211_TSF_ATTRS: number of attributes here
++ * @NL80211_TSF_MAX: highest numbered attribute here
++ */
++enum nl80211_tsf_attrs {
++	__NL80211_TSF_INVALID,
++	NL80211_TSF_VALUE,
++	NL80211_TSF_BOOTTIME,
++	NL80211_TSF_BOOTTIME_ERROR,
++	NL80211_TSF_PAD,
++
++	/* keep last */
++	NUM_NL80211_TSF_ATTRS,
++	NL80211_TSF_MAX = NUM_NL80211_TSF_ATTRS - 1
++};
++
+ /**
+  * enum nl80211_mpath_flags - nl80211 mesh path flags
+  *
+-- 
+2.47.3
+
