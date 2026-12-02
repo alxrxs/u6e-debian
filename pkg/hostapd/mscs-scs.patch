@@ -1,0 +1,1020 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 2 Dec 2026 06:26:53 +0200
+Subject: [PATCH] AP: MSCS and SCS requests answered, the classification left
+ to a service
+
+hostapd classified the Robust AV Streaming Action frames of MSCS and SCS
+but did nothing with them on an AP: the requests went unregistered, so the
+kernel returned them to the STA, and neither was advertised.
+
+An AP with mscs=1 or scs=1, PMF and a qos_mgmt_socket now registers for the
+MSCS and SCS Request frames, advertises the services (Extended
+Capabilities bits 85 and 54) and answers each request of an associated
+STA with PMF:
+
+- MSCS (IEEE Std 802.11-2020, 11.25.3): one MSCS Descriptor element with
+  its fixed fields and one TCLAS Mask element of Frame Classifier Type 4
+  whose mask names a field besides the version; Add while no session is
+  active, Change and Remove while one is. The MSCS Response carries the
+  status.
+- SCS (11.25.2): up to 32 SCS Descriptor elements per request, each
+  checked on its own: an Intra-Access Category Priority element and up to
+  4 TCLAS elements of Type 4 (IPv4 or IPv6, exact lengths), alternatives
+  only (TCLAS Processing 1) when there are several; at most 8 streams per
+  STA; Add for a new SCSID, Change and Remove for a known one. The SCS
+  Response carries the Count field REVme added and each descriptor's
+  status, which wpa_supplicant expects.
+
+A malformed element is refused with INVALID_PARAMETERS, an unsupported
+classifier with REQUESTED_TCLAS_NOT_SUPPORTED, a full table with
+INSUFFICIENT_TCLAS_PROCESSING_RESOURCES and a conflicting request with
+REQUEST_DECLINED. A request is applied only whole: each change of a STA's
+classification is sent, as one line, to the service listening on
+qos_mgmt_socket, and is kept, and answered with success, only once the
+service says "ok"; otherwise the STA keeps what it had. A STA that leaves
+or associates again loses its streams, and a BSS that starts flushes the
+service's classification of it.
+
+The data path is the service's: hostapd sends the STA's BSS, VLAN ID and
+address, its MSCS session (UP bitmap, UP limit, stream timeout in ms,
+TCLAS mask) and its SCS classifiers (SCSID, UP, mask, addresses, ports,
+DSCP, protocol), and the service makes the frames carry those priorities.
+
+Assisted-by: LLM
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+ hostapd/Android.mk           |   1 +
+ hostapd/Makefile             |   1 +
+ hostapd/config_file.c        |   7 +
+ hostapd/hostapd.conf         |  18 ++
+ src/ap/Makefile              |   1 +
+ src/ap/ap_config.c           |   3 +
+ src/ap/ap_config.h           |   3 +
+ src/ap/hostapd.c             |   6 +
+ src/ap/ieee802_11.c          |   7 +
+ src/ap/ieee802_11_shared.c   |   5 +
+ src/ap/mscs_scs.c            | 582 +++++++++++++++++++++++++++++++++++
+ src/ap/mscs_scs.h            |  86 ++++++
+ src/ap/sta_info.c            |   2 +
+ src/ap/sta_info.h            |   3 +
+ src/drivers/driver_nl80211.c |   7 +
+ wpa_supplicant/Android.mk    |   1 +
+ wpa_supplicant/Makefile      |   1 +
+ 17 files changed, 734 insertions(+)
+ create mode 100644 src/ap/mscs_scs.c
+ create mode 100644 src/ap/mscs_scs.h
+
+diff --git a/hostapd/Android.mk b/hostapd/Android.mk
+index df0f369..660e40d 100644
+--- a/hostapd/Android.mk
++++ b/hostapd/Android.mk
+@@ -1185,6 +1185,7 @@ endif
+ ifdef CONFIG_ROBUST_AV
+ L_CFLAGS += -DCONFIG_ROBUST_AV
+ OBJS += src/ap/robust_av.c
++OBJS += src/ap/mscs_scs.c
+ endif
+ 
+ OBJS_c = hostapd_cli.c
+diff --git a/hostapd/Makefile b/hostapd/Makefile
+index 9c06e0f..58b49a0 100644
+--- a/hostapd/Makefile
++++ b/hostapd/Makefile
+@@ -1319,6 +1319,7 @@ endif
+ ifdef CONFIG_ROBUST_AV
+ CFLAGS += -DCONFIG_ROBUST_AV
+ OBJS += ../src/ap/robust_av.o
++OBJS += ../src/ap/mscs_scs.o
+ endif
+ 
+ OBJS += ../src/drivers/driver_common.o
+diff --git a/hostapd/config_file.c b/hostapd/config_file.c
+index 86cdb9c..3b9acac 100644
+--- a/hostapd/config_file.c
++++ b/hostapd/config_file.c
+@@ -5318,6 +5318,13 @@ static int hostapd_config_fill(struct hostapd_config *conf,
+ #ifdef CONFIG_ROBUST_AV
+ 	} else if (os_strcmp(buf, "enable_dscp_policy_capa") == 0) {
+ 		bss->enable_dscp_policy_capa = atoi(pos);
++	} else if (os_strcmp(buf, "mscs") == 0) {
++		bss->mscs = atoi(pos);
++	} else if (os_strcmp(buf, "scs") == 0) {
++		bss->scs = atoi(pos);
++	} else if (os_strcmp(buf, "qos_mgmt_socket") == 0) {
++		os_free(bss->qos_mgmt_socket);
++		bss->qos_mgmt_socket = os_strdup(pos);
+ #endif /* CONFIG_ROBUST_AV */
+ 	} else {
+ 		wpa_printf(MSG_ERROR,
+diff --git a/hostapd/hostapd.conf b/hostapd/hostapd.conf
+index 8e98b30..1c8766f 100644
+--- a/hostapd/hostapd.conf
++++ b/hostapd/hostapd.conf
+@@ -3736,6 +3736,24 @@ own_ip_addr=127.0.0.1
+ # 1 = enabled
+ #enable_dscp_policy_capa=0
+ #
++# Mirrored Stream Classification Service (MSCS) and Stream Classification
++# Service (SCS): a STA asks for the user priority of its downlink streams,
++# mirrored from its uplink frames (MSCS) or set for streams its classifiers
++# name (SCS). hostapd checks and answers the requests and keeps them per STA;
++# the data path classifies the frames. Each change of a STA's classification
++# goes, as one line, to the service listening on the UNIX socket
++# qos_mgmt_socket, and a request succeeds once that service answers "ok":
++#   set <BSS> <VLAN ID> <STA> mscs=<UP bitmap>/<UP limit>/<stream timeout ms>/
++#       <Type 4 mask>|mscs=- [scs=<SCSID>/<UP>/<Type 4 mask>/<IP version>/
++#       <src IP>/<dst IP>/<src port>/<dst port>/<DSCP>/<protocol>]...
++#   del <BSS> <STA>
++#   flush <BSS>
++# Both are advertised (Extended Capabilities bits 85 and 54) only with PMF and
++# a socket. 0 = disabled (default), 1 = enabled
++#mscs=0
++#scs=0
++#qos_mgmt_socket=/run/qos-mgmt/sock
++#
+ 
+ ##### Multiple BSSID support ##################################################
+ #
+diff --git a/src/ap/Makefile b/src/ap/Makefile
+index 856c3db..af8e6e3 100644
+--- a/src/ap/Makefile
++++ b/src/ap/Makefile
+@@ -45,6 +45,7 @@ LIB_OBJS= \
+ 	ieee802_11_vht.o \
+ 	ieee802_1x.o \
+ 	interference.o \
++	mscs_scs.o \
+ 	neighbor_db.o \
+ 	ndisc_snoop.o \
+ 	p2p_hostapd.o \
+diff --git a/src/ap/ap_config.c b/src/ap/ap_config.c
+index 61ec1f1..2d2a769 100644
+--- a/src/ap/ap_config.c
++++ b/src/ap/ap_config.c
+@@ -850,6 +850,9 @@ void hostapd_config_free_bss(struct hostapd_bss_config *conf)
+ 	os_free(conf->eap_user_sqlite);
+ 
+ 	os_free(conf->eap_req_id_text);
++#ifdef CONFIG_ROBUST_AV
++	os_free(conf->qos_mgmt_socket);
++#endif /* CONFIG_ROBUST_AV */
+ 	os_free(conf->erp_domain);
+ 	os_free(conf->accept_mac);
+ 	os_free(conf->deny_mac);
+diff --git a/src/ap/ap_config.h b/src/ap/ap_config.h
+index ba9b548..0c37ae5 100644
+--- a/src/ap/ap_config.h
++++ b/src/ap/ap_config.h
+@@ -1041,6 +1041,9 @@ struct hostapd_bss_config {
+ #endif /* CONFIG_ENC_ASSOC  */
+ #ifdef CONFIG_ROBUST_AV
+ 	bool enable_dscp_policy_capa;
++	bool mscs;
++	bool scs;
++	char *qos_mgmt_socket;
+ #endif /* CONFIG_ROBUST_AV */
+ 
+ 	unsigned int gas_max_peers;
+diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
+index 9ad6ce4..1a94f36 100644
+--- a/src/ap/hostapd.c
++++ b/src/ap/hostapd.c
+@@ -58,6 +58,7 @@
+ #include "airtime_policy.h"
+ #include "wpa_auth_kay.h"
+ #include "hw_features.h"
++#include "mscs_scs.h"
+ 
+ 
+ static int hostapd_flush_old_stations(struct hostapd_data *hapd, u16 reason);
+@@ -1383,6 +1384,9 @@ static int hostapd_start_beacon(struct hostapd_data *hapd,
+ 				       WLAN_REASON_PREV_AUTH_NOT_VALID);
+ 	}
+ 
++	if (flush_old_stations)
++		hostapd_mscs_scs_flush(hapd);
++
+ 	if (hapd->driver && hapd->driver->set_operstate)
+ 		hapd->driver->set_operstate(hapd->drv_priv, 1);
+ 
+@@ -4221,6 +4225,8 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
+ #endif /* CONFIG_IEEE80211BE */
+ 
+ 	sta->post_csa_sa_query = 0;
++	/* A (re)association ends the MSCS and SCS streams of the one before */
++	hostapd_mscs_scs_sta_removed(hapd, sta);
+ 
+ #ifdef CONFIG_P2P
+ 	if (sta->p2p_ie == NULL && !sta->no_p2p_set) {
+diff --git a/src/ap/ieee802_11.c b/src/ap/ieee802_11.c
+index c181406..b83e4d9 100644
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -63,6 +63,7 @@
+ #include "nan_usd_ap.h"
+ #include "pasn/pasn_common.h"
+ #include "robust_av.h"
++#include "mscs_scs.h"
+ 
+ 
+ #ifdef CONFIG_FILS
+@@ -8982,6 +8983,12 @@ static int handle_action(struct hostapd_data *hapd,
+ 		hostapd_handle_radio_measurement(hapd, (const u8 *) mgmt, len);
+ 		return 1;
+ #endif /* CONFIG_NO_RRM */
++#ifdef CONFIG_ROBUST_AV
++	case WLAN_ACTION_ROBUST_AV_STREAMING:
++		hostapd_robust_av_action(hapd, sta, (const u8 *) &mgmt->u.action.u,
++					 len - IEEE80211_HDRLEN - 1);
++		return 1;
++#endif /* CONFIG_ROBUST_AV */
+ #ifdef CONFIG_IEEE80211BE
+ 	case WLAN_ACTION_PROTECTED_EHT:
+ 		ieee802_11_rx_protected_eht_action(hapd, mgmt, len);
+diff --git a/src/ap/ieee802_11_shared.c b/src/ap/ieee802_11_shared.c
+index 94d19b6..63c95ac 100644
+--- a/src/ap/ieee802_11_shared.c
++++ b/src/ap/ieee802_11_shared.c
+@@ -20,6 +20,7 @@
+ #include "wpa_auth.h"
+ #include "dpp_hostapd.h"
+ #include "robust_av.h"
++#include "mscs_scs.h"
+ #include "beacon.h"
+ #include "ieee802_11.h"
+ 
+@@ -429,6 +430,8 @@ static void hostapd_ext_capab_byte(struct hostapd_data *hapd, u8 *pos, int idx,
+ 	case 6: /* Bits 48-55 */
+ 		if (hapd->conf->ssid.utf8_ssid)
+ 			*pos |= 0x01; /* Bit 48 - UTF-8 SSID */
++		if (hostapd_scs_enabled(hapd))
++			*pos |= 0x40; /* Bit 54 - SCS */
+ 		break;
+ 	case 7: /* Bits 56-63 */
+ 		break;
+@@ -474,6 +477,8 @@ static void hostapd_ext_capab_byte(struct hostapd_data *hapd, u8 *pos, int idx,
+ 		if (mbssid_complete)
+ 			*pos |= 0x01; /* Bit 80 - Complete List of NonTxBSSID
+ 				       * Profiles */
++		if (hostapd_mscs_enabled(hapd))
++			*pos |= 0x20; /* Bit 85 - MSCS */
+ 		break;
+ 	case 11: /* Bits 88-95 */
+ #ifdef CONFIG_SAE_PK
+diff --git a/src/ap/mscs_scs.c b/src/ap/mscs_scs.c
+new file mode 100644
+index 0000000..c57f842
+--- /dev/null
++++ b/src/ap/mscs_scs.c
+@@ -0,0 +1,582 @@
++/*
++ * hostapd / MSCS and SCS (Wi-Fi QoS Management) for an AP
++ *
++ * This software may be distributed under the terms of the BSD license.
++ * See README for more details.
++ *
++ * The AP side of Mirrored Stream Classification Service (IEEE Std
++ * 802.11-2020, 11.25.3) and Stream Classification Service (11.25.2): the
++ * Robust AV Streaming requests of an associated STA are checked, kept per
++ * STA and answered. The data path is another program's: each change of a
++ * STA's classification is handed, whole, to the service on the UNIX socket
++ * qos_mgmt_socket names, and a request succeeds only once it has applied
++ * it.
++ */
++
++#include "utils/includes.h"
++#include <sys/un.h>
++
++#include "utils/common.h"
++#include "common/ieee802_11_defs.h"
++#include "common/ieee802_11_common.h"
++#include "hostapd.h"
++#include "ap_config.h"
++#include "ap_drv_ops.h"
++#include "sta_info.h"
++#include "mscs_scs.h"
++
++/* Element ID Extension, Request Type, User Priority Control, Stream Timeout */
++#define MSCS_DESC_FIXED_LEN 8
++/* TCLAS element of Frame Classifier Type 4: User Priority, the classifier */
++#define TCLAS_TYPE4_IPV4_LEN (1 + 1 + 1 + 1 + 4 + 4 + 2 + 2 + 1 + 1 + 1)
++#define TCLAS_TYPE4_IPV6_LEN (1 + 1 + 1 + 1 + 16 + 16 + 2 + 2 + 1 + 1 + 3)
++#define TCLAS_PROCESSING_ANY 1
++/* SCS Descriptor elements one SCS Request frame may carry */
++#define SCS_MAX_DESCRIPTORS 32
++/* The service answers within this or the request is declined */
++#define QOS_MGMT_TIMEOUT_MS 800
++
++
++bool hostapd_mscs_enabled(struct hostapd_data *hapd)
++{
++	return hapd->conf->mscs && hapd->conf->qos_mgmt_socket &&
++		ap_pmf_enabled(hapd->conf);
++}
++
++
++bool hostapd_scs_enabled(struct hostapd_data *hapd)
++{
++	return hapd->conf->scs && hapd->conf->qos_mgmt_socket &&
++		ap_pmf_enabled(hapd->conf);
++}
++
++
++/* One request line to the classification service, one reply line back:
++ * "ok", or "err <reason>". */
++static int qos_mgmt_request(struct hostapd_data *hapd, const char *req)
++{
++	struct sockaddr_un addr;
++	struct timeval tv = {
++		.tv_sec = QOS_MGMT_TIMEOUT_MS / 1000,
++		.tv_usec = (QOS_MGMT_TIMEOUT_MS % 1000) * 1000,
++	};
++	char reply[128];
++	size_t len = os_strlen(req), pos = 0;
++	ssize_t res;
++	int s, ret = -1;
++
++	os_memset(&addr, 0, sizeof(addr));
++	addr.sun_family = AF_UNIX;
++	if (os_strlcpy(addr.sun_path, hapd->conf->qos_mgmt_socket,
++		       sizeof(addr.sun_path)) >= sizeof(addr.sun_path))
++		return -1;
++
++	s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++	if (s < 0)
++		return -1;
++	if (setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0 ||
++	    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0 ||
++	    connect(s, (struct sockaddr *) &addr, sizeof(addr)) < 0) {
++		wpa_printf(MSG_INFO, "QM: classification service %s: %s",
++			   hapd->conf->qos_mgmt_socket, strerror(errno));
++		goto out;
++	}
++
++	while (pos < len) {
++		res = send(s, req + pos, len - pos, MSG_NOSIGNAL);
++		if (res <= 0)
++			goto out;
++		pos += res;
++	}
++	shutdown(s, SHUT_WR);
++
++	pos = 0;
++	while (pos < sizeof(reply) - 1) {
++		res = recv(s, reply + pos, sizeof(reply) - 1 - pos, 0);
++		if (res <= 0)
++			break;
++		pos += res;
++	}
++	reply[pos] = '\0';
++	if (os_strcmp(reply, "ok\n") == 0)
++		ret = 0;
++	else
++		wpa_printf(MSG_INFO, "QM: classification service: %s",
++			   pos ? reply : "no answer");
++out:
++	close(s);
++	return ret;
++}
++
++
++static int append(char *buf, size_t size, size_t *pos, const char *fmt, ...)
++	PRINTF_FORMAT(4, 5);
++
++static int append(char *buf, size_t size, size_t *pos, const char *fmt, ...)
++{
++	va_list ap;
++	int res;
++
++	va_start(ap, fmt);
++	res = vsnprintf(buf + *pos, size - *pos, fmt, ap);
++	va_end(ap);
++	if (res < 0 || (size_t) res >= size - *pos)
++		return -1;
++	*pos += res;
++	return 0;
++}
++
++
++static int append_classifier(char *buf, size_t size, size_t *pos,
++			     const struct scs_classifier *c)
++{
++	char src[INET6_ADDRSTRLEN], dst[INET6_ADDRSTRLEN];
++	int af = c->version == 6 ? AF_INET6 : AF_INET;
++
++	if (!inet_ntop(af, c->src_ip, src, sizeof(src)) ||
++	    !inet_ntop(af, c->dst_ip, dst, sizeof(dst)))
++		return -1;
++	return append(buf, size, pos, "/%02x/%u/%s/%s/%u/%u/%u/%u", c->mask,
++		      c->version, src, dst, c->src_port, c->dst_port, c->dscp,
++		      c->protocol);
++}
++
++
++/* The STA's whole classification as one request line: "set <BSS> <VLAN ID>
++ * <STA> mscs=<UP bitmap>/<UP limit>/<timeout ms>/<mask>
++ * scs=<ID>/<UP>/<mask>/<version>/<src>/<dst>/<sport>/<dport>/<DSCP>/<proto>",
++ * "mscs=-" without MSCS, one scs= per classifier. */
++static int mscs_scs_apply(struct hostapd_data *hapd, struct sta_info *sta)
++{
++	char req[2048];
++	size_t pos = 0;
++	unsigned int i, j;
++
++	if (append(req, sizeof(req), &pos, "set %s %d " MACSTR,
++		   hapd->conf->iface, sta->vlan_id, MAC2STR(sta->addr)) < 0)
++		return -1;
++	if (sta->mscs) {
++		const struct mscs_session *m = sta->mscs;
++		u64 ms = (u64) m->stream_timeout * 1024 / 1000;
++
++		if (append(req, sizeof(req), &pos, " mscs=%02x/%u/%u/%02x",
++			   m->up_bitmap, m->up_limit,
++			   (unsigned int) (ms > 0xffffffff ? 0xffffffff : ms),
++			   m->classifier_mask) < 0)
++			return -1;
++	} else if (append(req, sizeof(req), &pos, " mscs=-") < 0) {
++		return -1;
++	}
++	for (i = 0; i < sta->num_scs; i++) {
++		for (j = 0; j < sta->scs[i].num_tclas; j++) {
++			if (append(req, sizeof(req), &pos, " scs=%u/%u",
++				   sta->scs[i].scs_id, sta->scs[i].up) < 0 ||
++			    append_classifier(req, sizeof(req), &pos,
++					      &sta->scs[i].tclas[j]) < 0)
++				return -1;
++		}
++	}
++	if (append(req, sizeof(req), &pos, "\n") < 0)
++		return -1;
++	return qos_mgmt_request(hapd, req);
++}
++
++
++static int mscs_scs_remove(struct hostapd_data *hapd, const u8 *addr)
++{
++	char req[64];
++
++	os_snprintf(req, sizeof(req), "del %s " MACSTR "\n",
++		    hapd->conf->iface, MAC2STR(addr));
++	return qos_mgmt_request(hapd, req);
++}
++
++
++static int mscs_scs_update(struct hostapd_data *hapd, struct sta_info *sta)
++{
++	if (!sta->mscs && !sta->num_scs)
++		return mscs_scs_remove(hapd, sta->addr);
++	return mscs_scs_apply(hapd, sta);
++}
++
++
++static void send_mscs_resp(struct hostapd_data *hapd, struct sta_info *sta,
++			   u8 dialog_token, u16 status)
++{
++	u8 buf[5];
++
++	buf[0] = WLAN_ACTION_ROBUST_AV_STREAMING;
++	buf[1] = ROBUST_AV_MSCS_RESP;
++	buf[2] = dialog_token;
++	WPA_PUT_LE16(&buf[3], status);
++	wpa_printf(MSG_DEBUG, "MSCS: Response to " MACSTR " status %u",
++		   MAC2STR(sta->addr), status);
++	if (hostapd_drv_send_action(hapd, hapd->iface->freq, 0, sta->addr, buf,
++				    sizeof(buf)) < 0)
++		wpa_printf(MSG_INFO, "MSCS: Failed to send a response to "
++			   MACSTR, MAC2STR(sta->addr));
++}
++
++
++/* The TCLAS Mask element(s) of an MSCS Descriptor: one, of Frame
++ * Classifier Type 4, with a mask the classification can apply that names a
++ * field besides the version, which alone would make all uplink frames one
++ * stream. */
++static u16 parse_mscs_tclas_mask(const u8 *pos, size_t len, u8 *mask)
++{
++	const struct element *elem;
++	unsigned int found = 0;
++
++	for_each_element(elem, pos, len) {
++		if (elem->id != WLAN_EID_EXTENSION || elem->datalen < 1 ||
++		    elem->data[0] != WLAN_EID_EXT_TCLAS_MASK)
++			continue;
++		if (elem->datalen < 3)
++			return WLAN_STATUS_INVALID_PARAMETERS;
++		if (elem->data[1] != 4 || found++ ||
++		    (elem->data[2] & ~MSCS_SCS_TYPE4_MASK) ||
++		    !(elem->data[2] & ~BIT(0)))
++			return WLAN_STATUS_REQUESTED_TCLAS_NOT_SUPPORTED;
++		*mask = elem->data[2];
++	}
++	if (!for_each_element_completed(elem, pos, len))
++		return WLAN_STATUS_INVALID_PARAMETERS;
++	return found ? WLAN_STATUS_SUCCESS :
++		WLAN_STATUS_INVALID_PARAMETERS;
++}
++
++
++static u16 handle_mscs_req(struct hostapd_data *hapd, struct sta_info *sta,
++			   const u8 *pos, size_t len)
++{
++	const struct element *elem;
++	const u8 *desc = NULL;
++	size_t desc_len = 0;
++	struct mscs_session session, *old = sta->mscs;
++	u8 type;
++	u16 status;
++
++	for_each_element_extid(elem, WLAN_EID_EXT_MSCS_DESCRIPTOR, pos, len) {
++		if (desc)
++			return WLAN_STATUS_INVALID_PARAMETERS;
++		desc = elem->data;
++		desc_len = elem->datalen;
++	}
++	if (!desc || desc_len < MSCS_DESC_FIXED_LEN)
++		return WLAN_STATUS_INVALID_PARAMETERS;
++
++	type = desc[1];
++	if (type == SCS_REQ_REMOVE) {
++		if (!old)
++			return WLAN_STATUS_REQUEST_DECLINED;
++		sta->mscs = NULL;
++		if (mscs_scs_update(hapd, sta) < 0) {
++			sta->mscs = old;
++			return WLAN_STATUS_REQUEST_DECLINED;
++		}
++		os_free(old);
++		wpa_printf(MSG_INFO, "MSCS: " MACSTR " removed",
++			   MAC2STR(sta->addr));
++		return WLAN_STATUS_SUCCESS;
++	}
++	if (type != SCS_REQ_ADD && type != SCS_REQ_CHANGE)
++		return WLAN_STATUS_INVALID_PARAMETERS;
++	if ((type == SCS_REQ_ADD) != !old)
++		return WLAN_STATUS_REQUEST_DECLINED;
++
++	os_memset(&session, 0, sizeof(session));
++	session.up_bitmap = desc[2];
++	session.up_limit = desc[3] & 0x07;
++	session.stream_timeout = WPA_GET_LE32(&desc[4]);
++	if (!session.up_bitmap || !session.stream_timeout)
++		return WLAN_STATUS_INVALID_PARAMETERS;
++	status = parse_mscs_tclas_mask(desc + MSCS_DESC_FIXED_LEN,
++				       desc_len - MSCS_DESC_FIXED_LEN,
++				       &session.classifier_mask);
++	if (status != WLAN_STATUS_SUCCESS)
++		return status;
++
++	sta->mscs = os_memdup(&session, sizeof(session));
++	if (!sta->mscs) {
++		sta->mscs = old;
++		return WLAN_STATUS_INSUFFICIENT_TCLAS_PROCESSING_RESOURCES;
++	}
++	if (mscs_scs_update(hapd, sta) < 0) {
++		os_free(sta->mscs);
++		sta->mscs = old;
++		return WLAN_STATUS_REQUEST_DECLINED;
++	}
++	os_free(old);
++	wpa_printf(MSG_INFO, "MSCS: " MACSTR " UP bitmap 0x%02x limit %u "
++		   "stream timeout %u TU classifier mask 0x%02x",
++		   MAC2STR(sta->addr), session.up_bitmap, session.up_limit,
++		   session.stream_timeout, session.classifier_mask);
++	return WLAN_STATUS_SUCCESS;
++}
++
++
++/* A TCLAS element of Frame Classifier Type 4 into c */
++static u16 parse_tclas(const u8 *pos, size_t len, struct scs_classifier *c)
++{
++	size_t addr_len;
++
++	/* User Priority, Classifier Type, Classifier Mask, Version */
++	if (len < 4)
++		return WLAN_STATUS_INVALID_PARAMETERS;
++	if (pos[1] != 4 || (pos[2] & ~MSCS_SCS_TYPE4_MASK))
++		return WLAN_STATUS_REQUESTED_TCLAS_NOT_SUPPORTED;
++
++	os_memset(c, 0, sizeof(*c));
++	c->mask = pos[2];
++	c->version = pos[3];
++	if (c->version == 4 && len == TCLAS_TYPE4_IPV4_LEN)
++		addr_len = 4;
++	else if (c->version == 6 && len == TCLAS_TYPE4_IPV6_LEN)
++		addr_len = 16;
++	else
++		return WLAN_STATUS_INVALID_PARAMETERS;
++	pos += 4;
++	os_memcpy(c->src_ip, pos, addr_len);
++	pos += addr_len;
++	os_memcpy(c->dst_ip, pos, addr_len);
++	pos += addr_len;
++	c->src_port = WPA_GET_BE16(pos);
++	c->dst_port = WPA_GET_BE16(pos + 2);
++	c->dscp = pos[4];
++	c->protocol = pos[5];
++	if (c->dscp > 63)
++		return WLAN_STATUS_INVALID_PARAMETERS;
++	return WLAN_STATUS_SUCCESS;
++}
++
++
++/* The body of an SCS Descriptor element that adds or changes a stream */
++static u16 parse_scs_stream(const u8 *pos, size_t len, struct scs_stream *s)
++{
++	const struct element *elem;
++	bool up = false;
++	int processing = -1;
++	u16 status;
++
++	for_each_element(elem, pos, len) {
++		switch (elem->id) {
++		case WLAN_EID_INTRA_ACCESS_CATEGORY_PRIORITY:
++			if (elem->datalen < 1)
++				return WLAN_STATUS_INVALID_PARAMETERS;
++			s->up = elem->data[0] & 0x07;
++			up = true;
++			break;
++		case WLAN_EID_TCLAS:
++			if (s->num_tclas == SCS_MAX_TCLAS)
++				return WLAN_STATUS_INSUFFICIENT_TCLAS_PROCESSING_RESOURCES;
++			status = parse_tclas(elem->data, elem->datalen,
++					     &s->tclas[s->num_tclas]);
++			if (status != WLAN_STATUS_SUCCESS)
++				return status;
++			s->num_tclas++;
++			break;
++		case WLAN_EID_TCLAS_PROCESSING:
++			if (elem->datalen < 1)
++				return WLAN_STATUS_INVALID_PARAMETERS;
++			processing = elem->data[0];
++			break;
++		}
++	}
++	if (!for_each_element_completed(elem, pos, len) || !up ||
++	    !s->num_tclas)
++		return WLAN_STATUS_INVALID_PARAMETERS;
++	/* Classifiers that must all match are not applied, only alternatives */
++	if (s->num_tclas > 1 && processing != TCLAS_PROCESSING_ANY)
++		return WLAN_STATUS_REQUESTED_TCLAS_NOT_SUPPORTED;
++	return WLAN_STATUS_SUCCESS;
++}
++
++
++static int scs_find(const struct scs_stream *streams, unsigned int num, u8 id)
++{
++	unsigned int i;
++
++	for (i = 0; i < num; i++)
++		if (streams[i].scs_id == id)
++			return i;
++	return -1;
++}
++
++
++/* One SCS Descriptor applied to the streams being built */
++static u16 scs_descriptor(struct scs_stream *streams, unsigned int *num,
++			  const u8 *pos, size_t len)
++{
++	struct scs_stream s;
++	int idx;
++	u16 status;
++
++	idx = scs_find(streams, *num, pos[0]);
++	switch (pos[1]) {
++	case SCS_REQ_REMOVE:
++		if (idx < 0)
++			return WLAN_STATUS_REQUEST_DECLINED;
++		streams[idx] = streams[--*num];
++		return WLAN_STATUS_SUCCESS;
++	case SCS_REQ_ADD:
++		if (idx >= 0)
++			return WLAN_STATUS_REQUEST_DECLINED;
++		if (*num == SCS_MAX_STREAMS)
++			return WLAN_STATUS_INSUFFICIENT_TCLAS_PROCESSING_RESOURCES;
++		break;
++	case SCS_REQ_CHANGE:
++		if (idx < 0)
++			return WLAN_STATUS_REQUEST_DECLINED;
++		break;
++	default:
++		return WLAN_STATUS_INVALID_PARAMETERS;
++	}
++
++	os_memset(&s, 0, sizeof(s));
++	s.scs_id = pos[0];
++	status = parse_scs_stream(pos + 2, len - 2, &s);
++	if (status != WLAN_STATUS_SUCCESS)
++		return status;
++	if (idx < 0)
++		idx = (*num)++;
++	streams[idx] = s;
++	return WLAN_STATUS_SUCCESS;
++}
++
++
++static void handle_scs_req(struct hostapd_data *hapd, struct sta_info *sta,
++			   u8 dialog_token, const u8 *pos, size_t len)
++{
++	const struct element *elem;
++	struct scs_stream streams[SCS_MAX_STREAMS], *kept;
++	unsigned int num = sta->num_scs, count = 0, i;
++	u8 ids[SCS_MAX_DESCRIPTORS];
++	u16 status[SCS_MAX_DESCRIPTORS];
++	bool changed = false;
++	u8 resp[4 + 3 * SCS_MAX_DESCRIPTORS], *rpos = resp;
++
++	if (num)
++		os_memcpy(streams, sta->scs, num * sizeof(streams[0]));
++
++	for_each_element_id(elem, WLAN_EID_SCS_DESCRIPTOR, pos, len) {
++		if (count == SCS_MAX_DESCRIPTORS || elem->datalen < 2) {
++			wpa_printf(MSG_DEBUG, "SCS: Dropped a request from "
++				   MACSTR " with too many or short descriptors",
++				   MAC2STR(sta->addr));
++			return;
++		}
++		ids[count] = elem->data[0];
++		status[count] = scs_descriptor(streams, &num, elem->data,
++					       elem->datalen);
++		if (status[count] == WLAN_STATUS_SUCCESS)
++			changed = true;
++		count++;
++	}
++	if (!count || !for_each_element_completed(elem, pos, len)) {
++		wpa_printf(MSG_DEBUG, "SCS: Dropped a malformed request from "
++			   MACSTR, MAC2STR(sta->addr));
++		return;
++	}
++
++	if (changed) {
++		struct scs_stream *old = sta->scs;
++		unsigned int old_num = sta->num_scs;
++
++		kept = num ? os_memdup(streams, num * sizeof(streams[0])) :
++			NULL;
++		sta->scs = kept;
++		sta->num_scs = num;
++		if ((num && !kept) || mscs_scs_update(hapd, sta) < 0) {
++			os_free(kept);
++			sta->scs = old;
++			sta->num_scs = old_num;
++			for (i = 0; i < count; i++)
++				if (status[i] == WLAN_STATUS_SUCCESS)
++					status[i] = WLAN_STATUS_REQUEST_DECLINED;
++		} else {
++			os_free(old);
++		}
++	}
++
++	*rpos++ = WLAN_ACTION_ROBUST_AV_STREAMING;
++	*rpos++ = ROBUST_AV_SCS_RESP;
++	*rpos++ = dialog_token;
++	*rpos++ = count;
++	for (i = 0; i < count; i++) {
++		*rpos++ = ids[i];
++		WPA_PUT_LE16(rpos, status[i]);
++		rpos += 2;
++		wpa_printf(MSG_INFO, "SCS: " MACSTR " SCSID %u status %u",
++			   MAC2STR(sta->addr), ids[i], status[i]);
++	}
++	if (hostapd_drv_send_action(hapd, hapd->iface->freq, 0, sta->addr, resp,
++				    rpos - resp) < 0)
++		wpa_printf(MSG_INFO, "SCS: Failed to send a response to "
++			   MACSTR, MAC2STR(sta->addr));
++}
++
++
++/* A Robust AV Streaming Action frame from an associated STA, from its
++ * Robust AV Streaming Action field on */
++void hostapd_robust_av_action(struct hostapd_data *hapd, struct sta_info *sta,
++			      const u8 *data, size_t len)
++{
++	if (len < 2)
++		return;
++	/* The service applies its classification to a STA protected from
++	 * forged frames only. */
++	if (!(sta->flags & WLAN_STA_MFP)) {
++		wpa_printf(MSG_DEBUG, "QM: Ignored a Robust AV Streaming "
++			   "frame from " MACSTR " without PMF",
++			   MAC2STR(sta->addr));
++		return;
++	}
++
++	switch (data[0]) {
++	case ROBUST_AV_MSCS_REQ:
++		if (!hostapd_mscs_enabled(hapd))
++			break;
++		send_mscs_resp(hapd, sta, data[1],
++			       handle_mscs_req(hapd, sta, data + 2, len - 2));
++		return;
++	case ROBUST_AV_SCS_REQ:
++		if (!hostapd_scs_enabled(hapd))
++			break;
++		handle_scs_req(hapd, sta, data[1], data + 2, len - 2);
++		return;
++	}
++	wpa_printf(MSG_DEBUG, "QM: Ignored Robust AV Streaming action %u "
++		   "from " MACSTR, data[0], MAC2STR(sta->addr));
++}
++
++
++/* A STA that leaves, or associates again, ends its MSCS and SCS streams
++ * (11.25.2, 11.25.3) */
++void hostapd_mscs_scs_sta_removed(struct hostapd_data *hapd,
++				  struct sta_info *sta)
++{
++	if (!sta->mscs && !sta->num_scs)
++		return;
++	os_free(sta->mscs);
++	sta->mscs = NULL;
++	os_free(sta->scs);
++	sta->scs = NULL;
++	sta->num_scs = 0;
++	if (mscs_scs_remove(hapd, sta->addr) < 0)
++		wpa_printf(MSG_INFO, "QM: Failed to remove the classification "
++			   "of " MACSTR, MAC2STR(sta->addr));
++}
++
++
++/* A BSS that starts has no STA, so none of its classification is left */
++void hostapd_mscs_scs_flush(struct hostapd_data *hapd)
++{
++	char req[IFNAMSIZ + 8];
++
++	if (!hostapd_mscs_enabled(hapd) && !hostapd_scs_enabled(hapd))
++		return;
++	os_snprintf(req, sizeof(req), "flush %s\n", hapd->conf->iface);
++	if (qos_mgmt_request(hapd, req) < 0)
++		wpa_printf(MSG_INFO, "QM: Failed to flush the classification "
++			   "of %s", hapd->conf->iface);
++}
+diff --git a/src/ap/mscs_scs.h b/src/ap/mscs_scs.h
+new file mode 100644
+index 0000000..60873a5
+--- /dev/null
++++ b/src/ap/mscs_scs.h
+@@ -0,0 +1,86 @@
++/*
++ * hostapd / MSCS and SCS (Wi-Fi QoS Management) for an AP
++ *
++ * This software may be distributed under the terms of the BSD license.
++ * See README for more details.
++ */
++
++#ifndef MSCS_SCS_H
++#define MSCS_SCS_H
++
++struct hostapd_data;
++struct sta_info;
++
++/* The SCS streams and the TCLAS elements of one stream a STA may have */
++#define SCS_MAX_STREAMS 8
++#define SCS_MAX_TCLAS 4
++
++/* TCLAS mask bits of Frame Classifier Type 4 the classification can apply */
++#define MSCS_SCS_TYPE4_MASK (BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(4) | \
++			     BIT(5) | BIT(6))
++
++struct mscs_session {
++	u8 up_bitmap;
++	u8 up_limit;
++	u32 stream_timeout; /* TUs */
++	u8 classifier_mask; /* Frame Classifier Type 4 */
++};
++
++struct scs_classifier {
++	u8 mask;
++	u8 version; /* 4 or 6 */
++	u8 src_ip[16];
++	u8 dst_ip[16];
++	u16 src_port;
++	u16 dst_port;
++	u8 dscp;
++	u8 protocol;
++};
++
++struct scs_stream {
++	u8 scs_id;
++	u8 up;
++	unsigned int num_tclas;
++	struct scs_classifier tclas[SCS_MAX_TCLAS];
++};
++
++#ifdef CONFIG_ROBUST_AV
++
++bool hostapd_mscs_enabled(struct hostapd_data *hapd);
++bool hostapd_scs_enabled(struct hostapd_data *hapd);
++void hostapd_robust_av_action(struct hostapd_data *hapd, struct sta_info *sta,
++			      const u8 *data, size_t len);
++void hostapd_mscs_scs_sta_removed(struct hostapd_data *hapd,
++				  struct sta_info *sta);
++void hostapd_mscs_scs_flush(struct hostapd_data *hapd);
++
++#else /* CONFIG_ROBUST_AV */
++
++static inline bool hostapd_mscs_enabled(struct hostapd_data *hapd)
++{
++	return false;
++}
++
++static inline bool hostapd_scs_enabled(struct hostapd_data *hapd)
++{
++	return false;
++}
++
++static inline void hostapd_robust_av_action(struct hostapd_data *hapd,
++					    struct sta_info *sta,
++					    const u8 *data, size_t len)
++{
++}
++
++static inline void hostapd_mscs_scs_sta_removed(struct hostapd_data *hapd,
++						struct sta_info *sta)
++{
++}
++
++static inline void hostapd_mscs_scs_flush(struct hostapd_data *hapd)
++{
++}
++
++#endif /* CONFIG_ROBUST_AV */
++
++#endif /* MSCS_SCS_H */
+diff --git a/src/ap/sta_info.c b/src/ap/sta_info.c
+index 34dfee1..50308ab 100644
+--- a/src/ap/sta_info.c
++++ b/src/ap/sta_info.c
+@@ -42,6 +42,7 @@
+ #include "vlan.h"
+ #include "wps_hostapd.h"
+ #include "robust_av.h"
++#include "mscs_scs.h"
+ 
+ static void ap_sta_remove_in_other_bss(struct hostapd_data *hapd,
+ 				       struct sta_info *sta);
+@@ -599,6 +600,7 @@ void ap_free_sta(struct hostapd_data *hapd, struct sta_info *sta)
+ #endif /* CONFIG_IEEE80211BE */
+ 
+ 	free_dscp_policies(sta);
++	hostapd_mscs_scs_sta_removed(hapd, sta);
+ 
+ #ifdef CONFIG_TESTING_OPTIONS
+ 	os_free(sta->sae_postponed_commit);
+diff --git a/src/ap/sta_info.h b/src/ap/sta_info.h
+index a223007..2aa0a20 100644
+--- a/src/ap/sta_info.h
++++ b/src/ap/sta_info.h
+@@ -367,6 +367,9 @@ struct sta_info {
+ 	bool dscp_reset;
+ 	u8 unsolicited_dialog_token;
+ 	struct dscp_policy_state dscp_state;
++	struct mscs_session *mscs;
++	struct scs_stream *scs;
++	unsigned int num_scs;
+ #endif /* CONFIG_ROBUST_AV */
+ };
+ 
+diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
+index ac9d2c2..183ecbe 100644
+--- a/src/drivers/driver_nl80211.c
++++ b/src/drivers/driver_nl80211.c
+@@ -3240,6 +3240,13 @@ static int nl80211_action_subscribe_ap(struct i802_bss *bss)
+ 	if (nl80211_register_action_frame(bss, (u8 *) "\x12", 1) < 0)
+ 		ret = -1;
+ #endif /* CONFIG_FST */
++#ifdef CONFIG_ROBUST_AV
++	/* Robust AV Streaming - SCS Request, MSCS Request */
++	if (nl80211_register_action_frame(bss, (u8 *) "\x13\x00", 2) < 0)
++		ret = -1;
++	if (nl80211_register_action_frame(bss, (u8 *) "\x13\x04", 2) < 0)
++		ret = -1;
++#endif /* CONFIG_ROBUST_AV */
+ #ifdef CONFIG_IEEE80211BE
+ 	/* Protected EHT - Link Reconfiguration Request */
+ 	if (nl80211_register_action_frame(bss, (u8 *) "\x25\x0b", 2) < 0)
+diff --git a/wpa_supplicant/Android.mk b/wpa_supplicant/Android.mk
+index 8efd0c9..5097f87 100644
+--- a/wpa_supplicant/Android.mk
++++ b/wpa_supplicant/Android.mk
+@@ -1099,6 +1099,7 @@ endif
+ ifdef CONFIG_ROBUST_AV
+ L_CFLAGS += -DCONFIG_ROBUST_AV
+ OBJS += src/ap/robust_av.c
++OBJS += src/ap/mscs_scs.c
+ endif
+ 
+ ifdef CONFIG_PCSC
+diff --git a/wpa_supplicant/Makefile b/wpa_supplicant/Makefile
+index 6de5ce5..de50e13 100644
+--- a/wpa_supplicant/Makefile
++++ b/wpa_supplicant/Makefile
+@@ -1104,6 +1104,7 @@ endif
+ ifdef CONFIG_ROBUST_AV
+ CFLAGS += -DCONFIG_ROBUST_AV
+ OBJS += ../src/ap/robust_av.o
++OBJS += ../src/ap/mscs_scs.o
+ endif
+ 
+ CFLAGS += -DEAP_SERVER -DEAP_SERVER_IDENTITY
