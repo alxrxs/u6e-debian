@@ -59,6 +59,7 @@ The bridges run without multicast snooping: with no multicast querier on a VLAN,
 | `WIFI_6` | `op_class=134`, `channel=53`, … | The 6 GHz radio's hostapd lines. The template sets it per access point. |
 | `WIFI_TXPOWER` | `"22 26 26"` | Transmit power in dBm for the 2.4, 5 and 6 GHz radios. The regulatory limit still applies. |
 | `WIFI_6_MBSSID` | `1` | `1` puts all 6 GHz networks in one Multiple BSSID set (one beacon for all). `0` gives each its own. |
+| `WIFI_TIME_ZONE` | `EST5EDT,M3.2.0,M11.1.0` | Optional. The local time zone, a POSIX TZ string, which every 5 and 6 GHz BSS advertises in its probe responses beside the UTC time (the Time Zone element). Unset, only the UTC time is advertised. |
 | `WIFI_COLORS` | `"11 22 33"` | Each radio's HE BSS colour (2.4, 5, 6 GHz), different from any access point in range on the same channel. Set per access point. |
 | `WIFI_RADSEC_SERVER` | `radius.example.org` | The RADIUS server for `ent` and `psk-mab` SSIDs, reached over TLS (RadSec) on port 2083. Its IPv4 address is resolved at build time. |
 | `WIFI_HS20_*` | see below | Hotspot 2.0 (Passpoint) for the `ent` SSIDs with the `hs20` option. Unset unless such an SSID exists. |

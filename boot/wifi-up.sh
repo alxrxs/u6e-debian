@@ -339,8 +339,18 @@ radio_lines() { # <band>
 # A client's pairwise key is rekeyed in place (an EAP reauthentication, the
 # client's request), which the driver does safely (wpa_deny_ptk0_rekey=1;
 # backports/patches/0202, and 0203 for the 2.4 GHz radio's firmware).
+# time_advertisement=2 on 5 and 6 GHz: the UTC time at which the BSS's TSF
+# timer was 0, and its error, in beacons and probe responses, so a client can
+# tell the time from any frame's timestamp (pkg/hostapd/time-adv-tsf.patch);
+# with WIFI_TIME_ZONE, the time zone in probe responses too. The driver reads
+# the TSF from the radio firmware (backports/patches/0206), which the 2.4 GHz
+# radio's (WLAN.HK.2.7) cannot report.
 bss_extra() { # <band> <kind> <BSS number on the radio>
 	echo wpa_deny_ptk0_rekey=1
+	if [ "$1" != 24 ]; then
+		echo time_advertisement=2
+		[ -z "${WIFI_TIME_ZONE:-}" ] || echo "time_zone=$WIFI_TIME_ZONE"
+	fi
 	case $1 in
 	24)
 		printf 'rnr=1\ndtim_period=1\n'

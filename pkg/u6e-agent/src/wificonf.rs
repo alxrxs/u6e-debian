@@ -51,12 +51,14 @@ const TEXT_MAX: usize = 64 << 10;
 /// takes effect with no other step than rebuilding the beacon: bss_load.c
 /// rereads the period and the averaging at every update, beacon.c the DTIM
 /// period and the FILS Discovery intervals at every beacon build,
-/// ieee802_11.c `rnr` and `max_listen_interval` per frame, and sta_info.c
-/// and drv_callbacks.c the inactivity and low-ACK settings per station
-/// (hostapd 2.13~git20261001). hostapd's RELOAD and RELOAD_CONFIG are no
-/// way to change them: both deauthenticate every station, or re-key the
-/// group without telling the stations (see apply.rs).
-const IN_PLACE: [&str; 9] = [
+/// ieee802_11.c `rnr` and `max_listen_interval` per frame, ieee802_11_shared.c
+/// the time zone per Probe Response frame, and sta_info.c and
+/// drv_callbacks.c the inactivity and low-ACK settings per station (hostapd
+/// 2.13~git20261001). hostapd's RELOAD and RELOAD_CONFIG are no way to change
+/// them: both deauthenticate every station, or re-key the group without
+/// telling the stations (see apply.rs). `time_advertisement` is not one: its
+/// refresh starts with the BSS.
+const IN_PLACE: [&str; 10] = [
     "bss_load_update_period",
     "chan_util_avg_period",
     "dtim_period",
@@ -66,6 +68,7 @@ const IN_PLACE: [&str; 9] = [
     "max_listen_interval",
     "ap_max_inactivity",
     "disassoc_low_ack",
+    "time_zone",
 ];
 
 /// Radio settings that say where the radio operates: a change of them alone
@@ -764,6 +767,31 @@ pub mod tests {
                 ("wlan5", "dtim_period", "1", "3"),
                 ("wlan5-1", "bss_load_update_period", "60", "50"),
             ]
+        );
+    }
+
+    /// A BSS's time zone, which only Probe Response frames carry, changes in
+    /// place; turning the Time Advertisement off restarts the radio.
+    #[test]
+    fn a_new_time_zone_is_set_in_place() {
+        let zone = |tz: &str| {
+            let line = format!("time_advertisement=2\ntime_zone={tz}");
+            conf(Band::B5, &edit(WLAN5, "time_advertisement=2", &line))
+        };
+        let (cet, eet) = ("CET-1CEST,M3.5.0,M10.5.0/3", "EET-2EEST,M3.5.0/3,M10.5.0/4");
+        assert_eq!(
+            classify(Band::B5, &zone(cet), &zone(eet)),
+            Change::InPlace(vec![Set {
+                iface: "wlan5".into(),
+                key: "time_zone".into(),
+                value: eet.into(),
+                old: cet.into(),
+            }])
+        );
+        let off = edit(WLAN5, "time_advertisement=2", "time_advertisement=0");
+        assert_eq!(
+            classify5(&off),
+            Change::Restart("wlan5: time_advertisement changed".into())
         );
     }
 
