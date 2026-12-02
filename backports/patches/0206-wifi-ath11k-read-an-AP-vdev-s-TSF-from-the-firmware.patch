@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 2 Dec 2026 04:00:37 +0200
+Subject: [PATCH] wifi: ath11k: read an AP vdev's TSF from the firmware
+
+ath11k has no get_tsf operation, so mac80211 cannot tell what the TSF
+timer of a BSS reads, and neither can anything above it: hostapd's Time
+Advertisement element, which carries the UTC time at which the TSF timer
+was 0, needs exactly that.
+
+The firmware keeps a TSF per vdev, the one that vdev's Beacon frames
+carry, and reports it on request: WMI_VDEV_TSF_TSTAMP_ACTION_CMDID with
+the TSF_TSTAMP_READ_VALUE action is answered by WMI_VDEV_TSF_REPORT_EVENTID
+with the vdev's current TSF. Send that for an AP vdev that is up and wait
+up to 100 ms for the report. Only the report of the vdev waited for
+completes the wait, and only while it is waited for, so a late report of
+a timed-out read cannot answer a later one. Of the report, only the vdev
+ID and the TSF are read.
+
+The QCN9074's WLAN.HK.2.13 answers in 0.3 to 1.2 ms once the vdev is up;
+asked during AP start, before the vdev is up, it does not answer. The
+IPQ5018's WLAN.HK.2.7 answers no TSF action at all (READ_VALUE,
+CAPTURE_REQ and QTIMER_CAPTURE_REQ alike time out), so only firmware of
+the 2.13 line is asked, as known by the top byte of its version, as for
+the other differences between the two lines; elsewhere, and for a vdev
+not up, get_tsf reports no TSF without asking.
+
+The firmware is asked only when mac80211 calls get_tsf (a user's
+request); nothing changes on the Beacon path.
+
+Assisted-by: LLM
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+ drivers/net/wireless/ath/ath11k/core.c |  1 +
+ drivers/net/wireless/ath/ath11k/core.h | 10 ++++
+ drivers/net/wireless/ath/ath11k/mac.c  | 46 ++++++++++++++++
+ drivers/net/wireless/ath/ath11k/wmi.c  | 76 ++++++++++++++++++++++++++
+ drivers/net/wireless/ath/ath11k/wmi.h  | 17 ++++++
+ 5 files changed, 150 insertions(+)
+
+diff --git a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/wireless/ath/ath11k/core.c
+index c0c079e..7057e02 100644
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -2565,6 +2565,7 @@ void ath11k_core_pre_reconfigure_recovery(struct ath11k_base *ab)
+ 		complete(&ar->vdev_delete_done);
+ 		complete(&ar->bss_survey_done);
+ 		complete(&ar->thermal.wmi_sync);
++		complete(&ar->tsf.done);
+ 
+ 		wake_up(&ar->dp.tx_empty_waitq);
+ 		idr_for_each(&ar->txmgmt_idr,
+diff --git a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/ath11k/core.h
+index b5ae995..71144c4 100644
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -70,6 +70,8 @@ extern unsigned int ath11k_frame_mode;
+ extern bool ath11k_ftm_mode;
+ 
+ #define ATH11K_SCAN_TIMEOUT_HZ (20 * HZ)
++/* A TSF read answers within a millisecond; a later answer is no use */
++#define ATH11K_TSF_READ_TIMEOUT_HZ (HZ / 10)
+ 
+ #define ATH11K_MON_TIMER_INTERVAL  10
+ #define ATH11K_RESET_TIMEOUT_HZ (20 * HZ)
+@@ -904,6 +906,14 @@ struct ath11k {
+ #endif
+ 	bool dfs_block_radar_events;
+ 	struct ath11k_thermal thermal;
++	/* A vdev TSF read: the vdev read (-1: none pending) and its TSF,
++	 * protected by data_lock.
++	 */
++	struct {
++		struct completion done;
++		int vdev_id;
++		u64 tsf;
++	} tsf;
+ 	u32 vdev_id_11d_scan;
+ 	struct completion completed_11d_scan;
+ 	enum ath11k_11d_state state_11d;
+diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
+index 9cd3daa..951b818 100644
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -4296,6 +4296,49 @@ err_fallback:
+ 	return 0;
+ }
+ 
++static u64 ath11k_mac_op_get_tsf(struct ieee80211_hw *hw,
++				 struct ieee80211_vif *vif)
++{
++	struct ath11k_vif *arvif = ath11k_vif_to_arvif(vif);
++	struct ath11k *ar = hw->priv;
++	u64 tsf = -1ULL;
++	int ret;
++
++	mutex_lock(&ar->conf_mutex);
++
++	/* Each AP vdev has its own TSF, the one its Beacon frames carry, which
++	 * the firmware reports once the vdev is up (not yet when mac80211 asks
++	 * at AP start). Only firmware of the WLAN.HK.2.13 line (the top byte
++	 * of fw_version: 0x2d) is known to report it; the IPQ5018's WLAN.HK.2.7
++	 * (0x27) answers no TSF action at all.
++	 */
++	if (ar->ab->qmi.target.fw_version >> 24 < 0x2d ||
++	    arvif->vdev_type != WMI_VDEV_TYPE_AP || !arvif->is_up)
++		goto out;
++
++	spin_lock_bh(&ar->data_lock);
++	reinit_completion(&ar->tsf.done);
++	ar->tsf.vdev_id = arvif->vdev_id;
++	spin_unlock_bh(&ar->data_lock);
++
++	ret = ath11k_wmi_vdev_tsf_read(ar, arvif->vdev_id);
++	if (!ret && !wait_for_completion_timeout(&ar->tsf.done,
++						 ATH11K_TSF_READ_TIMEOUT_HZ))
++		ath11k_warn(ar->ab, "vdev %u tsf read timed out\n",
++			    arvif->vdev_id);
++
++	/* The report clears vdev_id; a firmware restart completes without */
++	spin_lock_bh(&ar->data_lock);
++	if (!ret && ar->tsf.vdev_id < 0)
++		tsf = ar->tsf.tsf;
++	ar->tsf.vdev_id = -1;
++	spin_unlock_bh(&ar->data_lock);
++
++out:
++	mutex_unlock(&ar->conf_mutex);
++	return tsf;
++}
++
+ static int ath11k_mac_op_get_txpower(struct ieee80211_hw *hw,
+ 				     struct ieee80211_vif *vif,
+ 				     unsigned int link_id,
+@@ -11202,6 +11245,7 @@ static const struct ieee80211_ops ath11k_ops = {
+ 	.ipv6_addr_change = ath11k_mac_op_ipv6_changed,
+ #endif
+ 	.get_txpower                    = ath11k_mac_op_get_txpower,
++	.get_tsf			= ath11k_mac_op_get_tsf,
+ 
+ 	.set_sar_specs			= ath11k_mac_op_set_bios_sar_specs,
+ 	.remain_on_channel		= ath11k_mac_op_remain_on_channel,
+@@ -11925,6 +11969,8 @@ int ath11k_mac_allocate(struct ath11k_base *ab)
+ 		init_completion(&ar->scan.completed);
+ 		init_completion(&ar->scan.on_channel);
+ 		init_completion(&ar->thermal.wmi_sync);
++		init_completion(&ar->tsf.done);
++		ar->tsf.vdev_id = -1;
+ 
+ 		INIT_DELAYED_WORK(&ar->scan.timeout, ath11k_scan_timeout_work);
+ 		INIT_WORK(&ar->channel_update_work, ath11k_regd_update_chan_list_work);
+diff --git a/drivers/net/wireless/ath/ath11k/wmi.c b/drivers/net/wireless/ath/ath11k/wmi.c
+index 1544581..7663220 100644
+--- a/drivers/net/wireless/ath/ath11k/wmi.c
++++ b/drivers/net/wireless/ath/ath11k/wmi.c
+@@ -161,6 +161,8 @@ static const struct wmi_tlv_policy wmi_tlv_policies[] = {
+ 		.min_len = sizeof(struct wmi_p2p_noa_event) },
+ 	[WMI_TAG_WDS_ADDR_EVENT] = {
+ 		.min_len = sizeof(struct wmi_wds_addr_event) },
++	[WMI_TAG_VDEV_TSF_REPORT_EVENT] = {
++		.min_len = sizeof(struct wmi_vdev_tsf_report_event) },
+ };
+ 
+ #define PRIMAP(_hw_mode_) \
+@@ -1853,6 +1855,35 @@ int ath11k_wmi_send_pdev_temperature_cmd(struct ath11k *ar)
+ 	return ret;
+ }
+ 
++int ath11k_wmi_vdev_tsf_read(struct ath11k *ar, u32 vdev_id)
++{
++	struct ath11k_pdev_wmi *wmi = ar->wmi;
++	struct wmi_vdev_tsf_tstamp_action_cmd *cmd;
++	struct sk_buff *skb;
++	int ret;
++
++	skb = ath11k_wmi_alloc_skb(wmi->wmi_ab, sizeof(*cmd));
++	if (!skb)
++		return -ENOMEM;
++
++	cmd = (struct wmi_vdev_tsf_tstamp_action_cmd *)skb->data;
++	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_VDEV_TSF_TSTAMP_ACTION_CMD) |
++			  FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
++	cmd->vdev_id = vdev_id;
++	cmd->tsf_action = WMI_VDEV_TSF_TSTAMP_READ_VALUE;
++
++	ath11k_dbg(ar->ab, ATH11K_DBG_WMI, "cmd vdev tsf read vdev_id %u\n",
++		   vdev_id);
++
++	ret = ath11k_wmi_cmd_send(wmi, skb, WMI_VDEV_TSF_TSTAMP_ACTION_CMDID);
++	if (ret) {
++		ath11k_warn(ar->ab, "failed to send WMI_VDEV_TSF_TSTAMP_ACTION cmd\n");
++		dev_kfree_skb(skb);
++	}
++
++	return ret;
++}
++
+ int ath11k_wmi_send_bcn_offload_control_cmd(struct ath11k *ar,
+ 					    u32 vdev_id, u32 bcn_ctrl_op)
+ {
+@@ -8867,6 +8898,48 @@ exit:
+ 	kfree(tb);
+ }
+ 
++static void ath11k_wmi_vdev_tsf_report_event(struct ath11k_base *ab,
++					     struct sk_buff *skb)
++{
++	const struct wmi_vdev_tsf_report_event *ev;
++	struct ath11k *ar;
++	const void **tb;
++
++	tb = ath11k_wmi_tlv_parse_alloc(ab, skb, GFP_ATOMIC);
++	if (IS_ERR(tb)) {
++		ath11k_warn(ab, "failed to parse tlv: %ld\n", PTR_ERR(tb));
++		return;
++	}
++
++	ev = tb[WMI_TAG_VDEV_TSF_REPORT_EVENT];
++	if (!ev) {
++		ath11k_warn(ab, "failed to fetch vdev tsf report ev\n");
++		kfree(tb);
++		return;
++	}
++
++	ath11k_dbg(ab, ATH11K_DBG_WMI, "event vdev tsf report vdev_id %u tsf 0x%08x%08x\n",
++		   ev->vdev_id, ev->tsf_high, ev->tsf_low);
++
++	rcu_read_lock();
++	ar = ath11k_mac_get_ar_by_vdev_id(ab, ev->vdev_id);
++	if (ar) {
++		/* Only the report a reader waits for: one arriving after its
++		 * read timed out finds no read pending.
++		 */
++		spin_lock_bh(&ar->data_lock);
++		if (ar->tsf.vdev_id == ev->vdev_id) {
++			ar->tsf.tsf = ((u64)ev->tsf_high << 32) | ev->tsf_low;
++			ar->tsf.vdev_id = -1;
++			complete(&ar->tsf.done);
++		}
++		spin_unlock_bh(&ar->data_lock);
++	}
++	rcu_read_unlock();
++
++	kfree(tb);
++}
++
+ static void
+ ath11k_wmi_pdev_temperature_event(struct ath11k_base *ab,
+ 				  struct sk_buff *skb)
+@@ -9400,6 +9473,9 @@ static void ath11k_wmi_tlv_op_rx(struct ath11k_base *ab, struct sk_buff *skb)
+ 	case WMI_PDEV_TEMPERATURE_EVENTID:
+ 		ath11k_wmi_pdev_temperature_event(ab, skb);
+ 		break;
++	case WMI_VDEV_TSF_REPORT_EVENTID:
++		ath11k_wmi_vdev_tsf_report_event(ab, skb);
++		break;
+ 	case WMI_PDEV_DMA_RING_BUF_RELEASE_EVENTID:
+ 		ath11k_wmi_pdev_dma_ring_buf_release_event(ab, skb);
+ 		break;
+diff --git a/drivers/net/wireless/ath/ath11k/wmi.h b/drivers/net/wireless/ath/ath11k/wmi.h
+index 33d47e3..3b4b204 100644
+--- a/drivers/net/wireless/ath/ath11k/wmi.h
++++ b/drivers/net/wireless/ath/ath11k/wmi.h
+@@ -3661,6 +3661,22 @@ struct wmi_get_pdev_temperature_cmd {
+ 	u32 pdev_id;
+ } __packed;
+ 
++/* The vdev's current TSF, answered with WMI_VDEV_TSF_REPORT_EVENTID */
++#define WMI_VDEV_TSF_TSTAMP_READ_VALUE	3
++
++struct wmi_vdev_tsf_tstamp_action_cmd {
++	u32 tlv_header;
++	u32 vdev_id;
++	u32 tsf_action;
++} __packed;
++
++/* The leading fields of the report, the only ones read */
++struct wmi_vdev_tsf_report_event {
++	u32 vdev_id;
++	u32 tsf_low;
++	u32 tsf_high;
++} __packed;
++
+ struct wmi_ftm_seg_hdr {
+ 	u32 len;
+ 	u32 msgref;
+@@ -6720,6 +6736,7 @@ int ath11k_wmi_pdev_bss_chan_info_request(struct ath11k *ar,
+ int ath11k_wmi_send_stats_request_cmd(struct ath11k *ar,
+ 				      struct stats_request_params *param);
+ int ath11k_wmi_send_pdev_temperature_cmd(struct ath11k *ar);
++int ath11k_wmi_vdev_tsf_read(struct ath11k *ar, u32 vdev_id);
+ int ath11k_wmi_send_peer_flush_tids_cmd(struct ath11k *ar,
+ 					u8 peer_addr[ETH_ALEN],
+ 					struct peer_flush_params *param);

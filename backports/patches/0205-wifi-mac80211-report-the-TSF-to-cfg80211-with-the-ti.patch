@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 2 Dec 2026 04:00:33 +0200
+Subject: [PATCH] wifi: mac80211: report the TSF to cfg80211 with the time it
+ was read
+
+Implement cfg80211's get_tsf with the driver's get_tsf: take
+CLOCK_BOOTTIME just before and just after the driver call, which reads
+the TSF at some moment in between, and report the middle of the two as
+the time of the reading and half their distance as how far off that can
+be. That holds whatever the driver does to read the TSF, a register read
+or a firmware round trip, without asking it for a timestamp of its own.
+
+An MLD has a TSF per link, which get_tsf cannot name, so it is not
+supported there.
+
+Assisted-by: LLM
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+ net/mac80211/cfg.c | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/net/mac80211/cfg.c b/net/mac80211/cfg.c
+index 4516560..6eab988 100644
+--- a/net/mac80211/cfg.c
++++ b/net/mac80211/cfg.c
+@@ -5480,6 +5480,29 @@ out:
+ 	return ret;
+ }
+ 
++static int ieee80211_get_tsf(struct wiphy *wiphy, struct wireless_dev *wdev,
++			     struct cfg80211_tsf *tsf)
++{
++	struct ieee80211_sub_if_data *sdata = IEEE80211_WDEV_TO_SUB_IF(wdev);
++	struct ieee80211_local *local = wiphy_priv(wiphy);
++	u64 start, end;
++
++	/* An MLD has a TSF per link */
++	if (!local->ops->get_tsf || ieee80211_vif_is_mld(&sdata->vif))
++		return -EOPNOTSUPP;
++
++	start = ktime_get_boottime_ns();
++	tsf->tsf = drv_get_tsf(local, sdata);
++	end = ktime_get_boottime_ns();
++	if (tsf->tsf == -1ULL)
++		return -ENODATA;
++
++	/* The driver read the TSF at some moment of this interval */
++	tsf->boottime_ns = start + (end - start) / 2;
++	tsf->boottime_err_ns = min_t(u64, end - tsf->boottime_ns, U32_MAX);
++	return 0;
++}
++
+ static int
+ ieee80211_get_ftm_responder_stats(struct wiphy *wiphy,
+ 				  struct net_device *dev,
+@@ -6146,6 +6169,7 @@ const struct cfg80211_ops mac80211_config_ops = {
+ 	.set_multicast_to_unicast = ieee80211_set_multicast_to_unicast,
+ 	.tx_control_port = ieee80211_tx_control_port,
+ 	.get_txq_stats = ieee80211_get_txq_stats,
++	.get_tsf = ieee80211_get_tsf,
+ 	.get_ftm_responder_stats = ieee80211_get_ftm_responder_stats,
+ 	.start_pmsr = ieee80211_start_pmsr,
+ 	.abort_pmsr = ieee80211_abort_pmsr,

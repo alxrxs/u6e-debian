@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 2 Dec 2026 04:00:29 +0200
+Subject: [PATCH] wifi: nl80211: report an interface's TSF and when it was read
+
+User space has no way to read the TSF timer of an interface: mac80211
+shows it in debugfs only, and a TSF alone is of little use anyway, since
+it moves a microsecond per microsecond and the reader cannot tell when
+it was read. An AP that advertises the UTC time at which its TSF timer
+was 0 (the Time Advertisement element) needs both, as close together as
+it can get them.
+
+Add a get_tsf operation that reads the TSF together with the
+CLOCK_BOOTTIME at which it had that value and how far that time can be
+off, and report the three in a nested NL80211_ATTR_TSF in the reply to an
+NL80211_CMD_GET_INTERFACE request that carries NL80211_ATTR_TSF as a
+flag. Reading the TSF can mean a round trip to the device's firmware, so
+it is done on such a request only: a plain GET_INTERFACE and an interface
+dump do not touch the device. CLOCK_BOOTTIME is what the other timestamps
+nl80211 reports use; the reader maps it to the clock it needs with one
+pair of clock reads.
+
+The attribute is numbered after the four attributes later kernels have
+added since this one (NL80211_ATTR_STA_DUMP_LINK_STATS through
+NL80211_ATTR_CIP_CAPABILITIES), which are only reserved here, so that it
+means the same in this kernel as in user space built against a newer
+nl80211.h.
+
+Assisted-by: LLM
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+ include/net/cfg80211.h       | 17 +++++++++++++
+ include/uapi/linux/nl80211.h | 46 ++++++++++++++++++++++++++++++++++++
+ net/wireless/nl80211.c       | 45 +++++++++++++++++++++++++++++++----
+ net/wireless/rdev-ops.h      | 11 +++++++++
+ net/wireless/trace.h         |  5 ++++
+ 5 files changed, 119 insertions(+), 5 deletions(-)
+
+diff --git a/include/net/cfg80211.h b/include/net/cfg80211.h
+index 9ed5d34..77a861c 100644
+--- a/include/net/cfg80211.h
++++ b/include/net/cfg80211.h
+@@ -2165,6 +2165,18 @@ struct cfg80211_txq_stats {
+ 	u32 max_flows;
+ };
+ 
++/**
++ * struct cfg80211_tsf - the TSF timer of an interface and when it was read
++ * @tsf: the TSF timer, in microseconds
++ * @boottime_ns: the CLOCK_BOOTTIME at which the TSF timer had that value
++ * @boottime_err_ns: the most @boottime_ns can be off from that moment
++ */
++struct cfg80211_tsf {
++	u64 tsf;
++	u64 boottime_ns;
++	u32 boottime_err_ns;
++};
++
+ /**
+  * struct cfg80211_tid_stats - per-TID statistics
+  * @filled: bitmap of flags using the bits of &enum nl80211_tid_stats to
+@@ -5191,6 +5203,9 @@ struct mgmt_frame_regs {
+  * @get_txq_stats: Get TXQ stats for interface or phy. If wdev is %NULL, this
+  *      function should return phy stats, and interface stats otherwise.
+  *
++ * @get_tsf: Read the TSF timer of an interface, with the CLOCK_BOOTTIME of
++ *	the read. Called on a user's request only; it may wait for the device.
++ *
+  * @set_pmk: configure the PMK to be used for offloaded 802.1X 4-Way handshake.
+  *	If not deleted through @del_pmk the PMK remains valid until disconnect
+  *	upon which the driver should clear it.
+@@ -5578,6 +5593,8 @@ struct cfg80211_ops {
+ 	int	(*get_txq_stats)(struct wiphy *wiphy,
+ 				 struct wireless_dev *wdev,
+ 				 struct cfg80211_txq_stats *txqstats);
++	int	(*get_tsf)(struct wiphy *wiphy, struct wireless_dev *wdev,
++			   struct cfg80211_tsf *tsf);
+ 
+ 	int	(*set_pmk)(struct wiphy *wiphy, struct net_device *dev,
+ 			   const struct cfg80211_pmk_conf *conf);
+diff --git a/include/uapi/linux/nl80211.h b/include/uapi/linux/nl80211.h
+index 9998f6c..d572193 100644
+--- a/include/uapi/linux/nl80211.h
++++ b/include/uapi/linux/nl80211.h
+@@ -3165,6 +3165,19 @@ enum nl80211_commands {
+  * @NL80211_ATTR_NPCA_PRIMARY_FREQ: NPCA primary channel (u32)
+  * @NL80211_ATTR_NPCA_PUNCT_BITMAP: NPCA puncturing bitmap (u32)
+  *
++ * @NL80211_ATTR_STA_DUMP_LINK_STATS: reserved: defined by later kernels, not
++ *	implemented here
++ * @NL80211_ATTR_FRAME_NO_STA: reserved, as %NL80211_ATTR_STA_DUMP_LINK_STATS
++ * @NL80211_ATTR_ASSOC_CIP: reserved, as %NL80211_ATTR_STA_DUMP_LINK_STATS
++ * @NL80211_ATTR_CIP_CAPABILITIES: reserved, as
++ *	%NL80211_ATTR_STA_DUMP_LINK_STATS
++ *
++ * @NL80211_ATTR_TSF: The TSF timer of an interface and when it was read
++ *	(nested, see &enum nl80211_tsf_attrs), in the reply to a
++ *	%NL80211_CMD_GET_INTERFACE request that carries this attribute as a
++ *	flag. The driver reads the TSF for such a request only, never for a
++ *	dump; a driver that cannot read it fails the request.
++ *
+  * @NUM_NL80211_ATTR: total number of nl80211_attrs available
+  * @NL80211_ATTR_MAX: highest attribute number currently defined
+  * @__NL80211_ATTR_AFTER_LAST: internal use
+@@ -3763,6 +3776,15 @@ enum nl80211_attrs {
+ 	NL80211_ATTR_NPCA_PRIMARY_FREQ,
+ 	NL80211_ATTR_NPCA_PUNCT_BITMAP,
+ 
++	NL80211_ATTR_STA_DUMP_LINK_STATS,
++
++	NL80211_ATTR_FRAME_NO_STA,
++
++	NL80211_ATTR_ASSOC_CIP,
++	NL80211_ATTR_CIP_CAPABILITIES,
++
++	NL80211_ATTR_TSF,
++
+ 	/* add attributes here, update the policy in nl80211.c */
+ 
+ 	__NL80211_ATTR_AFTER_LAST,
+@@ -4405,6 +4427,30 @@ enum nl80211_txq_stats {
+ 	NL80211_TXQ_STATS_MAX = NUM_NL80211_TXQ_STATS - 1
+ };
+ 
++/**
++ * enum nl80211_tsf_attrs - the TSF timer of an interface and when it was read
++ * @__NL80211_TSF_INVALID: attribute number 0 is reserved
++ * @NL80211_TSF_VALUE: the TSF timer, in microseconds (u64)
++ * @NL80211_TSF_BOOTTIME: the CLOCK_BOOTTIME, in nanoseconds, at which the
++ *	TSF timer had that value (u64)
++ * @NL80211_TSF_BOOTTIME_ERROR: the most %NL80211_TSF_BOOTTIME can be off
++ *	from that moment, in nanoseconds (u32): the read took twice as long
++ * @NL80211_TSF_PAD: attribute used for padding for 64-bit alignment
++ * @NUM_NL80211_TSF_ATTRS: number of attributes here
++ * @NL80211_TSF_MAX: highest numbered attribute here
++ */
++enum nl80211_tsf_attrs {
++	__NL80211_TSF_INVALID,
++	NL80211_TSF_VALUE,
++	NL80211_TSF_BOOTTIME,
++	NL80211_TSF_BOOTTIME_ERROR,
++	NL80211_TSF_PAD,
++
++	/* keep last */
++	NUM_NL80211_TSF_ATTRS,
++	NL80211_TSF_MAX = NUM_NL80211_TSF_ATTRS - 1
++};
++
+ /**
+  * enum nl80211_mpath_flags - nl80211 mesh path flags
+  *
+diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
+index a7a36bd..4d601b1 100644
+--- a/net/wireless/nl80211.c
++++ b/net/wireless/nl80211.c
+@@ -1095,6 +1095,7 @@ static const struct nla_policy nl80211_policy[NUM_NL80211_ATTR] = {
+ 	[NL80211_ATTR_NPCA_PRIMARY_FREQ] = { .type = NLA_U32 },
+ 	[NL80211_ATTR_NPCA_PUNCT_BITMAP] =
+ 		NLA_POLICY_FULL_RANGE(NLA_U32, &nl80211_punct_bitmap_range),
++	[NL80211_ATTR_TSF] = { .type = NLA_FLAG },
+ };
+ 
+ /* policy for the key attributes */
+@@ -4651,10 +4652,27 @@ int nl80211_send_chandef(struct sk_buff *msg, const struct cfg80211_chan_def *ch
+ }
+ EXPORT_SYMBOL(nl80211_send_chandef);
+ 
++static int nl80211_put_tsf(struct sk_buff *msg, const struct cfg80211_tsf *tsf)
++{
++	struct nlattr *nest = nla_nest_start(msg, NL80211_ATTR_TSF);
++
++	if (!nest ||
++	    nla_put_u64_64bit(msg, NL80211_TSF_VALUE, tsf->tsf,
++			      NL80211_TSF_PAD) ||
++	    nla_put_u64_64bit(msg, NL80211_TSF_BOOTTIME, tsf->boottime_ns,
++			      NL80211_TSF_PAD) ||
++	    nla_put_u32(msg, NL80211_TSF_BOOTTIME_ERROR, tsf->boottime_err_ns))
++		return -EMSGSIZE;
++
++	nla_nest_end(msg, nest);
++	return 0;
++}
++
+ static int nl80211_send_iface(struct sk_buff *msg, u32 portid, u32 seq, int flags,
+ 			      struct cfg80211_registered_device *rdev,
+ 			      struct wireless_dev *wdev,
+-			      enum nl80211_commands cmd)
++			      enum nl80211_commands cmd,
++			      const struct cfg80211_tsf *tsf)
+ {
+ 	struct net_device *dev = wdev->netdev;
+ 	void *hdr;
+@@ -4782,6 +4800,9 @@ static int nl80211_send_iface(struct sk_buff *msg, u32 portid, u32 seq, int flag
+ 		nla_nest_end(msg, links);
+ 	}
+ 
++	if (tsf && nl80211_put_tsf(msg, tsf))
++		goto nla_put_failure;
++
+ 	genlmsg_end(msg, hdr);
+ 	return 0;
+ 
+@@ -4849,7 +4870,8 @@ static int nl80211_dump_interface(struct sk_buff *skb, struct netlink_callback *
+ 			if (nl80211_send_iface(skb, NETLINK_CB(cb->skb).portid,
+ 					       cb->nlh->nlmsg_seq, NLM_F_MULTI,
+ 					       rdev, wdev,
+-					       NL80211_CMD_NEW_INTERFACE) < 0)
++					       NL80211_CMD_NEW_INTERFACE,
++					       NULL) < 0)
+ 				goto out;
+ 
+ 			if_idx++;
+@@ -4874,13 +4896,25 @@ static int nl80211_get_interface(struct sk_buff *skb, struct genl_info *info)
+ 	struct sk_buff *msg;
+ 	struct cfg80211_registered_device *rdev = info->user_ptr[0];
+ 	struct wireless_dev *wdev = info->user_ptr[1];
++	struct cfg80211_tsf tsf, *tsfp = NULL;
++	int err;
++
++	if (info->attrs[NL80211_ATTR_TSF]) {
++		if (!rdev->ops->get_tsf)
++			return -EOPNOTSUPP;
++		err = rdev_get_tsf(rdev, wdev, &tsf);
++		if (err)
++			return err;
++		tsfp = &tsf;
++	}
+ 
+ 	msg = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+ 	if (!msg)
+ 		return -ENOMEM;
+ 
+ 	if (nl80211_send_iface(msg, info->snd_portid, info->snd_seq, 0,
+-			       rdev, wdev, NL80211_CMD_NEW_INTERFACE) < 0) {
++			       rdev, wdev, NL80211_CMD_NEW_INTERFACE,
++			       tsfp) < 0) {
+ 		nlmsg_free(msg);
+ 		return -ENOBUFS;
+ 	}
+@@ -5211,7 +5245,8 @@ static int _nl80211_new_interface(struct sk_buff *skb, struct genl_info *info)
+ 		wdev->radio_mask = radio_mask;
+ 
+ 	if (nl80211_send_iface(msg, info->snd_portid, info->snd_seq, 0,
+-			       rdev, wdev, NL80211_CMD_NEW_INTERFACE) < 0) {
++			       rdev, wdev, NL80211_CMD_NEW_INTERFACE,
++			       NULL) < 0) {
+ 		nlmsg_free(msg);
+ 		return -ENOBUFS;
+ 	}
+@@ -20482,7 +20517,7 @@ void nl80211_notify_iface(struct cfg80211_registered_device *rdev,
+ 	if (!msg)
+ 		return;
+ 
+-	if (nl80211_send_iface(msg, 0, 0, 0, rdev, wdev, cmd) < 0) {
++	if (nl80211_send_iface(msg, 0, 0, 0, rdev, wdev, cmd, NULL) < 0) {
+ 		nlmsg_free(msg);
+ 		return;
+ 	}
+diff --git a/net/wireless/rdev-ops.h b/net/wireless/rdev-ops.h
+index 306294c..c10c011 100644
+--- a/net/wireless/rdev-ops.h
++++ b/net/wireless/rdev-ops.h
+@@ -639,6 +639,17 @@ rdev_get_txq_stats(struct cfg80211_registered_device *rdev,
+ 	return ret;
+ }
+ 
++static inline int
++rdev_get_tsf(struct cfg80211_registered_device *rdev,
++	     struct wireless_dev *wdev, struct cfg80211_tsf *tsf)
++{
++	int ret;
++	trace_rdev_get_tsf(&rdev->wiphy, wdev);
++	ret = rdev->ops->get_tsf(&rdev->wiphy, wdev, tsf);
++	trace_rdev_return_int(&rdev->wiphy, ret);
++	return ret;
++}
++
+ static inline void rdev_rfkill_poll(struct cfg80211_registered_device *rdev)
+ {
+ 	trace_rdev_rfkill_poll(&rdev->wiphy);
+diff --git a/net/wireless/trace.h b/net/wireless/trace.h
+index 1ce9062..76be563 100644
+--- a/net/wireless/trace.h
++++ b/net/wireless/trace.h
+@@ -2906,6 +2906,11 @@ DEFINE_EVENT(wiphy_wdev_evt, rdev_get_txq_stats,
+ 	TP_ARGS(wiphy, wdev)
+ );
+ 
++DEFINE_EVENT(wiphy_wdev_evt, rdev_get_tsf,
++	TP_PROTO(struct wiphy *wiphy, struct wireless_dev *wdev),
++	TP_ARGS(wiphy, wdev)
++);
++
+ TRACE_EVENT(rdev_get_ftm_responder_stats,
+ 	TP_PROTO(struct wiphy *wiphy, struct net_device *netdev,
+ 		 struct cfg80211_ftm_responder_stats *ftm_stats),
