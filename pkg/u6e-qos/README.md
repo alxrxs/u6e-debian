@@ -7,20 +7,20 @@ The access point's Wi-Fi QoS Management helper. It applies the MSCS and SCS clas
 ## Commands
 
 ```text
-u6e-qos serve     # answer one request on the connection systemd passes as stdin
+u6e-qos serve     # answer hostapd's requests on the socket systemd passes, one connection at a time
 ```
 
 ## How it runs
 
-`u6e-qos.socket` listens on `/run/u6e-qos/sock` (`root:root`, 0600, `Accept=yes`, at most 4 connections); each connection starts one `u6e-qos@.service`. hostapd names the socket in `qos_mgmt_socket` (`boot/wifi-up.sh`), and the agent's configuration check allows no other.
+`u6e-qos.socket` listens on `/run/u6e-qos/sock` (`root:root`, 0600); hostapd's first request starts `u6e-qos.service`, which keeps running and answers every later one. It takes the connections one at a time, in the order they came (the kernel queues them in that order), and closes each once it has answered, so a request is applied only after every earlier one. A request takes it 50 to 80 ms on an access point (nft replacing the table, ECM's deceleration), well inside the 0.5 s hostapd has to answer a client; the helper stays running because starting one in its sandbox takes about 0.6 s. hostapd names the socket in `qos_mgmt_socket` (`boot/wifi-up.sh`), and the agent's configuration check allows no other.
 
 | Aspect | Value |
 |---|---|
 | Caller | root only (hostapd), checked on the connection |
 | User | root, `CapabilityBoundingSet=CAP_NET_ADMIN` only |
-| Writes | `/run/u6e-qos` (its lock and state), and ECM's `/proc/sys/net/ecm/defunct_by_mac` only |
+| Writes | `/run/u6e-qos` (its state), and ECM's `/proc/sys/net/ecm/defunct_by_mac` only |
 | Network | `IPAddressDeny=any`; `AF_UNIX` and `AF_NETLINK` only |
-| Runtime limit | 10 s; hostapd declines a request not answered within 0.8 s |
+| Lifetime | Started by the first request, restarted if it fails; hostapd waits up to 10 s for a connection to close |
 
 `nft` is run by argument vector, never through a shell. Every other sandbox setting is at its most restrictive; `ProcSubset=all` stays because ECM's deceleration file lives in `/proc/sys`.
 
@@ -49,7 +49,7 @@ Downlink frames are read as they come in from the uplink, on the VLAN's netdev (
 
 ## Protocol
 
-One request line per connection, then one answer line: `ok`, or `err <why>`. hostapd makes one connection at a time, the next once the last is answered, and keeps serving its clients meanwhile.
+One request line per connection, then one answer line: `ok`, or `err <why>`, and the helper closes the connection. hostapd makes one connection at a time, the next once the helper has closed the last, and keeps serving its clients meanwhile.
 
 | Request | What it does |
 |---|---|
@@ -73,14 +73,14 @@ What hostapd sends is checked before anything runs:
 | SCS classifiers per client | 32 (hostapd keeps 8 streams of up to 4) |
 | Clients | 512 |
 | Streams per MSCS set | 4096 |
-| Concurrent connections | 4 |
 
 ## Failure behaviour
 
 | Situation | What happens |
 |---|---|
 | A request fails a check, or nftables refuses the table | `err <why>`; the table and the state stay as they were, and hostapd declines the client's request |
-| The helper does not answer within 0.8 s | hostapd declines the request and keeps the client's classification as it was |
-| A client leaves or associates again | hostapd sends `del` |
+| ECM's deceleration fails | Reported; the request is applied and answered `ok`, and the client's offloaded connections follow the new rules once they end |
+| The helper has not answered `ok` 0.5 s after the client's request | hostapd declines the client's Add or Change (a Remove still ends the stream) and, once the helper has closed the connection, sends it the client's classification again, so the table matches what the client was told |
+| A client leaves or associates again | hostapd sends `del` once the helper is done with the line it has, whatever the helper may hold of the client |
 | hostapd restarts | Each BSS it starts sends `flush` |
 | The access point reboots | The table and the state are gone, as are the clients' associations |

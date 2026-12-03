@@ -5,23 +5,24 @@
 //!
 //!   u6e-qos serve
 //!
-//! `serve` answers one request line (`spec`) on the connection systemd
-//! passes as stdin, root's only (hostapd's): it records the station's
-//! classification in its state, replaces the table with every station's in
-//! one transaction, then decelerates the stations it changed, so ECM
-//! accelerates their connections again as the new rules mark them. It answers
-//! "ok", or "err <why>" with the table and the state as they were. The state
-//! lives in /run: a reboot clears it, and hostapd flushes each BSS it starts.
+//! `serve` answers hostapd on the socket systemd passes, root's only, one
+//! connection at a time in the order they arrive (the order hostapd made
+//! them), until stopped: on each, one request line (`spec`), for which it
+//! records the station's classification in its state, replaces the table
+//! with every station's in one transaction, then decelerates the stations it
+//! changed, so ECM accelerates their connections again as the new rules mark
+//! them. It answers "ok", or "err <why>" with the table and the state as
+//! they were, and closes the connection. The state lives in /run: a reboot
+//! clears it, and hostapd flushes each BSS it starts.
 
 mod render;
 mod spec;
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::time::Duration;
 use std::{env, process};
 
@@ -29,7 +30,7 @@ use u6e_proto::{ecm, local, mac, nft};
 
 use spec::{Request, Sta};
 
-/// The helper's directory: its lock and its state.
+/// The helper's directory: its state.
 const DIR: &str = "/run/u6e-qos";
 /// How long hostapd may take to send its request.
 const REQUEST_WAIT: Duration = Duration::from_secs(2);
@@ -42,25 +43,35 @@ fn main() {
         eprintln!("usage: u6e-qos serve");
         process::exit(2);
     }
-    if let Err(e) = serve(Path::new(DIR)) {
+    let served = local::listener().and_then(|l| serve(&l, Path::new(DIR), &mut System, 0));
+    if let Err(e) = served {
         eprintln!("u6e-qos: {e}");
         process::exit(1);
     }
 }
 
-fn serve(dir: &Path) -> io::Result<()> {
-    // SAFETY: systemd passes the accepted connection as stdin, which nothing
-    // else here uses.
-    let mut conn = unsafe { UnixStream::from_raw_fd(0) };
-    if local::peer_uid(&conn) != Some(0) {
+/// Answers the connections on `listener` one at a time, in the order the
+/// kernel queued them, those of user `uid` alone.
+fn serve<H: Host>(listener: &UnixListener, dir: &Path, h: &mut H, uid: u32) -> io::Result<()> {
+    for conn in listener.incoming() {
+        if let Err(e) = answer(h, dir, &conn?, uid) {
+            eprintln!("u6e-qos: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// Answers the one request on `conn`; the connection closes when it is
+/// dropped, which tells hostapd the helper is done with it.
+fn answer<H: Host>(h: &mut H, dir: &Path, conn: &UnixStream, uid: u32) -> io::Result<()> {
+    if local::peer_uid(conn) != Some(uid) {
         return Err(io::Error::other("a peer other than root"));
     }
     conn.set_read_timeout(Some(REQUEST_WAIT))?;
     let mut line = String::new();
-    BufReader::new((&conn).take(spec::MAX_LINE as u64 + 1)).read_line(&mut line)?;
-    let _lock = lock(dir)?;
+    BufReader::new(conn.take(spec::MAX_LINE as u64 + 1)).read_line(&mut line)?;
     let reply = match Request::parse(&line) {
-        Ok(req) => match handle(&mut System, dir, req) {
+        Ok(req) => match handle(h, dir, req) {
             Ok(()) => "ok\n".to_owned(),
             Err(why) => format!("err {why}\n"),
         },
@@ -69,7 +80,7 @@ fn serve(dir: &Path) -> io::Result<()> {
     if let Some(why) = reply.strip_prefix("err ") {
         eprint!("u6e-qos: {why}");
     }
-    conn.write_all(reply.as_bytes())
+    (&*conn).write_all(reply.as_bytes())
 }
 
 /// What the helper does to the AP, faked by the tests.
@@ -92,8 +103,10 @@ impl Host for System {
     }
 }
 
-/// Applies `req` with the helper's lock held: the table first, then the
-/// state, then the deceleration of the stations it changed.
+/// Applies `req`: the table first, then the state, then the deceleration of
+/// the stations it changed. A deceleration that fails is only reported: the
+/// classification is applied, and ECM's connections of the station follow it
+/// once they end.
 fn handle<H: Host>(h: &mut H, dir: &Path, req: Request) -> Result<(), String> {
     let path = dir.join("state");
     let mut stas = load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -128,7 +141,9 @@ fn handle<H: Host>(h: &mut H, dir: &Path, req: Request) -> Result<(), String> {
     h.nft(&nft::replace(render::TABLE, &render::body(&stas)))?;
     store(&path, &stas).map_err(|e| format!("{}: {e}", path.display()))?;
     for m in changed {
-        h.decelerate(m)?;
+        if let Err(e) = h.decelerate(m) {
+            eprintln!("u6e-qos: {e}");
+        }
     }
     Ok(())
 }
@@ -164,30 +179,18 @@ fn store(path: &Path, stas: &[Sta]) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-/// Holds the helper's lock until dropped: one request at a time.
-fn lock(dir: &Path) -> io::Result<File> {
-    let f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(PathBuf::from(dir).join("lock"))?;
-    // SAFETY: flock on a descriptor this function owns.
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(f)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::PathBuf;
 
     #[derive(Default)]
     struct Fake {
         scripts: Vec<String>,
         decelerated: Vec<[u8; 6]>,
         refuse: bool,
+        no_ecm: bool,
     }
 
     impl Host for Fake {
@@ -200,9 +203,17 @@ mod tests {
         }
 
         fn decelerate(&mut self, m: [u8; 6]) -> Result<(), String> {
+            if self.no_ecm {
+                return Err("defunct_by_mac: No such file or directory".into());
+            }
             self.decelerated.push(m);
             Ok(())
         }
+    }
+
+    /// This process's user: the owner of the directory it made.
+    fn uid(d: &Path) -> u32 {
+        fs::metadata(d).unwrap().uid()
     }
 
     const A: &str = "set wlan5-2 42 02:00:00:00:00:61 mscs=f0/7/1000/5f";
@@ -262,6 +273,65 @@ mod tests {
             "table netdev u6e-qos\ndelete table netdev u6e-qos\n"
         );
         assert_eq!(h.decelerated, [MA, MB, MA, MB]);
+    }
+
+    #[test]
+    fn connections_are_answered_one_at_a_time_in_the_order_they_came() {
+        let (mut h, d) = (Fake::default(), dir());
+        let listener = UnixListener::bind(d.join("sock")).unwrap();
+        let mut clients = Vec::new();
+        for line in [A, B, "del wlan5-2 02:00:00:00:00:61", "bogus"] {
+            let mut c = UnixStream::connect(d.join("sock")).unwrap();
+            writeln!(c, "{line}").unwrap();
+            c.shutdown(std::net::Shutdown::Write).unwrap();
+            clients.push(c);
+        }
+        // Once the four are answered, the next accept finds none.
+        listener.set_nonblocking(true).unwrap();
+        let end = serve(&listener, &d, &mut h, uid(&d)).unwrap_err();
+        assert_eq!(end.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(state(&d), format!("{B}\n"));
+        assert_eq!(h.decelerated, [MA, MB, MA]);
+        let replies: Vec<String> = clients
+            .iter_mut()
+            .map(|c| {
+                let mut r = String::new();
+                c.read_to_string(&mut r).unwrap();
+                r
+            })
+            .collect();
+        assert_eq!(
+            replies,
+            ["ok\n", "ok\n", "ok\n", "err an unknown request\n"]
+        );
+    }
+
+    #[test]
+    fn a_peer_of_another_user_gets_no_answer() {
+        let (mut h, d) = (Fake::default(), dir());
+        let (a, mut b) = UnixStream::pair().unwrap();
+        writeln!(b, "{A}").unwrap();
+        assert!(answer(&mut h, &d, &a, uid(&d).wrapping_add(1)).is_err());
+        drop(a);
+        // Closed unread: an end of file, or a reset.
+        let mut r = String::new();
+        let _ = b.read_to_string(&mut r);
+        assert_eq!(r, "");
+        assert_eq!(state(&d), "");
+    }
+
+    #[test]
+    fn a_failed_deceleration_still_applies_the_classification() {
+        let (mut h, d) = (
+            Fake {
+                no_ecm: true,
+                ..Fake::default()
+            },
+            dir(),
+        );
+        req(&mut h, &d, A).unwrap();
+        assert_eq!(state(&d), format!("{A}\n"));
+        assert_eq!(h.scripts.len(), 1);
     }
 
     #[test]

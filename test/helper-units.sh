@@ -1,8 +1,9 @@
 #!/bin/bash
-# Starts the image's u6e-shaper@, u6e-capture@ and u6e-qos@ units on this
+# Starts the image's u6e-shaper@, u6e-capture@ and u6e-qos units on this
 # host, their sandboxes exactly as prep-rootfs.sh writes them, and checks that
 # each one's commands ran: ExecStart (the helper's own complaint, as no agent
-# or hostapd talks to it) and, where the unit has one, ExecStopPost (its undo,
+# talks to it; u6e-qos's answer to a request it cannot parse, as hostapd's
+# would be answered) and, where the unit has one, ExecStopPost (its undo,
 # which must end 0). A sandbox systemd cannot set up fails them before they
 # run (226/NAMESPACE).
 #   sudo test/helper-units.sh
@@ -21,8 +22,9 @@ made=()
 cleanup() {
 	for h in shaper capture qos; do
 		systemctl stop "u6e-unit-test-$h.socket" 2> /dev/null
-		systemctl reset-failed "u6e-unit-test-$h@*" "u6e-unit-test-$h.socket" 2> /dev/null
-		rm -f "$units/u6e-unit-test-$h.socket" "$units/u6e-unit-test-$h@.service"
+		systemctl stop "u6e-unit-test-$h.service" 2> /dev/null
+		systemctl reset-failed "u6e-unit-test-$h@*" "u6e-unit-test-$h.service" "u6e-unit-test-$h.socket" 2> /dev/null
+		rm -f "$units/u6e-unit-test-$h.socket" "$units/u6e-unit-test-$h@.service" "$units/u6e-unit-test-$h.service"
 	done
 	systemctl daemon-reload
 	rm -rf -- "$bin" "${made[@]}"
@@ -50,15 +52,40 @@ else
 fi
 
 bad=0
+# shaper and capture: one instance per connection; qos: one service for all.
 for h in shaper capture qos; do
+	service=u6e-$h@.service
+	[ $h = qos ] && service=u6e-$h.service
 	unit "u6e-$h.socket" | sed -e "s#^SocketGroup=u6e-agent#SocketGroup=root#" > "$units/u6e-unit-test-$h.socket"
-	unit "u6e-$h@.service" | sed "${stand_in[@]}" -e "s#/usr/local/sbin/u6e-$h#$bin/u6e-$h#" > "$units/u6e-unit-test-$h@.service"
-	for f in "$units/u6e-unit-test-$h.socket" "$units/u6e-unit-test-$h@.service"; do
+	unit "$service" | sed "${stand_in[@]}" -e "s#/usr/local/sbin/u6e-$h#$bin/u6e-$h#" > "$units/u6e-unit-test-${service#u6e-}"
+	for f in "$units/u6e-unit-test-$h.socket" "$units/u6e-unit-test-${service#u6e-}"; do
 		[ -s "$f" ] || { echo "FAIL: prep-rootfs.sh writes no ${f##*/u6e-unit-test-}"; bad=1; }
 	done
 done
 systemctl daemon-reload
-for h in shaper capture qos; do
+
+# u6e-qos answers a request it cannot parse and keeps running for the next.
+if systemctl start u6e-unit-test-qos.socket; then
+	said=$(python3 -c 'import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(10)
+s.connect(sys.argv[1])
+s.sendall(b"bogus\n")
+s.shutdown(socket.SHUT_WR)
+print(s.makefile().read().strip())' "$(systemctl show -P Listen u6e-unit-test-qos.socket | cut -d' ' -f1)" 2>&1)
+	state=$(systemctl show -P ActiveState u6e-unit-test-qos.service)
+	if [ "$said" = "err an unknown request" ] && [ "$state" = active ]; then
+		echo "ok:   u6e-qos ExecStart runs in its sandbox and answered: $said"
+	else
+		echo "FAIL: u6e-qos answered \"$said\", $state ($(systemctl show -P Result u6e-unit-test-qos.service))"
+		bad=1
+	fi
+else
+	echo "FAIL: u6e-qos.socket does not start"
+	bad=1
+fi
+
+for h in shaper capture; do
 	systemctl start "u6e-unit-test-$h.socket" || { echo "FAIL: u6e-$h.socket does not start"; bad=1; continue; }
 	sock=$(systemctl show -P Listen "u6e-unit-test-$h.socket" | cut -d' ' -f1)
 	python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.close()' "$sock"

@@ -6,5 +6,4 @@ license = "GPL-2.0-only"
 publish = false
 
 [dependencies]
-libc = "0.2"
 u6e-proto = { path = "../u6e-proto", default-features = false }

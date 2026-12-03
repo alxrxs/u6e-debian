@@ -1089,7 +1089,6 @@ dependencies = [
 name = "u6e-qos"
 version = "1.0.0"
 dependencies = [
- "libc",
  "u6e-proto",
 ]
 

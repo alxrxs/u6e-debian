@@ -876,8 +876,10 @@ UNIT
 # rewrites matching downlink frames' DSCP to the one the radio maps to the UP
 # asked for, marking them so ECM (patch 905) has the NSS rewrite the rest of
 # each connection alike; the changed clients are decelerated. Socket-
-# activated, one helper per connection, on a socket only root (hostapd) may
-# open. It runs as root with CAP_NET_ADMIN (nft) alone and writes only its
+# activated on first use and then left running (starting one per request took
+# 0.6 s, more than the 0.5 s hostapd has to answer a client), on a socket only
+# root (hostapd) may open, it answers one connection at a time in the order
+# they came. It runs as root with CAP_NET_ADMIN (nft) alone and writes only its
 # run directory and ECM's deceleration file; every other sandbox setting is
 # at its most restrictive but where a comment says what it needs instead.
 install -m0755 target/aarch64-unknown-linux-musl/release/u6e-qos $RF/usr/local/sbin/
@@ -891,24 +893,18 @@ ListenStream=/run/u6e-qos/sock
 SocketUser=root
 SocketGroup=root
 SocketMode=0600
-Accept=yes
-MaxConnections=4
 
 [Install]
 WantedBy=sockets.target
 UNIT
 ln -sf /etc/systemd/system/u6e-qos.socket $RF/etc/systemd/system/sockets.target.wants/u6e-qos.socket
-cat > $RF/etc/systemd/system/u6e-qos@.service <<'UNIT'
+cat > $RF/etc/systemd/system/u6e-qos.service <<'UNIT'
 [Unit]
 Description=U6E Wi-Fi QoS Management helper: MSCS and SCS classification for hostapd
 
 [Service]
 ExecStart=/usr/local/sbin/u6e-qos serve
-StandardInput=socket
-StandardOutput=journal
-StandardError=journal
-# hostapd declines a request not answered within 0.8 s.
-RuntimeMaxSec=10s
+Restart=on-failure
 CapabilityBoundingSet=CAP_NET_ADMIN
 AmbientCapabilities=
 NoNewPrivileges=yes
