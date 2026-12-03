@@ -63,6 +63,8 @@ ath11k enables multipass on every access point vdev (the firmware's per-BSS obje
 
 A driver that advertises `NL80211_EXT_FEATURE_VLAN_OFFLOAD` keeps every station on the BSS interface and separates VLANs itself, so it must know each station's VLAN ID. mac80211 keeps the ID hostapd passes (`NL80211_ATTR_VLAN_ID`) when it adds or updates a station, and a new driver operation, `sta_set_vlan`, tells the driver when an uploaded station moves. (`backports/patches/0197`)
 
+The Layer 2 Update frame mac80211 sends when a station is authorized, which tells the wired network where the station now is, carries the station's VLAN tag, so it reaches the VLAN's 802.1Q interface and from there the VLAN's bridge and the uplink; untagged on the BSS interface, it reached no bridge, and the access point the station left never learned that it had roamed. (`backports/patches/0208`)
+
 ### 4. mac80211 sends a VLAN's frames only to that VLAN's stations
 
 A unicast frame sent on one interface is matched only against stations of that interface, except control-port (EAPOL) frames, which may be sent for VLAN stations directly on the BSS interface. This is an upstream mac80211 fix; in this tree the 802.3 path sends EAPOL through the offload itself, so there the lookup matches any station of the BSS for EAPOL only. (`backports/patches/0200`)
@@ -109,6 +111,7 @@ Since no BSS interface is in a bridge, fast roaming needs one more setting: host
 | `backports/patches/0199-wifi-ath11k-have-the-radio-pad-a-VLAN-station-s-fram.patch` | The radio pads VLAN stations' frames |
 | `backports/patches/0200-wifi-mac80211-prevent-AP-VLAN-tx-from-other-interfac.patch` | mac80211 sends a VLAN's frames only to its stations (upstream fix) |
 | `backports/patches/0201-wifi-ath11k-authorize-an-open-BSS-s-stations-in-the-.patch` | ath11k authorizes an open BSS's stations in the NSS, which install no key |
+| `backports/patches/0208-wifi-mac80211-send-an-offloaded-VLAN-station-s-Layer.patch` | mac80211 sends a station's Layer 2 Update frame on its VLAN |
 | `pkg/hostapd/vlan-offload-8021q.patch` | 802.1Q interfaces, binding by VLAN ID, per-VLAN group keys, no unicast flooding, static FDB entries |
 | `pkg/hostapd/default-vlanid.patch` | `default_vlanid`: the VLAN of a station that gets none from RADIUS or a password |
 | `boot/wifi-up.sh` | VLAN files, `sae` VLAN passwords, `owe` default VLANs, `dynamic_vlan`, no multicast-to-unicast, hairpin |

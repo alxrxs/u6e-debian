@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Thu, 3 Dec 2026 14:21:56 +0200
+Subject: [PATCH] wifi: mac80211: send an offloaded VLAN station's Layer 2
+ Update on its VLAN
+
+When a station becomes authorized, mac80211 has cfg80211 inject a Layer
+2 Update frame with the station's address as the source into its netdev,
+so that the bridge it is a port of, and the switches behind it, learn
+where the station now is. With VLAN offload the station stays on the BSS
+netdev and its VLAN's netdev is an 802.1Q device on top of it, bridged;
+the untagged frame reached no VLAN netdev and so no bridge, and another
+AP of the ESS never learned that the station had left it.
+
+Give cfg80211_send_layer2_update() the station's VLAN and inject the
+frame with that VLAN tag, which 802.1Q receive hands to the VLAN's
+netdev. Do it for a station on the BSS netdev only (an AP_VLAN netdev is
+the VLAN's netdev itself), and also when an authorized station moves to
+another VLAN, as mac80211 does for a move to another AP_VLAN netdev.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+ include/net/cfg80211.h  |  5 ++++-
+ net/mac80211/cfg.c      |  6 ++++--
+ net/mac80211/sta_info.c | 15 +++++++++++++--
+ net/mac80211/sta_info.h |  1 +
+ net/wireless/util.c     |  6 +++++-
+ 5 files changed, 27 insertions(+), 6 deletions(-)
+
+diff --git a/include/net/cfg80211.h b/include/net/cfg80211.h
+index 77a861c..025fa8a 100644
+--- a/include/net/cfg80211.h
++++ b/include/net/cfg80211.h
+@@ -8047,11 +8047,14 @@ ssize_t cfg80211_defragment_element(const struct element *elem, const u8 *ies,
+  *
+  * @dev: network device
+  * @addr: STA MAC address
++ * @vlan_id: the STA's VLAN when the driver offloads VLANs and @dev is the BSS
++ *	netdev (%NL80211_EXT_FEATURE_VLAN_OFFLOAD), else 0
+  *
+  * Wireless drivers can use this function to update forwarding tables in bridge
+  * devices upon STA association.
+  */
+-void cfg80211_send_layer2_update(struct net_device *dev, const u8 *addr);
++void cfg80211_send_layer2_update(struct net_device *dev, const u8 *addr,
++				 u16 vlan_id);
+ 
+ /**
+  * DOC: Regulatory enforcement infrastructure
+diff --git a/net/mac80211/cfg.c b/net/mac80211/cfg.c
+index 6eab988..9fc4b72 100644
+--- a/net/mac80211/cfg.c
++++ b/net/mac80211/cfg.c
+@@ -2653,6 +2653,9 @@ static int ieee80211_sta_set_vlan_id(struct ieee80211_local *local,
+ 	}
+ 
+ 	sta->sta.vlan_id = vlan_id;
++	/* as for a station moved to another AP_VLAN netdev */
++	if (test_sta_flag(sta, WLAN_STA_AUTHORIZED))
++		ieee80211_sta_send_layer2_update(sta);
+ 	return 0;
+ }
+ 
+@@ -2897,8 +2900,7 @@ static int ieee80211_change_station(struct wiphy *wiphy,
+ 
+ 		if (test_sta_flag(sta, WLAN_STA_AUTHORIZED)) {
+ 			ieee80211_vif_inc_num_mcast(sta->sdata);
+-			cfg80211_send_layer2_update(sta->sdata->dev,
+-						    sta->sta.addr);
++			ieee80211_sta_send_layer2_update(sta);
+ 		}
+ 	}
+ 
+diff --git a/net/mac80211/sta_info.c b/net/mac80211/sta_info.c
+index d5c9cef..15e8605 100644
+--- a/net/mac80211/sta_info.c
++++ b/net/mac80211/sta_info.c
+@@ -1408,6 +1408,18 @@ static int __must_check __sta_info_destroy_part1(struct sta_info *sta)
+ 	return 0;
+ }
+ 
++/* With VLAN offload a station stays on the BSS netdev, whose VLAN netdevs are
++ * 802.1Q devices on top: the frame carries the station's VLAN tag to reach its
++ * VLAN's netdev. An AP_VLAN netdev is the VLAN's netdev itself.
++ */
++void ieee80211_sta_send_layer2_update(struct sta_info *sta)
++{
++	u16 vlan_id = sta->sdata->vif.type == NL80211_IFTYPE_AP ?
++		      sta->sta.vlan_id : 0;
++
++	cfg80211_send_layer2_update(sta->sdata->dev, sta->sta.addr, vlan_id);
++}
++
+ static int _sta_info_move_state(struct sta_info *sta,
+ 				enum ieee80211_sta_state new_state,
+ 				bool recalc)
+@@ -1528,8 +1540,7 @@ static int _sta_info_move_state(struct sta_info *sta,
+ 		}
+ 		if (sta->sdata->vif.type == NL80211_IFTYPE_AP_VLAN ||
+ 		    sta->sdata->vif.type == NL80211_IFTYPE_AP)
+-			cfg80211_send_layer2_update(sta->sdata->dev,
+-						    sta->sta.addr);
++			ieee80211_sta_send_layer2_update(sta);
+ 		break;
+ 	default:
+ 		break;
+diff --git a/net/mac80211/sta_info.h b/net/mac80211/sta_info.h
+index 8e285d7..bf0a715 100644
+--- a/net/mac80211/sta_info.h
++++ b/net/mac80211/sta_info.h
+@@ -849,6 +849,7 @@ static inline int test_and_set_sta_flag(struct sta_info *sta,
+ 
+ int sta_info_move_state(struct sta_info *sta,
+ 			enum ieee80211_sta_state new_state);
++void ieee80211_sta_send_layer2_update(struct sta_info *sta);
+ 
+ static inline void sta_info_pre_move_state(struct sta_info *sta,
+ 					   enum ieee80211_sta_state new_state)
+diff --git a/net/wireless/util.c b/net/wireless/util.c
+index 142b2a9..1712e24 100644
+--- a/net/wireless/util.c
++++ b/net/wireless/util.c
+@@ -2798,7 +2798,8 @@ struct iapp_layer2_update {
+ 	u8 xid_info[3];
+ } __packed;
+ 
+-void cfg80211_send_layer2_update(struct net_device *dev, const u8 *addr)
++void cfg80211_send_layer2_update(struct net_device *dev, const u8 *addr,
++				 u16 vlan_id)
+ {
+ 	struct iapp_layer2_update *msg;
+ 	struct sk_buff *skb;
+@@ -2827,6 +2828,9 @@ void cfg80211_send_layer2_update(struct net_device *dev, const u8 *addr)
+ 
+ 	skb->dev = dev;
+ 	skb->protocol = eth_type_trans(skb, dev);
++	/* received with the VLAN tag, so that it reaches the VLAN's netdev */
++	if (vlan_id)
++		__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), vlan_id);
+ 	memset(skb->cb, 0, sizeof(skb->cb));
+ 	netif_rx(skb);
+ }
