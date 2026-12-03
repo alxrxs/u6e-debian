@@ -1,4 +1,4 @@
-From 3c6d7c6c6a4ef960fac06de83a344f8a35b979dc Mon Sep 17 00:00:00 2001
+From b62a26cac06dd637a35af6aebce5341ff0a2b97b Mon Sep 17 00:00:00 2001
 From: Andrei-Alexandru Bleortu <me@andrei-z.com>
 Date: Tue, 27 Oct 2026 21:51:46 +0200
 Subject: [PATCH] AP: Remove a STA that associated with another AP of the ESS
@@ -19,29 +19,41 @@ partner's stale association on the old AP.
 The new AP's kernel sends a Layer 2 Update frame for each association
 (cfg80211_send_layer2_update()), so that bridges and switches learn
 where the STA is; the old AP receives it from the distribution system.
-Add prune_roamed_sta: on a Layer 2 Update frame received on a wired
-bridge port for one of its associated STAs, the AP removes the STA
-unless it receives a frame from it in the two seconds after the next
-one, which a STA that left does not send and one still here does. A
-forged frame therefore cannot remove an active STA; an idle one
-reassociates when it next transmits. The first second is left out: a
-driver whose data path is offloaded (ath11k with NSS) reports received
-frames in batches, so the frames a STA sent just before it left were
-counted only after the frame arrived, and such a STA was kept, for good
-when it then kept acknowledging some frames (about 20 a day per AP). The
-STA is not sent a Deauthentication frame.
+Add prune_roamed_sta: on a Layer 2 Update frame received on a wired port
+of the bridge the STA's interface is in (a port that is neither a
+wireless interface nor a device on one, such as the 802.1Q interface of
+a VLAN on a BSS interface with VLAN offload), for one of its STAs,
+the AP removes the STA unless it receives a frame from it in the two
+seconds after the next one, which a STA that left does not send and one
+still here does. A forged frame therefore cannot remove an active STA;
+an idle one reassociates when it next transmits. The first second is
+left out: a driver whose data path is offloaded (ath11k with NSS)
+reports received frames in batches, so the frames a STA sent just before
+it left were counted only after the frame arrived, and such a STA was
+kept, for good when it then kept acknowledging some frames (about 20 a
+day per AP). The STA is not sent a Deauthentication frame.
 
 The frame is read on an ETH_P_ALL packet socket that ignores outgoing
 frames, with a filter that passes only the Layer 2 Update frame: a
 socket for one protocol gets a frame received on a bridge port only as
 received on the bridge, once the bridge has consumed it on the port.
 
-Tested with mac80211_hwsim: two APs on different channels whose bridges
-are joined by a veth pair and a STA roaming between them. The old AP
-removes the STA two seconds after it roams and keeps it with the option
-off; the new AP ignores its own frame; a forged frame for an active STA
-is refused, and one for an idle STA removes it until it reassociates.
+The option is an unknown configuration item in a build without
+CONFIG_ROAM_PRUNE. The new hwsim test ap_roam_prune sends the frame on a
+veth port of the BSS's bridge: an active STA is kept; a frame on a port
+of another bridge, or one the STA sends through a VLAN device of the BSS
+interface, changes nothing; and an idle STA is removed. The STA's IPv6
+is off for the test: its Router Solicitations, retried with backoff
+while no router answers, would otherwise make an idle STA active.
 
+Also tested with mac80211_hwsim by hand: two APs on different channels
+whose bridges are joined by a veth pair and a STA roaming between them.
+The old AP removes the STA two seconds after it roams and keeps it with
+the option off; the new AP ignores its own frame; a forged frame for an
+active STA is refused, and one for an idle STA removes it until it
+reassociates.
+
+Assisted-by: Claude:claude-opus-5-5
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 ---
  hostapd/Makefile                   |   5 +
@@ -49,15 +61,15 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  hostapd/defconfig                  |   4 +
  hostapd/hostapd.conf               |  11 ++
  src/ap/ap_config.h                 |   1 +
- src/ap/hostapd.c                   |   9 ++
+ src/ap/hostapd.c                   |   9 +
  src/ap/hostapd.h                   |   1 +
- src/ap/roam_prune.c                | 251 +++++++++++++++++++++++++++++
+ src/ap/roam_prune.c                | 279 +++++++++++++++++++++++++++++
  src/ap/roam_prune.h                |  35 ++++
  src/ap/sta_info.c                  |   2 +
  src/ap/sta_info.h                  |   1 +
  tests/hwsim/example-hostapd.config |   1 +
- tests/hwsim/test_ap_roam_prune.py  |  87 ++++++++++
- 13 files changed, 412 insertions(+)
+ tests/hwsim/test_ap_roam_prune.py  | 110 ++++++++++++
+ 13 files changed, 463 insertions(+)
  create mode 100644 src/ap/roam_prune.c
  create mode 100644 src/ap/roam_prune.h
  create mode 100644 tests/hwsim/test_ap_roam_prune.py
@@ -197,10 +209,10 @@ index 7e67ac7ac..d9284b0f9 100644
  
 diff --git a/src/ap/roam_prune.c b/src/ap/roam_prune.c
 new file mode 100644
-index 000000000..d36d09393
+index 000000000..ba787aa56
 --- /dev/null
 +++ b/src/ap/roam_prune.c
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,279 @@
 +/*
 + * Removal of STAs that reassociated to another AP of the ESS
 + *
@@ -228,6 +240,7 @@ index 000000000..d36d09393
 + */
 +
 +#include "utils/includes.h"
++#include <dirent.h>
 +#include <sys/socket.h>
 +#include <net/if.h>
 +#include <linux/if_packet.h>
@@ -284,17 +297,44 @@ index 000000000..d36d09393
 +}
 +
 +
-+/* Whether netdev ifname is a port, but not a wireless interface, of the bridge
-+ * the STA's interface is in: a frame received on it comes from the STA's
-+ * distribution system. */
-+static bool from_ds_port(struct hostapd_data *hapd, struct sta_info *sta,
-+			 const char *ifname)
++/* Whether netdev ifname is a wireless interface, or a device on one (the
++ * 802.1Q interface of a VLAN on a BSS interface with VLAN offload): what it
++ * receives comes from the wireless medium */
++static bool wireless_port(const char *ifname)
 +{
-+	char path[128], br[IF_NAMESIZE], sta_br[IF_NAMESIZE];
-+	const char *sta_ifname = NULL;
++	char path[128];
++	struct dirent *e;
++	DIR *dir;
++	bool res = false;
 +
 +	os_snprintf(path, sizeof(path), "/sys/class/net/%s/phy80211", ifname);
 +	if (access(path, F_OK) == 0)
++		return true;
++	os_snprintf(path, sizeof(path), "/sys/class/net/%s", ifname);
++	dir = opendir(path);
++	if (!dir)
++		return false;
++	while (!res && (e = readdir(dir))) {
++		if (os_strncmp(e->d_name, "lower_", 6) != 0)
++			continue;
++		os_snprintf(path, sizeof(path), "/sys/class/net/%s/phy80211",
++			    e->d_name + 6);
++		res = access(path, F_OK) == 0;
++	}
++	closedir(dir);
++	return res;
++}
++
++
++/* Whether netdev ifname is a wired port of the bridge the STA's interface is
++ * in: a frame received on it comes from the STA's distribution system. */
++static bool from_ds_port(struct hostapd_data *hapd, struct sta_info *sta,
++			 const char *ifname)
++{
++	char br[IF_NAMESIZE], sta_br[IF_NAMESIZE];
++	const char *sta_ifname = NULL;
++
++	if (wireless_port(ifname))
 +		return false;
 +	if (sta->vlan_id > 0)
 +		sta_ifname = hostapd_get_vlan_id_ifname(hapd->conf->vlan,
@@ -536,10 +576,10 @@ index 92338aae0..5709f8076 100644
 +CONFIG_ROAM_PRUNE=y
 diff --git a/tests/hwsim/test_ap_roam_prune.py b/tests/hwsim/test_ap_roam_prune.py
 new file mode 100644
-index 000000000..8870657b4
+index 000000000..8f8b00cac
 --- /dev/null
 +++ b/tests/hwsim/test_ap_roam_prune.py
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,110 @@
 +# Test cases for removing a STA that associated with another AP of the ESS
 +#
 +# This software may be distributed under the terms of the BSD license.
@@ -558,13 +598,16 @@ index 000000000..8870657b4
 +    return bytes.fromhex("ffffffffffff" + sta.replace(':', '') +
 +                         "0006" + "0001af810100")
 +
-+def send_from_ds(ifname, sta):
++def send_frame(ifname, frame):
 +    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
 +    try:
 +        s.bind((ifname, 0))
-+        s.send(l2_update(sta))
++        s.send(frame)
 +    finally:
 +        s.close()
++
++def send_from_ds(ifname, sta):
++    send_frame(ifname, l2_update(sta))
 +
 +def add_ds_port(br, name):
 +    """A wired port of bridge br, <name>0, whose far end is <name>1"""
@@ -574,6 +617,9 @@ index 000000000..8870657b4
 +    subprocess.check_call(["ip", "link", "set", "dev", name + "1", "up"])
 +    subprocess.check_call(["brctl", "addif", br, name + "0"])
 +
++# The STA's own IPv6 frames (Router Solicitations, retried with backoff for
++# as long as no router answers) would keep an idle STA from being idle
++@disable_ipv6
 +def test_ap_roam_prune(dev, apdev):
 +    """prune_roamed_sta and a Layer 2 Update frame from the DS"""
 +    br = "ap-br0"
@@ -612,6 +658,23 @@ index 000000000..8870657b4
 +        if ev is not None:
 +            raise Exception("An active STA was removed")
 +
++        # A frame from the wireless side is not from the DS, even when it
++        # reaches the bridge on a VLAN device of the BSS interface (as with
++        # VLAN offload): the STA sends one with VLAN tag 42
++        ifname = apdev[0]['ifname']
++        subprocess.check_call(["ip", "link", "add", "link", ifname, "name",
++                               ifname + ".42", "type", "vlan", "id", "42"])
++        subprocess.check_call(["ip", "link", "set", "dev", ifname + ".42",
++                               "up"])
++        subprocess.check_call(["brctl", "addif", br, ifname + ".42"])
++        time.sleep(2)
++        frame = l2_update(sta)
++        send_frame(dev[0].ifname, frame[0:12] + bytes.fromhex("8100002a") +
++                   frame[12:])
++        ev = hapd.wait_event(["AP-STA-DISCONNECTED"], timeout=5)
++        if ev is not None:
++            raise Exception("STA removed on a frame from the wireless side")
++
 +        # An idle STA is removed
 +        time.sleep(2)
 +        send_from_ds("vprune1", sta)
@@ -619,7 +682,7 @@ index 000000000..8870657b4
 +        if ev is None:
 +            raise Exception("The STA was not removed")
 +    finally:
-+        for ifname in ["vprune0", "vother0"]:
++        for ifname in ["vprune0", "vother0", apdev[0]['ifname'] + ".42"]:
 +            subprocess.call(["ip", "link", "del", ifname],
 +                            stderr=open('/dev/null', 'w'))
 +        for b in ['ap-br1', br]:

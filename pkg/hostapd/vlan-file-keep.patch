@@ -1,0 +1,208 @@
+From 9904b3706be9088cd8745968c874570f71654997 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Thu, 3 Dec 2026 10:53:10 +0200
+Subject: [PATCH] VLAN: Keep the vlan_file VLANs over DISABLE and ENABLE
+
+With CONFIG_FULL_DYNAMIC_VLAN, vlan_deinit() took each VLAN down with
+vlan_dellink(), which also frees its entry in the BSS configuration, so
+the entries read from vlan_file were gone after a DISABLE. The ENABLE
+that followed does not read the configuration again: vlan_init() found
+the list empty and added the wildcard entry, and a STA's VLAN became a
+dynamic one, its interface named after the wildcard (<iface>.<VLAN ID>)
+in a bridge of its own (brvlan<VLAN ID>), instead of the interface and
+bridge vlan_file names. Seen with the BSSs of a radio disabled and
+enabled through the control interface: the STAs of a VLAN were no
+longer in its bridge, and DHCP failed.
+
+Take a VLAN of vlan_file down as vlan_dellink() does (its bridge ports,
+the bridges hostapd created, its interface), but keep its entry, which
+the next vlan_init() sets up again. A dynamic VLAN is still removed.
+
+The new hwsim test ap_vlan_file_disable_enable checks that a VLAN of
+vlan_file has its interface in its bridge again after DISABLE and
+ENABLE.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
+---
+ src/ap/vlan_full.c          | 72 +++++++++++++++++++++----------------
+ src/ap/vlan_init.c          |  8 +++--
+ src/ap/vlan_util.h          |  1 +
+ tests/hwsim/test_ap_vlan.py | 28 +++++++++++++++
+ 4 files changed, 77 insertions(+), 32 deletions(-)
+
+diff --git a/src/ap/vlan_full.c b/src/ap/vlan_full.c
+index ea4a81887..ed3d490f4 100644
+--- a/src/ap/vlan_full.c
++++ b/src/ap/vlan_full.c
+@@ -618,35 +618,10 @@ static void vlan_put_bridge(const char *br_name, struct hostapd_data *hapd,
+ }
+ 
+ 
+-void vlan_dellink(const char *ifname, struct hostapd_data *hapd)
++/* Removes what vlan_newlink() set up for a VLAN and its interface; the VLAN
++ * itself stays, to be set up again by the next vlan_newlink() */
++void vlan_unconfigure(struct hostapd_data *hapd, struct hostapd_vlan *vlan)
+ {
+-	struct hostapd_vlan *first, *prev, *vlan;
+-	struct hostapd_data *vlan_bss = hapd;
+-
+-	wpa_printf(MSG_DEBUG, "VLAN: vlan_dellink(%s)", ifname);
+-
+-#ifdef CONFIG_IEEE80211BE
+-	if (hapd->conf->mld_ap) {
+-		vlan_bss = hostapd_mld_get_first_bss(hapd);
+-		if (!vlan_bss)
+-			vlan_bss = hapd;
+-	}
+-#endif /* CONFIG_IEEE80211BE */
+-
+-	vlan = vlan_bss->conf->vlan;
+-	first = prev = vlan;
+-
+-	while (vlan) {
+-		if (os_strcmp(ifname, vlan->ifname) != 0) {
+-			prev = vlan;
+-			vlan = vlan->next;
+-			continue;
+-		}
+-		break;
+-	}
+-	if (!vlan)
+-		return;
+-
+ 	if (vlan->configured) {
+ 		int notempty = vlan->vlan_desc.notempty;
+ 		int untagged = vlan->vlan_desc.untagged;
+@@ -661,7 +636,8 @@ void vlan_dellink(const char *ifname, struct hostapd_data *hapd)
+ 				continue;
+ 			vlan_bridge_name(br_name, hapd, vlan, tagged[i]);
+ 			vlan_dellink_tagged(DYNAMIC_VLAN_NAMING_WITH_DEVICE,
+-					    ifname, br_name, tagged[i], hapd);
++					    vlan->ifname, br_name, tagged[i],
++					    hapd);
+ 			vlan_put_bridge(br_name, hapd, tagged[i]);
+ 		}
+ 
+@@ -669,7 +645,7 @@ void vlan_dellink(const char *ifname, struct hostapd_data *hapd)
+ 			/* Non-VLAN STA */
+ 			if (hapd->conf->bridge[0] &&
+ 			    (vlan->clean & DVLAN_CLEAN_WLAN_PORT))
+-				br_delif(hapd->conf->bridge, ifname);
++				br_delif(hapd->conf->bridge, vlan->ifname);
+ 		} else if (untagged > 0 && untagged <= MAX_VLAN_ID) {
+ 			vlan_bridge_name(br_name, hapd, vlan, untagged);
+ 
+@@ -689,6 +665,42 @@ void vlan_dellink(const char *ifname, struct hostapd_data *hapd)
+ 			   "VLAN: Could not remove VLAN iface: %s: %s",
+ 			   vlan->ifname, strerror(errno));
+ 
++	vlan->configured = 0;
++	vlan->clean = 0;
++}
++
++
++void vlan_dellink(const char *ifname, struct hostapd_data *hapd)
++{
++	struct hostapd_vlan *first, *prev, *vlan;
++	struct hostapd_data *vlan_bss = hapd;
++
++	wpa_printf(MSG_DEBUG, "VLAN: vlan_dellink(%s)", ifname);
++
++#ifdef CONFIG_IEEE80211BE
++	if (hapd->conf->mld_ap) {
++		vlan_bss = hostapd_mld_get_first_bss(hapd);
++		if (!vlan_bss)
++			vlan_bss = hapd;
++	}
++#endif /* CONFIG_IEEE80211BE */
++
++	vlan = vlan_bss->conf->vlan;
++	first = prev = vlan;
++
++	while (vlan) {
++		if (os_strcmp(ifname, vlan->ifname) != 0) {
++			prev = vlan;
++			vlan = vlan->next;
++			continue;
++		}
++		break;
++	}
++	if (!vlan)
++		return;
++
++	vlan_unconfigure(hapd, vlan);
++
+ 	if (vlan == first)
+ 		hapd->conf->vlan = vlan->next;
+ 	else
+diff --git a/src/ap/vlan_init.c b/src/ap/vlan_init.c
+index 9465b2002..c9d36813c 100644
+--- a/src/ap/vlan_init.c
++++ b/src/ap/vlan_init.c
+@@ -151,9 +151,13 @@ static void vlan_dynamic_remove(struct hostapd_data *hapd,
+ 		next = vlan->next;
+ 
+ #ifdef CONFIG_FULL_DYNAMIC_VLAN
+-		/* vlan_dellink() takes care of cleanup and interface removal */
+-		if (vlan->vlan_id != VLAN_ID_WILDCARD)
++		/* vlan_dellink() takes care of cleanup and interface removal.
++		 * A VLAN of vlan_file is only taken down: the next start (after
++		 * DISABLE, say) sets it up again. */
++		if (vlan->vlan_id != VLAN_ID_WILDCARD && vlan->dynamic_vlan)
+ 			vlan_dellink(vlan->ifname, hapd);
++		else if (vlan->vlan_id != VLAN_ID_WILDCARD)
++			vlan_unconfigure(hapd, vlan);
+ #else /* CONFIG_FULL_DYNAMIC_VLAN */
+ 		if (vlan->vlan_id != VLAN_ID_WILDCARD &&
+ 		    vlan_if_remove(hapd, vlan)) {
+diff --git a/src/ap/vlan_util.h b/src/ap/vlan_util.h
+index 44deba9b7..0e0965009 100644
+--- a/src/ap/vlan_util.h
++++ b/src/ap/vlan_util.h
+@@ -28,5 +28,6 @@ full_dynamic_vlan_init(struct hostapd_data *hapd);
+ void full_dynamic_vlan_deinit(struct full_dynamic_vlan *priv);
+ void vlan_newlink(const char *ifname, struct hostapd_data *hapd);
+ void vlan_dellink(const char *ifname, struct hostapd_data *hapd);
++void vlan_unconfigure(struct hostapd_data *hapd, struct hostapd_vlan *vlan);
+ 
+ #endif /* VLAN_UTIL_H */
+diff --git a/tests/hwsim/test_ap_vlan.py b/tests/hwsim/test_ap_vlan.py
+index 029b97859..4042c1372 100644
+--- a/tests/hwsim/test_ap_vlan.py
++++ b/tests/hwsim/test_ap_vlan.py
+@@ -80,6 +80,34 @@ def test_ap_vlan_file_open2(dev, apdev):
+     if filename.startswith('/tmp/'):
+         os.unlink(filename)
+ 
++def test_ap_vlan_file_disable_enable(dev, apdev):
++    """AP VLAN with vlan_file mapping after DISABLE and ENABLE"""
++    filename = hostapd.acl_file(dev, apdev, 'hostapd.accept2')
++    hostapd.send_file(apdev[0], filename, filename)
++    params = {"ssid": "test-vlan-open",
++              "dynamic_vlan": "1",
++              "vlan_file": "hostapd.vlan2",
++              "accept_mac_file": filename}
++    try:
++        hapd = hostapd.add_ap(apdev[0], params)
++        dev[2].connect("test-vlan-open", key_mgmt="NONE", scan_freq="2412")
++        hwsim_utils.test_connectivity_iface(dev[2], hapd, "hwsimbr3")
++
++        hapd.disable()
++        dev[2].wait_disconnected()
++        hapd.enable()
++        dev[2].wait_connected()
++        # VLAN 3 is again hwsimvlan3 in hwsimbr3, as vlan_file says, not a
++        # dynamic VLAN of the wildcard entry in a bridge of its own
++        if not os.path.exists("/sys/class/net/hwsimbr3/brif/hwsimvlan3"):
++            raise Exception("hwsimvlan3 not in hwsimbr3")
++        if os.path.exists("/sys/class/net/brvlan3"):
++            raise Exception("VLAN 3 in brvlan3")
++        hwsim_utils.test_connectivity_iface(dev[2], hapd, "hwsimbr3")
++    finally:
++        if filename.startswith('/tmp/'):
++            os.unlink(filename)
++
+ def test_ap_vlan_file_parsing(dev, apdev, params):
+     """hostapd vlan_file/mac_file parsing"""
+     tmp = os.path.join(params['logdir'], 'ap_vlan_file_parsing.tmp')

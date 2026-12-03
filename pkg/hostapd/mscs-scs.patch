@@ -1,4 +1,4 @@
-From 126460fb8994cc0b1b8f297af7bc670e6f8543fd Mon Sep 17 00:00:00 2001
+From 88fb2b5e7874407c0e10ea98fde655c5192f02eb Mon Sep 17 00:00:00 2001
 From: Andrei-Alexandru Bleortu <me@andrei-z.com>
 Date: Wed, 2 Dec 2026 14:20:26 +0200
 Subject: [PATCH] AP: MSCS and SCS requests answered, the classification left
@@ -14,7 +14,7 @@ kernel, again after each AP start), advertises the services (Extended
 Capabilities bits 85 and 54) and answers each request of an associated
 STA with PMF:
 
-- MSCS (IEEE Std 802.11-2020, 11.25.3): one MSCS Descriptor element with
+- MSCS (IEEE Std 802.11-2024, 11.25.3): one MSCS Descriptor element with
   its fixed fields and one TCLAS Mask element of Frame Classifier Type 4
   whose mask names a field besides the version; Add while no session is
   active, Change and Remove while one is. The MSCS Response carries the
@@ -27,52 +27,67 @@ STA with PMF:
   one. The SCS Response carries the Count field REVme added and each
   descriptor's status, which wpa_supplicant expects.
 
-A malformed element is refused with INVALID_PARAMETERS, an unsupported
-classifier with REQUESTED_TCLAS_NOT_SUPPORTED, a full table with
-INSUFFICIENT_TCLAS_PROCESSING_RESOURCES and a conflicting request with
-REQUEST_DECLINED. A request is applied only whole: each change of a
-STA's classification is sent, as one line, to the service listening on
-qos_mgmt_socket, and is kept, and answered with success, only once the
-service says "ok"; otherwise (or with no answer within 0.8 s) the STA
-keeps what it had. The service gets one request at a time, in the order
-hostapd made them, and hostapd does not wait for it: a request frame is
-queued, checked against the STA's classification once the requests
-before it are answered, and answered when the service has replied. A STA
-that leaves or associates again loses its streams, and a BSS that starts
-flushes the service's classification of it.
+A Remove is answered TCLAS_PROCESSING_TERMINATED, as both subclauses
+require. A malformed element is refused with INVALID_PARAMETERS, an
+unsupported classifier with REQUESTED_TCLAS_NOT_SUPPORTED, a full table
+with INSUFFICIENT_TCLAS_PROCESSING_RESOURCES and a conflicting request
+with REQUEST_DECLINED. A request the BSS does not take to the service
+(from a STA without PMF, after MSCS or SCS was turned off while the
+frames stayed registered, or with four of the STA's requests or 64 in
+all waiting) is declined, so that the STA still gets an answer.
+
+Each change of a STA's classification is sent, as one line with the
+STA's whole classification, to the service listening on
+qos_mgmt_socket. The service gets one line at a time, in the order
+hostapd made them: each on a connection of its own, made only once the
+service has closed the one before (or after 10 s), and the event loop
+does not wait for it. A STA's request is answered within 0.5 s of its
+arrival, well within the 1 s wpa_supplicant waits for an SCS Response:
+an Add or a Change succeeds if the service has said "ok" by then and is
+declined otherwise, the STA keeping what it had; a Remove succeeds
+either way. Whenever the service may then hold a classification of the
+STA other than the one the STA was answered with (an "ok" after the
+0.5 s, no answer at all, a Remove the service did not confirm), hostapd
+sends it the STA's classification again. A STA that leaves or associates
+again loses its streams, and the service is told to remove whatever it
+may hold of the STA once it is done with the line it has; a BSS that
+starts flushes the service's classification of it.
 
 The data path is the service's: hostapd sends the STA's BSS, VLAN ID and
 address, its MSCS session (UP bitmap, UP limit, stream timeout in ms,
 TCLAS mask) and its SCS classifiers (SCSID, UP, mask, addresses, ports,
 DSCP, protocol), and the service makes the frames carry those
 priorities. The new hwsim tests run such a service, which records the
-lines and answers as a test tells it.
+lines, applies them and answers as a test tells it: requests accepted,
+refused and answered late, a STA that leaves before a late answer, a
+service that would serve connections in parallel, the frames after
+DISABLE/ENABLE and after MSCS and SCS are turned off.
 
 Assisted-by: Claude:claude-opus-5-5
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 ---
- hostapd/Android.mk              |   1 +
- hostapd/Makefile                |   1 +
- hostapd/config_file.c           |   7 +
- hostapd/hostapd.conf            |  21 +
- src/ap/Makefile                 |   1 +
- src/ap/ap_config.c              |   3 +
- src/ap/ap_config.h              |   3 +
- src/ap/beacon.c                 |   6 +
- src/ap/hostapd.c                |   7 +
- src/ap/ieee802_11.c             |   7 +
- src/ap/ieee802_11_shared.c      |   5 +
- src/ap/mscs_scs.c               | 840 ++++++++++++++++++++++++++++++++
- src/ap/mscs_scs.h               |  91 ++++
- src/ap/sta_info.c               |   2 +
- src/ap/sta_info.h               |   3 +
- src/drivers/driver.h            |  10 +
- src/drivers/driver_nl80211.c    |  32 ++
- src/drivers/driver_nl80211.h    |   2 +
- tests/hwsim/test_ap_mscs_scs.py | 196 ++++++++
- wpa_supplicant/Android.mk       |   1 +
- wpa_supplicant/Makefile         |   1 +
- 21 files changed, 1240 insertions(+)
+ hostapd/Android.mk              |    1 +
+ hostapd/Makefile                |    1 +
+ hostapd/config_file.c           |    7 +
+ hostapd/hostapd.conf            |   24 +
+ src/ap/Makefile                 |    1 +
+ src/ap/ap_config.c              |    3 +
+ src/ap/ap_config.h              |    3 +
+ src/ap/beacon.c                 |    6 +
+ src/ap/hostapd.c                |    7 +
+ src/ap/ieee802_11.c             |    7 +
+ src/ap/ieee802_11_shared.c      |    5 +
+ src/ap/mscs_scs.c               | 1039 +++++++++++++++++++++++++++++++
+ src/ap/mscs_scs.h               |   91 +++
+ src/ap/sta_info.c               |    2 +
+ src/ap/sta_info.h               |    5 +
+ src/drivers/driver.h            |   10 +
+ src/drivers/driver_nl80211.c    |   32 +
+ src/drivers/driver_nl80211.h    |    2 +
+ tests/hwsim/test_ap_mscs_scs.py |  360 +++++++++++
+ wpa_supplicant/Android.mk       |    1 +
+ wpa_supplicant/Makefile         |    1 +
+ 21 files changed, 1608 insertions(+)
  create mode 100644 src/ap/mscs_scs.c
  create mode 100644 src/ap/mscs_scs.h
  create mode 100644 tests/hwsim/test_ap_mscs_scs.py
@@ -120,10 +135,10 @@ index 6b6fa5143..cc213cda2 100644
  	} else {
  		wpa_printf(MSG_ERROR,
 diff --git a/hostapd/hostapd.conf b/hostapd/hostapd.conf
-index 8e98b300a..f8a2d17bf 100644
+index 551df07f7..0d3600c66 100644
 --- a/hostapd/hostapd.conf
 +++ b/hostapd/hostapd.conf
-@@ -3736,6 +3736,27 @@ own_ip_addr=127.0.0.1
+@@ -3737,6 +3737,30 @@ own_ip_addr=127.0.0.1
  # 1 = enabled
  #enable_dscp_policy_capa=0
  #
@@ -139,9 +154,12 @@ index 8e98b300a..f8a2d17bf 100644
 +#       <src IP>/<dst IP>/<src port>/<dst port>/<DSCP>/<protocol>]...
 +#   del <BSS> <STA>
 +#   flush <BSS>
-+# Each line has a connection of its own, made after the previous one was
-+# answered; the service answers within 0.8 s and closes it, or the request is
-+# declined. hostapd answers the STA once the service has answered.
++# Each line has a connection of its own, made once the service has closed the
++# previous one (hostapd gives a connection up after 10 s). A STA is answered
++# within 0.5 s of its request: with the service's answer, or, without an "ok"
++# by then, its Add and Change declined (a Remove always succeeds); hostapd then
++# sends the STA's classification again, so that the service holds what the STA
++# was answered with, and a STA that leaves gets a del.
 +# Both are advertised (Extended Capabilities bits 85 and 54) only with PMF and
 +# a socket. 0 = disabled (default), 1 = enabled
 +#mscs=0
@@ -216,7 +234,7 @@ index 098d69b37..60ec20928 100644
  	if (hapd->conf->mld_ap) {
  		params->mld_ap = true;
 diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
-index 9ad6ce419..33ed1f069 100644
+index 337bb4d03..f4f48cc44 100644
 --- a/src/ap/hostapd.c
 +++ b/src/ap/hostapd.c
 @@ -58,6 +58,7 @@
@@ -235,7 +253,7 @@ index 9ad6ce419..33ed1f069 100644
  	os_free(hapd->probereq_cb);
  	hapd->probereq_cb = NULL;
  	hapd->num_probereq_cb = 0;
-@@ -1383,6 +1385,9 @@ static int hostapd_start_beacon(struct hostapd_data *hapd,
+@@ -1384,6 +1386,9 @@ static int hostapd_start_beacon(struct hostapd_data *hapd,
  				       WLAN_REASON_PREV_AUTH_NOT_VALID);
  	}
  
@@ -245,7 +263,7 @@ index 9ad6ce419..33ed1f069 100644
  	if (hapd->driver && hapd->driver->set_operstate)
  		hapd->driver->set_operstate(hapd->drv_priv, 1);
  
-@@ -4221,6 +4226,8 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
+@@ -4222,6 +4227,8 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
  #endif /* CONFIG_IEEE80211BE */
  
  	sta->post_csa_sa_query = 0;
@@ -280,7 +298,7 @@ index c1814069c..b83e4d932 100644
  	case WLAN_ACTION_PROTECTED_EHT:
  		ieee802_11_rx_protected_eht_action(hapd, mgmt, len);
 diff --git a/src/ap/ieee802_11_shared.c b/src/ap/ieee802_11_shared.c
-index 94d19b627..c180aa245 100644
+index e7f70c43c..2df144c7b 100644
 --- a/src/ap/ieee802_11_shared.c
 +++ b/src/ap/ieee802_11_shared.c
 @@ -21,6 +21,7 @@
@@ -311,10 +329,10 @@ index 94d19b627..c180aa245 100644
  #ifdef CONFIG_SAE_PK
 diff --git a/src/ap/mscs_scs.c b/src/ap/mscs_scs.c
 new file mode 100644
-index 000000000..84a422a4e
+index 000000000..cb9c31a7a
 --- /dev/null
 +++ b/src/ap/mscs_scs.c
-@@ -0,0 +1,840 @@
+@@ -0,0 +1,1039 @@
 +/*
 + * hostapd / MSCS and SCS (Wi-Fi QoS Management) for an AP
 + *
@@ -322,15 +340,22 @@ index 000000000..84a422a4e
 + * See README for more details.
 + *
 + * The AP side of Mirrored Stream Classification Service (IEEE Std
-+ * 802.11-2020, 11.25.3) and Stream Classification Service (11.25.2): the
++ * 802.11-2024, 11.25.3) and Stream Classification Service (11.25.2): the
 + * Robust AV Streaming requests of an associated STA are checked, kept per
 + * STA and answered. The data path is another program's: each change of a
 + * STA's classification is handed, whole, to the service on the UNIX socket
-+ * qos_mgmt_socket names, and a request succeeds only once it has applied
-+ * it. The service is asked one request at a time, in the order hostapd made
-+ * them, without the event loop waiting for its answer: a request frame waits
-+ * in a queue until the work before it is done, is then checked against the
-+ * classification the STA has, and is answered when the service has replied.
++ * qos_mgmt_socket names, and an Add or Change succeeds only once it has
++ * applied it.
++ *
++ * The service is asked one line at a time, in the order hostapd made them,
++ * each on a connection of its own that is closed before the next one is
++ * made, and the event loop does not wait for it. A STA's request is answered
++ * within QOS_MGMT_ANSWER_MS of its arrival: with what the service said, or,
++ * when it has not said "ok" by then, as declined (a Remove always succeeds).
++ * Whenever the service may hold a classification of a STA other than the one
++ * the STA was answered with (a late "ok", a lost answer, a Remove the service
++ * did not confirm), the STA's classification is sent again, and a STA that
++ * leaves has the service remove whatever it may hold.
 + */
 +
 +#include "utils/includes.h"
@@ -355,32 +380,48 @@ index 000000000..84a422a4e
 +#define TCLAS_PROCESSING_ANY 1
 +/* SCS Descriptor elements one SCS Request frame may carry */
 +#define SCS_MAX_DESCRIPTORS 32
-+/* The service answers within this or the request is declined */
-+#define QOS_MGMT_TIMEOUT_MS 800
-+/* Request frames waiting for the service; one beyond it is dropped */
++/* A STA's request is answered this long after it arrived at the latest, well
++ * within the 1 s a STA waits (wpa_supplicant's SCS_RESP_TIMEOUT) */
++#define QOS_MGMT_ANSWER_MS 500
++/* A connection the service has not closed by then is given up */
++#define QOS_MGMT_SERVICE_MAX_SEC 10
++/* Request frames waiting, of all STAs and of one; one beyond is declined */
 +#define QOS_MGMT_MAX_FRAMES 64
++#define QOS_MGMT_MAX_STA_FRAMES 4
 +
-+/* One request for the service: a STA's request frame, from its Robust AV
-+ * Streaming Action field on, until it reaches the head of the queue, then the
-+ * line for the service and what the STA gets if the service says "ok"; or
-+ * just a line (del, flush). */
++enum qm_kind {
++	QM_LINE, /* a fixed line: del, flush */
++	QM_FRAME, /* a STA's request frame */
++	QM_SYNC, /* the STA's classification as hostapd holds it, sent again */
++};
++
++enum qm_result { QM_OK, QM_ERR, QM_UNKNOWN };
++
++/* One line for the service, and for QM_FRAME the request it comes from: from
++ * its Robust AV Streaming Action field on, then what the STA is to have if the
++ * service says "ok" and the statuses it is answered with. */
 +struct qos_mgmt_work {
 +	struct dl_list list;
-+	struct hostapd_data *hapd;
++	struct hostapd_data *hapd; /* NULL once its BSS is gone */
 +	u8 addr[ETH_ALEN];
++	enum qm_kind kind;
 +	char *sock_path;
++	char *line;
++	bool cancelled; /* the STA left or associated again */
++	bool answered; /* QM_FRAME: the STA has its response */
++
 +	u8 *frame;
 +	size_t frame_len;
-+	char *line;
-+	bool cancelled; /* the STA left; its answer is not sent */
-+
-+	u8 action; /* of the request frame: ROBUST_AV_MSCS_REQ, _SCS_REQ */
++	u8 action; /* ROBUST_AV_MSCS_REQ, _SCS_REQ */
 +	u8 dialog_token;
++	u8 mscs_type;
++	u16 mscs_status;
 +	struct mscs_session *mscs;
 +	struct scs_stream *scs;
 +	unsigned int num_scs;
 +	unsigned int count;
 +	u8 ids[SCS_MAX_DESCRIPTORS];
++	u8 types[SCS_MAX_DESCRIPTORS];
 +	u16 status[SCS_MAX_DESCRIPTORS];
 +
 +	int sock;
@@ -488,6 +529,12 @@ index 000000000..84a422a4e
 +}
 +
 +
++static char * sta_line(struct hostapd_data *hapd, struct sta_info *sta)
++{
++	return mscs_scs_line(hapd, sta, sta->mscs, sta->scs, sta->num_scs);
++}
++
++
 +static void send_mscs_resp(struct hostapd_data *hapd, struct sta_info *sta,
 +			   u8 dialog_token, u16 status)
 +{
@@ -502,6 +549,31 @@ index 000000000..84a422a4e
 +	if (hostapd_drv_send_action(hapd, hapd->iface->freq, 0, sta->addr, buf,
 +				    sizeof(buf)) < 0)
 +		wpa_printf(MSG_INFO, "MSCS: Failed to send a response to "
++			   MACSTR, MAC2STR(sta->addr));
++}
++
++
++static void send_scs_resp(struct hostapd_data *hapd, struct sta_info *sta,
++			  u8 dialog_token, unsigned int count, const u8 *ids,
++			  const u16 *status)
++{
++	u8 resp[4 + 3 * SCS_MAX_DESCRIPTORS], *rpos = resp;
++	unsigned int i;
++
++	*rpos++ = WLAN_ACTION_ROBUST_AV_STREAMING;
++	*rpos++ = ROBUST_AV_SCS_RESP;
++	*rpos++ = dialog_token;
++	*rpos++ = count;
++	for (i = 0; i < count; i++) {
++		*rpos++ = ids[i];
++		WPA_PUT_LE16(rpos, status[i]);
++		rpos += 2;
++		wpa_printf(MSG_INFO, "SCS: " MACSTR " SCSID %u status %u",
++			   MAC2STR(sta->addr), ids[i], status[i]);
++	}
++	if (hostapd_drv_send_action(hapd, hapd->iface->freq, 0, sta->addr, resp,
++				    rpos - resp) < 0)
++		wpa_printf(MSG_INFO, "SCS: Failed to send a response to "
 +			   MACSTR, MAC2STR(sta->addr));
 +}
 +
@@ -534,17 +606,16 @@ index 000000000..84a422a4e
 +}
 +
 +
-+/* Checks an MSCS Request against the STA's session. On success, w gets the
-+ * session the STA is to have and the line that asks the service for it. */
-+static u16 handle_mscs_req(struct hostapd_data *hapd, struct sta_info *sta,
-+			   const u8 *pos, size_t len,
++/* Checks an MSCS Request against the STA's session into w: the session the
++ * STA is to have (none for a Remove). SUCCESS means the service is to be
++ * asked. */
++static u16 handle_mscs_req(struct sta_info *sta, const u8 *pos, size_t len,
 +			   struct qos_mgmt_work *w)
 +{
 +	const struct element *elem;
 +	const u8 *desc = NULL;
 +	size_t desc_len = 0;
 +	struct mscs_session session;
-+	u8 type;
 +	u16 status;
 +
 +	for_each_element_extid(elem, WLAN_EID_EXT_MSCS_DESCRIPTOR, pos, len) {
@@ -556,39 +627,29 @@ index 000000000..84a422a4e
 +	if (!desc || desc_len < MSCS_DESC_FIXED_LEN)
 +		return WLAN_STATUS_INVALID_PARAMETERS;
 +
-+	type = desc[1];
-+	if (type == SCS_REQ_REMOVE) {
-+		if (!sta->mscs)
-+			return WLAN_STATUS_REQUEST_DECLINED;
-+		w->mscs = NULL;
-+	} else {
-+		if (type != SCS_REQ_ADD && type != SCS_REQ_CHANGE)
-+			return WLAN_STATUS_INVALID_PARAMETERS;
-+		if ((type == SCS_REQ_ADD) != !sta->mscs)
-+			return WLAN_STATUS_REQUEST_DECLINED;
-+
-+		os_memset(&session, 0, sizeof(session));
-+		session.up_bitmap = desc[2];
-+		session.up_limit = desc[3] & 0x07;
-+		session.stream_timeout = WPA_GET_LE32(&desc[4]);
-+		if (!session.up_bitmap || !session.stream_timeout)
-+			return WLAN_STATUS_INVALID_PARAMETERS;
-+		status = parse_mscs_tclas_mask(desc + MSCS_DESC_FIXED_LEN,
-+					       desc_len - MSCS_DESC_FIXED_LEN,
-+					       &session.classifier_mask);
-+		if (status != WLAN_STATUS_SUCCESS)
-+			return status;
-+		w->mscs = os_memdup(&session, sizeof(session));
-+		if (!w->mscs)
-+			return WLAN_STATUS_INSUFFICIENT_TCLAS_PROCESSING_RESOURCES;
-+	}
-+
-+	w->line = mscs_scs_line(hapd, sta, w->mscs, sta->scs, sta->num_scs);
-+	if (!w->line) {
-+		os_free(w->mscs);
-+		w->mscs = NULL;
++	w->mscs_type = desc[1];
++	if (w->mscs_type == SCS_REQ_REMOVE)
++		return sta->mscs ? WLAN_STATUS_SUCCESS :
++			WLAN_STATUS_REQUEST_DECLINED;
++	if (w->mscs_type != SCS_REQ_ADD && w->mscs_type != SCS_REQ_CHANGE)
++		return WLAN_STATUS_INVALID_PARAMETERS;
++	if ((w->mscs_type == SCS_REQ_ADD) != !sta->mscs)
 +		return WLAN_STATUS_REQUEST_DECLINED;
-+	}
++
++	os_memset(&session, 0, sizeof(session));
++	session.up_bitmap = desc[2];
++	session.up_limit = desc[3] & 0x07;
++	session.stream_timeout = WPA_GET_LE32(&desc[4]);
++	if (!session.up_bitmap || !session.stream_timeout)
++		return WLAN_STATUS_INVALID_PARAMETERS;
++	status = parse_mscs_tclas_mask(desc + MSCS_DESC_FIXED_LEN,
++				       desc_len - MSCS_DESC_FIXED_LEN,
++				       &session.classifier_mask);
++	if (status != WLAN_STATUS_SUCCESS)
++		return status;
++	w->mscs = os_memdup(&session, sizeof(session));
++	if (!w->mscs)
++		return WLAN_STATUS_INSUFFICIENT_TCLAS_PROCESSING_RESOURCES;
 +	return WLAN_STATUS_SUCCESS;
 +}
 +
@@ -722,35 +783,11 @@ index 000000000..84a422a4e
 +}
 +
 +
-+static void send_scs_resp(struct hostapd_data *hapd, struct sta_info *sta,
-+			  const struct qos_mgmt_work *w)
-+{
-+	u8 resp[4 + 3 * SCS_MAX_DESCRIPTORS], *rpos = resp;
-+	unsigned int i;
-+
-+	*rpos++ = WLAN_ACTION_ROBUST_AV_STREAMING;
-+	*rpos++ = ROBUST_AV_SCS_RESP;
-+	*rpos++ = w->dialog_token;
-+	*rpos++ = w->count;
-+	for (i = 0; i < w->count; i++) {
-+		*rpos++ = w->ids[i];
-+		WPA_PUT_LE16(rpos, w->status[i]);
-+		rpos += 2;
-+		wpa_printf(MSG_INFO, "SCS: " MACSTR " SCSID %u status %u",
-+			   MAC2STR(sta->addr), w->ids[i], w->status[i]);
-+	}
-+	if (hostapd_drv_send_action(hapd, hapd->iface->freq, 0, sta->addr, resp,
-+				    rpos - resp) < 0)
-+		wpa_printf(MSG_INFO, "SCS: Failed to send a response to "
-+			   MACSTR, MAC2STR(sta->addr));
-+}
-+
-+
-+/* Checks each SCS Descriptor of a request against the STA's streams into w.
-+ * When one succeeds, w also gets the streams the STA is to have and the line
-+ * that asks the service for them. Returns -1 for a request to drop. */
-+static int handle_scs_req(struct hostapd_data *hapd, struct sta_info *sta,
-+			  const u8 *pos, size_t len, struct qos_mgmt_work *w)
++/* Checks each SCS Descriptor of a request against the STA's streams into w,
++ * with the streams the STA is to have. Returns -1 for a request to drop,
++ * 1 when the service is to be asked, 0 when it is not. */
++static int handle_scs_req(struct sta_info *sta, const u8 *pos, size_t len,
++			  struct qos_mgmt_work *w)
 +{
 +	const struct element *elem;
 +	struct scs_stream streams[SCS_MAX_STREAMS];
@@ -768,6 +805,7 @@ index 000000000..84a422a4e
 +			return -1;
 +		}
 +		w->ids[w->count] = elem->data[0];
++		w->types[w->count] = elem->data[1];
 +		w->status[w->count] = scs_descriptor(streams, &num, elem->data,
 +						     elem->datalen);
 +		if (w->status[w->count] == WLAN_STATUS_SUCCESS)
@@ -782,27 +820,26 @@ index 000000000..84a422a4e
 +	if (!changed)
 +		return 0;
 +
-+	w->scs = num ? os_memdup(streams, num * sizeof(streams[0])) : NULL;
 +	w->num_scs = num;
-+	if (!num || w->scs)
-+		w->line = mscs_scs_line(hapd, sta, sta->mscs, w->scs, num);
-+	if (!w->line) {
-+		os_free(w->scs);
-+		w->scs = NULL;
++	if (num && !(w->scs = os_memdup(streams, num * sizeof(streams[0])))) {
 +		for (i = 0; i < w->count; i++)
 +			if (w->status[i] == WLAN_STATUS_SUCCESS)
-+				w->status[i] = WLAN_STATUS_REQUEST_DECLINED;
++				w->status[i] =
++					WLAN_STATUS_INSUFFICIENT_TCLAS_PROCESSING_RESOURCES;
++		return 0;
 +	}
-+	return 0;
++	return 1;
 +}
 +
 +
 +static void qm_run(void);
-+static void qm_timeout(void *eloop_ctx, void *timeout_ctx);
++static void qm_cap(void *eloop_ctx, void *timeout_ctx);
++static void qm_deadline(void *eloop_ctx, void *timeout_ctx);
 +
 +
 +static void qm_free(struct qos_mgmt_work *w)
 +{
++	eloop_cancel_timeout(qm_deadline, w, NULL);
 +	os_free(w->sock_path);
 +	os_free(w->frame);
 +	os_free(w->line);
@@ -813,7 +850,7 @@ index 000000000..84a422a4e
 +
 +
 +static struct qos_mgmt_work * qm_alloc(struct hostapd_data *hapd,
-+				       const u8 *addr)
++				       const u8 *addr, enum qm_kind kind)
 +{
 +	struct qos_mgmt_work *w;
 +
@@ -821,6 +858,7 @@ index 000000000..84a422a4e
 +	if (!w)
 +		return NULL;
 +	w->hapd = hapd;
++	w->kind = kind;
 +	if (addr)
 +		os_memcpy(w->addr, addr, ETH_ALEN);
 +	w->sock_path = os_strdup(hapd->conf->qos_mgmt_socket);
@@ -833,6 +871,27 @@ index 000000000..84a422a4e
 +}
 +
 +
++/* The STA a request or a sync is for, while it is still the one that made
++ * it */
++static struct sta_info * qm_sta(struct qos_mgmt_work *w)
++{
++	struct sta_info *sta;
++
++	if (!w->hapd || w->cancelled)
++		return NULL;
++	sta = ap_get_sta(w->hapd, w->addr);
++	return sta && (sta->flags & WLAN_STA_ASSOC) ? sta : NULL;
++}
++
++
++static bool qm_is_sta(struct qos_mgmt_work *w, struct hostapd_data *hapd,
++		      const u8 *addr)
++{
++	return w->kind != QM_LINE && w->hapd == hapd &&
++		ether_addr_equal(w->addr, addr);
++}
++
++
 +/* A line that needs no answer to a STA (del, flush) */
 +static void qm_queue_line(struct hostapd_data *hapd, const u8 *addr,
 +			  const char *line)
@@ -841,7 +900,7 @@ index 000000000..84a422a4e
 +
 +	if (!hapd->conf->qos_mgmt_socket)
 +		return;
-+	w = qm_alloc(hapd, addr);
++	w = qm_alloc(hapd, addr, QM_LINE);
 +	if (!w || !(w->line = os_strdup(line))) {
 +		if (w)
 +			qm_free(w);
@@ -853,111 +912,221 @@ index 000000000..84a422a4e
 +}
 +
 +
-+/* The head of the queue is a STA's request frame: check it against the
-+ * STA's classification as it is now. Returns true when the service is to be
-+ * asked; otherwise the STA has been answered, or the frame is dropped. */
-+static bool qm_prepare(struct qos_mgmt_work *w)
++/* The service may hold a classification of the STA other than its own: send
++ * the STA's again, unless that is already queued */
++static void qm_sync(struct hostapd_data *hapd, struct sta_info *sta)
 +{
-+	struct hostapd_data *hapd = w->hapd;
-+	struct sta_info *sta = ap_get_sta(hapd, w->addr);
-+	u16 status;
++	struct qos_mgmt_work *w;
 +
-+	if (!sta || !(sta->flags & WLAN_STA_ASSOC) || w->frame_len < 2)
-+		return false;
-+	w->action = w->frame[0];
-+	w->dialog_token = w->frame[1];
-+	switch (w->action) {
-+	case ROBUST_AV_MSCS_REQ:
-+		status = handle_mscs_req(hapd, sta, w->frame + 2,
-+					 w->frame_len - 2, w);
-+		if (w->line)
-+			return true;
-+		send_mscs_resp(hapd, sta, w->dialog_token, status);
-+		return false;
-+	case ROBUST_AV_SCS_REQ:
-+		if (handle_scs_req(hapd, sta, w->frame + 2, w->frame_len - 2,
-+				   w) < 0)
-+			return false;
-+		if (w->line)
-+			return true;
-+		send_scs_resp(hapd, sta, w);
-+		return false;
++	sta->qm_stale = true;
++	dl_list_for_each(w, &qm_queue, struct qos_mgmt_work, list) {
++		if (w->kind == QM_SYNC && qm_is_sta(w, hapd, sta->addr))
++			return;
 +	}
-+	return false;
++	w = qm_alloc(hapd, sta->addr, QM_SYNC);
++	if (!w) {
++		wpa_printf(MSG_INFO, "QM: Could not queue the classification of "
++			   MACSTR, MAC2STR(sta->addr));
++		return;
++	}
++	dl_list_add_tail(&qm_queue, &w->list);
++	qm_run();
 +}
 +
 +
-+/* The service's answer to the request at the head of the queue */
-+static void qm_complete(struct qos_mgmt_work *w, bool ok)
++/* Answers the STA of the request w: with what it asked for when the service
++ * applied it, otherwise only its Removes succeed and the rest is declined.
++ * The STA then has what it was answered with. */
++static void qm_answer(struct qos_mgmt_work *w, bool applied)
 +{
 +	struct hostapd_data *hapd = w->hapd;
-+	struct sta_info *sta;
++	struct sta_info *sta = qm_sta(w);
++	bool removed = false;
 +	unsigned int i;
++	int idx;
 +
-+	if (!ok)
-+		wpa_printf(MSG_INFO, "QM: classification service %s: %s",
-+			   w->sock_path, w->reply_len ? w->reply : "no answer");
-+	if (w->cancelled || !w->frame)
-+		return;
-+	sta = ap_get_sta(hapd, w->addr);
++	eloop_cancel_timeout(qm_deadline, w, NULL);
++	w->answered = true;
 +	if (!sta)
 +		return;
 +
 +	if (w->action == ROBUST_AV_MSCS_REQ) {
-+		if (ok) {
++		u16 status = w->mscs_status;
++
++		if (status == WLAN_STATUS_SUCCESS &&
++		    w->mscs_type == SCS_REQ_REMOVE) {
++			/* The session ends whether or not the service
++			 * confirmed it (11.25.3) */
++			status = WLAN_STATUS_TCLAS_PROCESSING_TERMINATED;
++			removed = !applied;
++			os_free(sta->mscs);
++			sta->mscs = NULL;
++			wpa_printf(MSG_INFO, "MSCS: " MACSTR " removed",
++				   MAC2STR(sta->addr));
++		} else if (status == WLAN_STATUS_SUCCESS && applied) {
 +			os_free(sta->mscs);
 +			sta->mscs = w->mscs;
 +			w->mscs = NULL;
-+			if (sta->mscs)
-+				wpa_printf(MSG_INFO, "MSCS: " MACSTR
-+					   " UP bitmap 0x%02x limit %u stream "
-+					   "timeout %u TU classifier mask 0x%02x",
-+					   MAC2STR(sta->addr),
-+					   sta->mscs->up_bitmap,
-+					   sta->mscs->up_limit,
-+					   sta->mscs->stream_timeout,
-+					   sta->mscs->classifier_mask);
-+			else
-+				wpa_printf(MSG_INFO, "MSCS: " MACSTR
-+					   " removed", MAC2STR(sta->addr));
++			wpa_printf(MSG_INFO, "MSCS: " MACSTR
++				   " UP bitmap 0x%02x limit %u stream timeout %u TU classifier mask 0x%02x",
++				   MAC2STR(sta->addr), sta->mscs->up_bitmap,
++				   sta->mscs->up_limit,
++				   sta->mscs->stream_timeout,
++				   sta->mscs->classifier_mask);
++		} else if (status == WLAN_STATUS_SUCCESS) {
++			status = WLAN_STATUS_REQUEST_DECLINED;
 +		}
-+		send_mscs_resp(hapd, sta, w->dialog_token,
-+			       ok ? WLAN_STATUS_SUCCESS :
-+			       WLAN_STATUS_REQUEST_DECLINED);
-+		return;
++		send_mscs_resp(hapd, sta, w->dialog_token, status);
++	} else {
++		if (applied) {
++			os_free(sta->scs);
++			sta->scs = w->scs;
++			sta->num_scs = w->num_scs;
++			w->scs = NULL;
++		}
++		for (i = 0; i < w->count; i++) {
++			if (w->status[i] != WLAN_STATUS_SUCCESS)
++				continue;
++			if (w->types[i] != SCS_REQ_REMOVE) {
++				if (!applied)
++					w->status[i] =
++						WLAN_STATUS_REQUEST_DECLINED;
++				continue;
++			}
++			/* A stream ends whether or not the service confirmed
++			 * it (11.25.2) */
++			w->status[i] = WLAN_STATUS_TCLAS_PROCESSING_TERMINATED;
++			idx = scs_find(sta->scs, sta->num_scs, w->ids[i]);
++			if (!applied && idx >= 0) {
++				sta->scs[idx] = sta->scs[--sta->num_scs];
++				removed = true;
++			}
++		}
++		send_scs_resp(hapd, sta, w->dialog_token, w->count, w->ids,
++			      w->status);
 +	}
 +
-+	if (ok) {
-+		os_free(sta->scs);
-+		sta->scs = w->scs;
-+		sta->num_scs = w->num_scs;
-+		w->scs = NULL;
-+	} else {
-+		for (i = 0; i < w->count; i++)
-+			if (w->status[i] == WLAN_STATUS_SUCCESS)
-+				w->status[i] = WLAN_STATUS_REQUEST_DECLINED;
-+	}
-+	send_scs_resp(hapd, sta, w);
++	if (removed)
++		qm_sync(hapd, sta);
 +}
 +
 +
-+static void qm_finish(bool ok)
++/* Checks the request frame w against the STA's classification as it is now.
++ * Returns true when the service is to be asked; otherwise the STA has been
++ * answered, or the frame is dropped. */
++static bool qm_evaluate(struct qos_mgmt_work *w)
++{
++	struct sta_info *sta = qm_sta(w);
++	int res;
++
++	if (!sta || w->frame_len < 2)
++		return false;
++	w->action = w->frame[0];
++	w->dialog_token = w->frame[1];
++	if (w->action == ROBUST_AV_MSCS_REQ) {
++		w->mscs_status = handle_mscs_req(sta, w->frame + 2,
++						 w->frame_len - 2, w);
++		res = w->mscs_status == WLAN_STATUS_SUCCESS;
++	} else {
++		res = handle_scs_req(sta, w->frame + 2, w->frame_len - 2, w);
++		if (res < 0)
++			return false;
++	}
++	if (!res)
++		qm_answer(w, false);
++	return res;
++}
++
++
++/* Sends the line without waiting: a UNIX socket connects or fails at once,
++ * and a line fits in its buffer. The service closes the connection once it
++ * is done with the line. */
++static void qm_receive(int sock, void *eloop_ctx, void *sock_ctx);
++
++static int qm_send(struct qos_mgmt_work *w)
++{
++	struct sockaddr_un addr;
++	size_t len = os_strlen(w->line);
++
++	os_memset(&addr, 0, sizeof(addr));
++	addr.sun_family = AF_UNIX;
++	if (os_strlcpy(addr.sun_path, w->sock_path, sizeof(addr.sun_path)) >=
++	    sizeof(addr.sun_path))
++		return -1;
++	w->sock = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
++			 0);
++	if (w->sock < 0)
++		return -1;
++	if (connect(w->sock, (struct sockaddr *) &addr, sizeof(addr)) < 0 ||
++	    send(w->sock, w->line, len, MSG_NOSIGNAL) != (ssize_t) len ||
++	    shutdown(w->sock, SHUT_WR) < 0 ||
++	    eloop_register_read_sock(w->sock, qm_receive, NULL, NULL) < 0) {
++		wpa_printf(MSG_INFO, "QM: classification service %s: %s",
++			   w->sock_path, strerror(errno));
++		close(w->sock);
++		w->sock = -1;
++		return -1;
++	}
++	eloop_register_timeout(QOS_MGMT_SERVICE_MAX_SEC, 0, qm_cap, NULL,
++			       NULL);
++	return 0;
++}
++
++
++/* The service is done with the line of qm_busy: it said "ok", or "err", or
++ * nothing that shows whether it applied it */
++static void qm_finish(enum qm_result res)
 +{
 +	struct qos_mgmt_work *w = qm_busy;
++	struct sta_info *sta;
++	char *line;
 +
-+	eloop_cancel_timeout(qm_timeout, NULL, NULL);
++	eloop_cancel_timeout(qm_cap, NULL, NULL);
 +	eloop_unregister_read_sock(w->sock);
 +	close(w->sock);
 +	qm_busy = NULL;
-+	qm_complete(w, ok);
++
++	if (res != QM_OK)
++		wpa_printf(MSG_INFO, "QM: classification service %s: %s",
++			   w->sock_path, w->reply_len ? w->reply : "no answer");
++	if (w->kind == QM_FRAME && !w->answered)
++		qm_answer(w, res == QM_OK);
++
++	sta = w->kind == QM_LINE ? NULL : qm_sta(w);
++	if (sta && res == QM_OK) {
++		/* The service holds the line; is that what the STA has? */
++		line = sta_line(w->hapd, sta);
++		if (line && os_strcmp(line, w->line) == 0)
++			sta->qm_stale = false;
++		else
++			qm_sync(w->hapd, sta);
++		os_free(line);
++	} else if (sta && res == QM_UNKNOWN && w->kind == QM_FRAME) {
++		qm_sync(w->hapd, sta);
++	}
++
 +	qm_free(w);
 +	qm_run();
 +}
 +
 +
-+static void qm_timeout(void *eloop_ctx, void *timeout_ctx)
++/* What the service has said so far: "ok", "err <reason>" or nothing that
++ * shows whether it applied the line */
++static enum qm_result qm_reply(const struct qos_mgmt_work *w)
 +{
-+	qm_finish(false);
++	if (os_strcmp(w->reply, "ok\n") == 0)
++		return QM_OK;
++	if (os_strncmp(w->reply, "err", 3) == 0)
++		return QM_ERR;
++	return QM_UNKNOWN;
++}
++
++
++/* A connection the service has not closed in time is given up, its answer
++ * taken as far as it came */
++static void qm_cap(void *eloop_ctx, void *timeout_ctx)
++{
++	qm_finish(qm_reply(qm_busy));
 +}
 +
 +
@@ -977,65 +1146,102 @@ index 000000000..84a422a4e
 +		if (w->reply_len < sizeof(w->reply) - 1)
 +			return;
 +	}
-+	qm_finish(res >= 0 && os_strcmp(w->reply, "ok\n") == 0);
++	qm_finish(res < 0 ? QM_UNKNOWN : qm_reply(w));
 +}
 +
 +
-+/* Sends the line without waiting: a UNIX socket connects or fails at once,
-+ * and a line fits in its buffer */
-+static int qm_send(struct qos_mgmt_work *w)
++/* A request frame not answered within QOS_MGMT_ANSWER_MS: one with the
++ * service is answered without it (the service is still waited for); one
++ * still queued is checked and answered now, the service not asked. */
++static void qm_deadline(void *eloop_ctx, void *timeout_ctx)
 +{
-+	struct sockaddr_un addr;
-+	size_t len = os_strlen(w->line);
++	struct qos_mgmt_work *w = eloop_ctx;
 +
-+	os_memset(&addr, 0, sizeof(addr));
-+	addr.sun_family = AF_UNIX;
-+	if (os_strlcpy(addr.sun_path, w->sock_path, sizeof(addr.sun_path)) >=
-+	    sizeof(addr.sun_path))
-+		return -1;
-+	w->sock = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
-+			 0);
-+	if (w->sock < 0)
-+		return -1;
-+	if (connect(w->sock, (struct sockaddr *) &addr, sizeof(addr)) < 0 ||
-+	    send(w->sock, w->line, len, MSG_NOSIGNAL) != (ssize_t) len ||
-+	    shutdown(w->sock, SHUT_WR) < 0 ||
-+	    eloop_register_read_sock(w->sock, qm_receive, NULL, NULL) < 0) {
-+		os_snprintf(w->reply, sizeof(w->reply), "%s", strerror(errno));
-+		w->reply_len = os_strlen(w->reply);
-+		close(w->sock);
-+		w->sock = -1;
-+		return -1;
++	if (w == qm_busy) {
++		qm_answer(w, false);
++		return;
 +	}
-+	eloop_register_timeout(QOS_MGMT_TIMEOUT_MS / 1000,
-+			       (QOS_MGMT_TIMEOUT_MS % 1000) * 1000,
-+			       qm_timeout, NULL, NULL);
-+	return 0;
++	dl_list_del(&w->list);
++	qm_frames--;
++	if (qm_evaluate(w))
++		qm_answer(w, false);
++	qm_free(w);
 +}
 +
 +
-+/* Starts the next request when none is with the service */
++/* Starts the next line once the service has closed the last one */
 +static void qm_run(void)
 +{
 +	struct qos_mgmt_work *w;
++	struct sta_info *sta;
 +
 +	while (!qm_busy &&
 +	       (w = dl_list_first(&qm_queue, struct qos_mgmt_work, list))) {
++		bool ask = true;
++
 +		dl_list_del(&w->list);
-+		if (w->frame) {
++		switch (w->kind) {
++		case QM_FRAME:
 +			qm_frames--;
-+			if (!qm_prepare(w)) {
-+				qm_free(w);
-+				continue;
-+			}
++			ask = qm_evaluate(w);
++			if (!ask)
++				break;
++			sta = qm_sta(w);
++			w->line = w->action == ROBUST_AV_MSCS_REQ ?
++				mscs_scs_line(w->hapd, sta, w->mscs, sta->scs,
++					      sta->num_scs) :
++				mscs_scs_line(w->hapd, sta, sta->mscs, w->scs,
++					      w->num_scs);
++			break;
++		case QM_SYNC:
++			sta = qm_sta(w);
++			if (sta && sta->qm_stale)
++				w->line = sta_line(w->hapd, sta);
++			break;
++		case QM_LINE:
++			break;
 +		}
-+		if (qm_send(w) < 0) {
-+			qm_complete(w, false);
-+			qm_free(w);
-+			continue;
++		if (ask && w->line && qm_send(w) == 0) {
++			qm_busy = w;
++			break;
 +		}
-+		qm_busy = w;
++		/* Nothing reached the service */
++		if (ask && w->kind == QM_FRAME)
++			qm_answer(w, false);
++		qm_free(w);
 +	}
++}
++
++
++/* Declines a request this AP does not take to the service, so that the STA
++ * has an answer: MSCS or SCS turned off after the frames were registered, a
++ * STA without PMF, too many requests waiting */
++static void qm_decline(struct hostapd_data *hapd, struct sta_info *sta,
++		       const u8 *data, size_t len)
++{
++	const struct element *elem;
++	u8 ids[SCS_MAX_DESCRIPTORS];
++	u16 status[SCS_MAX_DESCRIPTORS];
++	unsigned int count = 0;
++
++	if (len < 2)
++		return;
++	if (data[0] == ROBUST_AV_MSCS_REQ) {
++		send_mscs_resp(hapd, sta, data[1],
++			       WLAN_STATUS_REQUEST_DECLINED);
++		return;
++	}
++	if (data[0] != ROBUST_AV_SCS_REQ)
++		return;
++	for_each_element_id(elem, WLAN_EID_SCS_DESCRIPTOR, data + 2,
++			    len - 2) {
++		if (count == SCS_MAX_DESCRIPTORS || elem->datalen < 2)
++			return;
++		ids[count] = elem->data[0];
++		status[count++] = WLAN_STATUS_REQUEST_DECLINED;
++	}
++	if (count && for_each_element_completed(elem, data + 2, len - 2))
++		send_scs_resp(hapd, sta, data[1], count, ids, status);
 +}
 +
 +
@@ -1045,31 +1251,41 @@ index 000000000..84a422a4e
 +			      const u8 *data, size_t len)
 +{
 +	struct qos_mgmt_work *w;
++	unsigned int sta_frames = 0;
 +
-+	if (len < 2)
++	if (len < 2 ||
++	    (data[0] != ROBUST_AV_MSCS_REQ && data[0] != ROBUST_AV_SCS_REQ))
 +		return;
++	if ((data[0] == ROBUST_AV_MSCS_REQ && !hostapd_mscs_enabled(hapd)) ||
++	    (data[0] == ROBUST_AV_SCS_REQ && !hostapd_scs_enabled(hapd))) {
++		wpa_printf(MSG_DEBUG, "QM: Declined Robust AV Streaming "
++			   "action %u from " MACSTR ": not enabled",
++			   data[0], MAC2STR(sta->addr));
++		qm_decline(hapd, sta, data, len);
++		return;
++	}
 +	/* The service applies its classification to a STA protected from
 +	 * forged frames only. */
 +	if (!(sta->flags & WLAN_STA_MFP)) {
-+		wpa_printf(MSG_DEBUG, "QM: Ignored a Robust AV Streaming "
-+			   "frame from " MACSTR " without PMF",
-+			   MAC2STR(sta->addr));
++		wpa_printf(MSG_DEBUG, "QM: Declined a request from " MACSTR
++			   " without PMF", MAC2STR(sta->addr));
++		qm_decline(hapd, sta, data, len);
 +		return;
 +	}
 +
-+	if ((data[0] != ROBUST_AV_MSCS_REQ || !hostapd_mscs_enabled(hapd)) &&
-+	    (data[0] != ROBUST_AV_SCS_REQ || !hostapd_scs_enabled(hapd))) {
-+		wpa_printf(MSG_DEBUG, "QM: Ignored Robust AV Streaming action "
-+			   "%u from " MACSTR, data[0], MAC2STR(sta->addr));
-+		return;
++	dl_list_for_each(w, &qm_queue, struct qos_mgmt_work, list) {
++		if (w->kind == QM_FRAME && qm_is_sta(w, hapd, sta->addr))
++			sta_frames++;
 +	}
-+	if (qm_frames == QOS_MGMT_MAX_FRAMES) {
-+		wpa_printf(MSG_DEBUG, "QM: Dropped a request from " MACSTR
++	if (qm_frames == QOS_MGMT_MAX_FRAMES ||
++	    sta_frames == QOS_MGMT_MAX_STA_FRAMES) {
++		wpa_printf(MSG_DEBUG, "QM: Declined a request from " MACSTR
 +			   ": too many waiting", MAC2STR(sta->addr));
++		qm_decline(hapd, sta, data, len);
 +		return;
 +	}
 +
-+	w = qm_alloc(hapd, sta->addr);
++	w = qm_alloc(hapd, sta->addr, QM_FRAME);
 +	if (!w || !(w->frame = os_memdup(data, len))) {
 +		if (w)
 +			qm_free(w);
@@ -1078,13 +1294,17 @@ index 000000000..84a422a4e
 +	w->frame_len = len;
 +	dl_list_add_tail(&qm_queue, &w->list);
 +	qm_frames++;
++	eloop_register_timeout(QOS_MGMT_ANSWER_MS / 1000,
++			       (QOS_MGMT_ANSWER_MS % 1000) * 1000,
++			       qm_deadline, w, NULL);
 +	qm_run();
 +}
 +
 +
 +/* A STA that leaves, or associates again, ends its MSCS and SCS streams
 + * (11.25.2, 11.25.3): its waiting requests are dropped, one with the service
-+ * gets no answer, and the service is told to remove what it has. */
++ * gets no answer, and the service is told to remove whatever it may hold of
++ * the STA, after the line it is working on. */
 +void hostapd_mscs_scs_sta_removed(struct hostapd_data *hapd,
 +				  struct sta_info *sta)
 +{
@@ -1093,26 +1313,27 @@ index 000000000..84a422a4e
 +	char line[IFNAMSIZ + 30];
 +
 +	dl_list_for_each_safe(w, n, &qm_queue, struct qos_mgmt_work, list) {
-+		if (w->frame && w->hapd == hapd &&
-+		    ether_addr_equal(w->addr, sta->addr)) {
-+			dl_list_del(&w->list);
++		if (!qm_is_sta(w, hapd, sta->addr))
++			continue;
++		dl_list_del(&w->list);
++		if (w->kind == QM_FRAME)
 +			qm_frames--;
-+			qm_free(w);
-+		}
++		qm_free(w);
 +	}
-+	if (qm_busy && qm_busy->hapd == hapd && qm_busy->frame &&
-+	    ether_addr_equal(qm_busy->addr, sta->addr)) {
++	if (qm_busy && qm_is_sta(qm_busy, hapd, sta->addr)) {
++		eloop_cancel_timeout(qm_deadline, qm_busy, NULL);
 +		qm_busy->cancelled = true;
 +		asked = true;
 +	}
 +
-+	if (!sta->mscs && !sta->num_scs && !asked)
++	if (!sta->mscs && !sta->num_scs && !sta->qm_stale && !asked)
 +		return;
 +	os_free(sta->mscs);
 +	sta->mscs = NULL;
 +	os_free(sta->scs);
 +	sta->scs = NULL;
 +	sta->num_scs = 0;
++	sta->qm_stale = false;
 +	os_snprintf(line, sizeof(line), "del %s " MACSTR "\n",
 +		    hapd->conf->iface, MAC2STR(sta->addr));
 +	qm_queue_line(hapd, sta->addr, line);
@@ -1131,8 +1352,9 @@ index 000000000..84a422a4e
 +}
 +
 +
-+/* A BSS that is removed drops its requests; one with the service is
-+ * abandoned (the next start flushes the service's state of the BSS) */
++/* A BSS that is removed drops its waiting lines; the one with the service is
++ * still waited for, so that no line starts before the service is done with
++ * it (the next start flushes the service's state of the BSS) */
 +void hostapd_mscs_scs_deinit(struct hostapd_data *hapd)
 +{
 +	struct qos_mgmt_work *w, *n;
@@ -1141,18 +1363,13 @@ index 000000000..84a422a4e
 +		if (w->hapd != hapd)
 +			continue;
 +		dl_list_del(&w->list);
-+		if (w->frame)
++		if (w->kind == QM_FRAME)
 +			qm_frames--;
 +		qm_free(w);
 +	}
 +	if (qm_busy && qm_busy->hapd == hapd) {
-+		w = qm_busy;
-+		eloop_cancel_timeout(qm_timeout, NULL, NULL);
-+		eloop_unregister_read_sock(w->sock);
-+		close(w->sock);
-+		qm_busy = NULL;
-+		qm_free(w);
-+		qm_run();
++		eloop_cancel_timeout(qm_deadline, qm_busy, NULL);
++		qm_busy->hapd = NULL;
 +	}
 +}
 diff --git a/src/ap/mscs_scs.h b/src/ap/mscs_scs.h
@@ -1273,16 +1490,18 @@ index 34dfee101..50308ab03 100644
  #ifdef CONFIG_TESTING_OPTIONS
  	os_free(sta->sae_postponed_commit);
 diff --git a/src/ap/sta_info.h b/src/ap/sta_info.h
-index a223007aa..2aa0a2084 100644
+index a223007aa..0d67722a6 100644
 --- a/src/ap/sta_info.h
 +++ b/src/ap/sta_info.h
-@@ -367,6 +367,9 @@ struct sta_info {
+@@ -367,6 +367,11 @@ struct sta_info {
  	bool dscp_reset;
  	u8 unsolicited_dialog_token;
  	struct dscp_policy_state dscp_state;
 +	struct mscs_session *mscs;
 +	struct scs_stream *scs;
 +	unsigned int num_scs;
++	/* The classification service may hold another classification */
++	bool qm_stale;
  #endif /* CONFIG_ROBUST_AV */
  };
  
@@ -1379,10 +1598,10 @@ index 53faf2ef8..9453b58cf 100644
  	u8 prev_addr[ETH_ALEN];
 diff --git a/tests/hwsim/test_ap_mscs_scs.py b/tests/hwsim/test_ap_mscs_scs.py
 new file mode 100644
-index 000000000..483a20d04
+index 000000000..ff9e8f446
 --- /dev/null
 +++ b/tests/hwsim/test_ap_mscs_scs.py
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,360 @@
 +# Test cases for MSCS and SCS on an AP that leaves classification to a service
 +#
 +# This software may be distributed under the terms of the BSD license.
@@ -1398,13 +1617,23 @@ index 000000000..483a20d04
 +
 +class QosMgmtService:
 +    """The classification service on qos_mgmt_socket: records each request
-+    line and answers it, after an optional delay"""
++    line, applies it to the classification it holds and answers, after an
++    optional delay. With concurrent=True each connection is served by a
++    thread of its own, as by one instance of a socket-activated service per
++    connection."""
 +
-+    def __init__(self, path):
++    def __init__(self, path, concurrent=False):
 +        self.path = path
 +        self.answer = "ok\n"
 +        self.delay = 0
++        self.concurrent = concurrent
 +        self.lines = []
++        self.applied = []
++        self.held = {}
++        self.active = 0
++        self.max_active = 0
++        self.lock = threading.Lock()
++        self.threads = []
 +        if os.path.exists(path):
 +            os.unlink(path)
 +        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1421,35 +1650,79 @@ index 000000000..483a20d04
 +                conn, addr = self.sock.accept()
 +            except socket.timeout:
 +                continue
-+            try:
-+                conn.settimeout(2)
-+                data = b""
-+                while True:
-+                    d = conn.recv(4096)
-+                    if not d:
-+                        break
-+                    data += d
-+                self.lines.append(data.decode())
-+                time.sleep(self.delay)
-+                conn.sendall(self.answer.encode())
-+            except OSError:
-+                pass
-+            finally:
-+                conn.close()
++            if self.concurrent:
++                t = threading.Thread(target=self.serve, args=(conn,))
++                self.threads.append(t)
++                t.start()
++            else:
++                self.serve(conn)
++
++    def apply(self, line):
++        f = line.split()
++        if f[0] == "set":
++            self.held[(f[1], f[3])] = line
++        elif f[0] == "del":
++            self.held.pop((f[1], f[2]), None)
++        elif f[0] == "flush":
++            for k in [k for k in self.held if k[0] == f[1]]:
++                del self.held[k]
++        self.applied.append(line)
++
++    def serve(self, conn):
++        with self.lock:
++            self.active += 1
++            self.max_active = max(self.max_active, self.active)
++        try:
++            conn.settimeout(2)
++            data = b""
++            while True:
++                d = conn.recv(4096)
++                if not d:
++                    break
++                data += d
++            line = data.decode()
++            with self.lock:
++                self.lines.append(line)
++                delay, answer = self.delay, self.answer
++            time.sleep(delay)
++            with self.lock:
++                if answer == "ok\n":
++                    self.apply(line)
++            conn.sendall(answer.encode())
++        except OSError:
++            pass
++        finally:
++            with self.lock:
++                self.active -= 1
++            conn.close()
 +
 +    def wait_line(self, prefix, timeout=2):
 +        end = time.time() + timeout
 +        while time.time() < end:
-+            for l in self.lines:
-+                if l.startswith(prefix):
-+                    self.lines.remove(l)
-+                    return l
++            with self.lock:
++                for l in self.lines:
++                    if l.startswith(prefix):
++                        self.lines.remove(l)
++                        return l
 +            time.sleep(0.05)
 +        raise Exception("No request %s... in %s" % (prefix, str(self.lines)))
++
++    def wait_held(self, bss, sta, line, timeout=3):
++        """Waits until the service holds line (None: nothing) for the STA"""
++        end = time.time() + timeout
++        while time.time() < end:
++            with self.lock:
++                if self.held.get((bss, sta)) == line and self.active == 0:
++                    return
++            time.sleep(0.05)
++        raise Exception("The service holds %s for %s, not %s" %
++                        (str(self.held.get((bss, sta))), sta, str(line)))
 +
 +    def stop(self):
 +        self.running = False
 +        self.thread.join()
++        for t in self.threads:
++            t.join()
 +        self.sock.close()
 +        os.unlink(self.path)
 +
@@ -1464,21 +1737,33 @@ index 000000000..483a20d04
 +def connect(dev):
 +    dev.connect("qm", psk="12345678", ieee80211w="2", scan_freq="2412")
 +
-+def mscs(dev, op, expect_status):
-+    cmd = "MSCS %s up_bitmap=F0 up_limit=7 stream_timeout=12345 frame_classifier=045F" % op
-+    if op == "remove":
++MSCS_ADD = "MSCS add up_bitmap=F0 up_limit=7 stream_timeout=12345 frame_classifier=045F"
++SCS_ADD = "SCS scs_id=1 add scs_up=6 classifier_type=4 ip_version=ipv4 src_ip=1.2.3.4 dst_ip=5.6.7.8 src_port=12345 dst_port=23456 dscp=5 protocol=udp"
++
++def mscs(dev, op, expect_status, timeout=3):
++    cmd = MSCS_ADD
++    if op == "change":
++        cmd = cmd.replace("add", "change").replace("F0", "C0")
++    elif op == "remove":
 +        cmd = "MSCS remove"
 +    if "OK" not in dev.request(cmd):
 +        raise Exception("MSCS %s failed" % op)
-+    ev = dev.wait_event(["CTRL-EVENT-MSCS-RESULT"], timeout=3)
++    ev = dev.wait_event(["CTRL-EVENT-MSCS-RESULT"], timeout=timeout)
 +    if ev is None:
 +        raise Exception("No MSCS result reported")
 +    if "status_code=%d" % expect_status not in ev:
 +        raise Exception("Unexpected MSCS result: " + ev)
 +
-+def run_qm(dev, apdev, func):
++def scs(dev, cmd, expect_status):
++    if "OK" not in dev.request(cmd):
++        raise Exception("SCS request failed")
++    ev = dev.wait_event(["CTRL-EVENT-SCS-RESULT"], timeout=3)
++    if ev is None or "status_code=%s" % expect_status not in ev:
++        raise Exception("Unexpected SCS result: " + str(ev))
++
++def run_qm(dev, apdev, func, concurrent=False):
 +    path = "/tmp/hwsim-qos-mgmt-%d" % os.getpid()
-+    service = QosMgmtService(path)
++    service = QosMgmtService(path, concurrent)
 +    try:
 +        hapd = start_ap(apdev[0], path)
 +        service.wait_line("flush " + apdev[0]['ifname'])
@@ -1495,44 +1780,47 @@ index 000000000..483a20d04
 +    connect(dev)
 +    ifname = hapd.ifname
 +    sta = dev.own_addr()
++    mscs_only = "set %s 0 %s mscs=f0/7/12641/5f\n" % (ifname, sta)
 +
 +    mscs(dev, "add", 0)
 +    line = service.wait_line("set ")
-+    if line != "set %s 0 %s mscs=f0/7/12641/5f\n" % (ifname, sta):
++    if line != mscs_only:
 +        raise Exception("Unexpected request: " + line)
 +
-+    cmd = "SCS scs_id=1 add scs_up=6 classifier_type=4 ip_version=ipv4 src_ip=1.2.3.4 dst_ip=5.6.7.8 src_port=12345 dst_port=23456 dscp=5 protocol=udp"
-+    if "OK" not in dev.request(cmd):
-+        raise Exception("SCS add failed")
-+    ev = dev.wait_event(["CTRL-EVENT-SCS-RESULT"], timeout=3)
-+    if ev is None or "status_code=0" not in ev:
-+        raise Exception("Unexpected SCS result: " + str(ev))
++    scs(dev, SCS_ADD, 0)
 +    line = service.wait_line("set ")
 +    if "mscs=f0/7/12641/5f scs=1/6/" not in line or \
 +       "/4/1.2.3.4/5.6.7.8/12345/23456/5/17\n" not in line:
 +        raise Exception("Unexpected request: " + line)
 +
-+    # A request the service refuses is declined and changes nothing: the
-+    # MSCS session stays as it was when the SCS stream is removed
++    # A Remove is answered TCLAS_PROCESSING_TERMINATED (11.25.2, 11.25.3)
++    scs(dev, "SCS scs_id=1 remove", 97)
++    line = service.wait_line("set ")
++    if line != mscs_only:
++        raise Exception("Unexpected request: " + line)
++    mscs(dev, "remove", 97)
++    line = service.wait_line("del ")
++    if line != "del %s %s\n" % (ifname, sta):
++        raise Exception("Unexpected request: " + line)
++
++    mscs(dev, "add", 0)
++    service.wait_line("set ")
++    scs(dev, SCS_ADD, 0)
++    both = service.wait_line("set ")
++
++    # A request the service refuses is declined and changes nothing
 +    service.answer = "err refused\n"
 +    mscs(dev, "change", 37)
 +    service.wait_line("set ")
 +    service.answer = "ok\n"
-+
-+    if "OK" not in dev.request("SCS scs_id=1 remove"):
-+        raise Exception("SCS remove failed")
-+    ev = dev.wait_event(["CTRL-EVENT-SCS-RESULT"], timeout=3)
-+    if ev is None or "status_code=0" not in ev:
-+        raise Exception("Unexpected SCS result: " + str(ev))
-+    line = service.wait_line("set ")
-+    if line != "set %s 0 %s mscs=f0/7/12641/5f\n" % (ifname, sta):
-+        raise Exception("Unexpected request: " + line)
++    service.wait_held(ifname, sta, both)
 +
 +    dev.request("DISCONNECT")
 +    dev.wait_disconnected()
 +    line = service.wait_line("del ")
 +    if line != "del %s %s\n" % (ifname, sta):
 +        raise Exception("Unexpected request: " + line)
++    service.wait_held(ifname, sta, None)
 +
 +def test_ap_mscs_scs_service_slow(dev, apdev):
 +    """AP MSCS with a slow classification service"""
@@ -1542,23 +1830,102 @@ index 000000000..483a20d04
 +    connect(dev)
 +
 +    # hostapd keeps serving while the service takes its time
-+    service.delay = 0.6
-+    cmd = "MSCS add up_bitmap=F0 up_limit=7 stream_timeout=12345 frame_classifier=045F"
-+    if "OK" not in dev.request(cmd):
++    service.delay = 0.3
++    if "OK" not in dev.request(MSCS_ADD):
 +        raise Exception("MSCS add failed")
 +    service.wait_line("set ")
 +    start = time.time()
 +    if "PONG" not in hapd.request("PING"):
 +        raise Exception("hostapd did not answer")
-+    if time.time() - start > 0.3:
++    if time.time() - start > 0.2:
 +        raise Exception("hostapd waited for the service")
 +    ev = dev.wait_event(["CTRL-EVENT-MSCS-RESULT"], timeout=3)
 +    if ev is None or "status_code=0" not in ev:
 +        raise Exception("Unexpected MSCS result: " + str(ev))
 +
-+    # An answer later than 0.8 s declines the request
++    # Without an answer within 0.5 s the request is declined, in time for
++    # the STA, which waits 1 s for an SCS Response
 +    service.delay = 1.2
++    start = time.time()
++    scs(dev, SCS_ADD, 37)
++    if time.time() - start > 0.8:
++        raise Exception("SCS answered after %.2f s" % (time.time() - start))
++
++def test_ap_mscs_scs_service_late(dev, apdev):
++    """AP MSCS and SCS: the service applies a request but answers late"""
++    run_qm(dev, apdev, run_ap_mscs_scs_service_late)
++
++def run_ap_mscs_scs_service_late(dev, hapd, service):
++    connect(dev)
++    ifname = hapd.ifname
++    sta = dev.own_addr()
++
++    # The STA is declined; the service, which applied the request, is told
++    # again what the STA has: nothing
++    service.delay = 1
++    mscs(dev, "add", 37)
++    service.wait_line("set ")
++    service.delay = 0
++    service.wait_held(ifname, sta, None)
++
++    # A late Remove still ends the session, at once and at the service
++    mscs(dev, "add", 0)
++    service.wait_line("set ")
++    service.delay = 1
++    mscs(dev, "remove", 97)
++    service.delay = 0
++    service.wait_held(ifname, sta, None)
++
++    # A late Change leaves the session the STA had
++    mscs(dev, "add", 0)
++    added = service.wait_line("set ")
++    service.delay = 1
 +    mscs(dev, "change", 37)
++    service.delay = 0
++    service.wait_held(ifname, sta, added)
++
++def test_ap_mscs_scs_service_late_leave(dev, apdev):
++    """AP MSCS: the STA leaves before the service answers late"""
++    run_qm(dev, apdev, run_ap_mscs_scs_service_late_leave)
++
++def run_ap_mscs_scs_service_late_leave(dev, hapd, service):
++    connect(dev)
++    ifname = hapd.ifname
++    sta = dev.own_addr()
++
++    service.delay = 1.5
++    mscs(dev, "add", 37)
++    service.delay = 0
++    dev.request("DISCONNECT")
++    dev.wait_disconnected()
++    # The service applied the request after the STA left: no classification
++    # of it may stay
++    service.wait_held(ifname, sta, None, timeout=4)
++
++def test_ap_mscs_scs_service_order(dev, apdev):
++    """AP MSCS and SCS: one line at a time, in order, with a slow service"""
++    run_qm(dev, apdev, run_ap_mscs_scs_service_order, concurrent=True)
++
++def run_ap_mscs_scs_service_order(dev, hapd, service):
++    connect(dev)
++    ifname = hapd.ifname
++    sta = dev.own_addr()
++
++    # The first request takes the service 1.5 s; the next ones are quick,
++    # but none may start while it is still at work
++    service.delay = 1.5
++    mscs(dev, "add", 37)
++    service.delay = 0
++    scs(dev, SCS_ADD, 37)
++    time.sleep(1.5)
++    mscs(dev, "add", 0)
++    added = service.wait_line("set ", timeout=3)
++    service.wait_held(ifname, sta, added)
++    if service.max_active != 1:
++        raise Exception("%d lines with the service at once" %
++                        service.max_active)
++    if service.applied[-1] != added:
++        raise Exception("Applied out of order: " + str(service.applied))
 +
 +def test_ap_mscs_scs_service_disable_enable(dev, apdev):
 +    """AP MSCS after the BSS was disabled and enabled"""
@@ -1568,7 +1935,7 @@ index 000000000..483a20d04
 +    connect(dev)
 +    mscs(dev, "add", 0)
 +    service.wait_line("set ")
-+    mscs(dev, "remove", 0)
++    mscs(dev, "remove", 97)
 +    service.wait_line("del ")
 +
 +    hapd.disable()
@@ -1579,6 +1946,22 @@ index 000000000..483a20d04
 +    # The frames are registered again for the BSS that started again
 +    mscs(dev, "add", 0)
 +    service.wait_line("set ")
++
++def test_ap_mscs_scs_service_off(dev, apdev):
++    """AP MSCS and SCS turned off while the frames stay registered"""
++    run_qm(dev, apdev, run_ap_mscs_scs_service_off)
++
++def run_ap_mscs_scs_service_off(dev, hapd, service):
++    connect(dev)
++    hapd.set("mscs", "0")
++    hapd.set("scs", "0")
++    if "OK" not in hapd.request("UPDATE_BEACON"):
++        raise Exception("UPDATE_BEACON failed")
++    # The STA still gets an answer
++    mscs(dev, "add", 37)
++    scs(dev, SCS_ADD, 37)
++    if service.lines:
++        raise Exception("The service was asked: " + str(service.lines))
 diff --git a/wpa_supplicant/Android.mk b/wpa_supplicant/Android.mk
 index 8efd0c979..5097f8750 100644
 --- a/wpa_supplicant/Android.mk
