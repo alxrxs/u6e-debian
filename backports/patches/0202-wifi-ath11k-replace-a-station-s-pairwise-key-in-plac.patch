@@ -20,7 +20,8 @@ NL80211_EXT_FEATURE_CAN_REPLACE_PTK0, which hostapd and wpa_supplicant
 read as a safe PTK0 rekey. Frames decrypted with the old key in that
 window reach mac80211 with their PN already checked by the REO; a TKIP
 fragment chain completed in it, whose MIC ath11k checks itself, is
-dropped, as the key is no longer in peer->keys. A firmware restart, after
+dropped, as the key is no longer in peer->keys. A new key whose install
+fails leaves the old one to the work, which removes it. A firmware restart, after
 which mac80211 adds the station again, cancels a removal still queued
 before the station's ath11k state is cleared. In raw mode mac80211 does
 the crypto and assigns the PN, so the feature is not advertised there.
@@ -41,13 +42,13 @@ index 1 becomes the transmit key as soon as it is installed, and
 WMI_VDEV_INSTALL_KEY_CMDID has no flag to install a key for receive
 only.
 
-Assisted-by: LLM
+Assisted-by: Claude:claude-opus-5-5
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 ---
  drivers/net/wireless/ath/ath11k/core.h  |   8 ++
  drivers/net/wireless/ath/ath11k/dp_rx.c |   5 +
- drivers/net/wireless/ath/ath11k/mac.c   | 119 +++++++++++++++++++++++-
- 3 files changed, 131 insertions(+), 1 deletion(-)
+ drivers/net/wireless/ath/ath11k/mac.c   | 122 +++++++++++++++++++++++-
+ 3 files changed, 134 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/ath11k/core.h
 index 018482e..b5ae995 100644
@@ -85,7 +86,7 @@ index dd1cbdf..185c64d 100644
  	data = msdu->data + head_len;
  	data_len = msdu->len - head_len - tail_len;
 diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
-index ece693e..4ed8b80 100644
+index ece693e..20302f5 100644
 --- a/drivers/net/wireless/ath/ath11k/mac.c
 +++ b/drivers/net/wireless/ath/ath11k/mac.c
 @@ -4602,6 +4602,83 @@ static int ath11k_clear_peer_keys(struct ath11k_vif *arvif,
@@ -139,9 +140,9 @@ index ece693e..4ed8b80 100644
 +
 +/* mac80211 ends a station's block-ack agreements for a pairwise rekey, but
 + * with protected management frames its DELBAs go out under the replaced key
-+ * and are dropped. A station that ended its receive agreements that way
-+ * leaves the firmware aggregating to it under none, and its downlink
-+ * collapses. Restart the firmware's agreements under the new key.
++ * and are dropped: a station that ended its receive agreements that way is
++ * left with the firmware still aggregating to it under none. Restart the
++ * firmware's agreements under the new key.
 + */
 +static void ath11k_mac_restart_tx_ba(struct ath11k_vif *arvif,
 +				     struct ieee80211_sta *sta)
@@ -181,7 +182,7 @@ index ece693e..4ed8b80 100644
  	const u8 *peer_addr;
  	int ret = 0;
  	u32 flags = 0;
-@@ -4767,6 +4844,30 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+@@ -4767,6 +4844,28 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
  	else
  		flags = WMI_KEY_GROUP;
  
@@ -205,14 +206,24 @@ index ece693e..4ed8b80 100644
 +		}
 +		ptk_replace = arsta->ptk_del_pending &&
 +			      arsta->ptk_del_idx == key->keyidx;
-+		if (ptk_replace)
-+			arsta->ptk_del_pending = false;
 +	}
 +
  	ath11k_dbg(ar->ab, ATH11K_DBG_MAC,
  		   "%s for peer %pM on vdev %d flags 0x%X, type = %d, num_sta %d\n",
  		   cmd == SET_KEY ? "SET_KEY" : "DEL_KEY", peer_addr, arvif->vdev_id,
-@@ -4988,6 +5089,8 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+@@ -4840,6 +4939,11 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 			ath11k_warn(ab, "ath11k_install_key failed (%d)\n", ret);
+ 			goto exit;
+ 		}
++		/* Installed over the old key, which ptk_del_wk then leaves;
++		 * a failed install leaves it to ptk_del_wk to remove.
++		 */
++		if (ptk_replace)
++			arsta->ptk_del_pending = false;
+ 
+ 		ret = ath11k_dp_peer_rx_pn_replay_config(arvif, peer_addr, cmd, key);
+ 		if (ret) {
+@@ -4988,6 +5092,8 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
  	}
  unlock:
  	spin_unlock_bh(&ab->base_lock);
@@ -221,7 +232,7 @@ index ece693e..4ed8b80 100644
  exit:
  	mutex_unlock(&ar->conf_mutex);
  	return ret;
-@@ -10779,18 +10882,26 @@ static int ath11k_mac_op_sta_state(struct ieee80211_hw *hw,
+@@ -10779,18 +10885,26 @@ static int ath11k_mac_op_sta_state(struct ieee80211_hw *hw,
  	     new_state == IEEE80211_STA_NOTEXIST)) {
  		cancel_work_sync(&arsta->update_wk);
  		cancel_work_sync(&arsta->set_4addr_wk);
@@ -248,7 +259,7 @@ index ece693e..4ed8b80 100644
  
  		ret = ath11k_mac_station_add(ar, vif, sta);
  		if (ret)
-@@ -11529,6 +11640,12 @@ static int __ath11k_mac_register(struct ath11k *ar)
+@@ -11529,6 +11643,12 @@ static int __ath11k_mac_register(struct ath11k *ar)
  
  	wiphy_ext_feature_set(ar->hw->wiphy, NL80211_EXT_FEATURE_CQM_RSSI_LIST);
  	wiphy_ext_feature_set(ar->hw->wiphy, NL80211_EXT_FEATURE_STA_TX_PWR);

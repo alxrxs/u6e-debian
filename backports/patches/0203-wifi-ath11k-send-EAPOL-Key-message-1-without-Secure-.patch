@@ -34,10 +34,10 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  1 file changed, 51 insertions(+)
 
 diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
-index 4ed8b80..18ecf19 100644
+index 20302f5..a4d53cb 100644
 --- a/drivers/net/wireless/ath/ath11k/mac.c
 +++ b/drivers/net/wireless/ath/ath11k/mac.c
-@@ -7107,6 +7107,54 @@ static int ath11k_mac_tx_over_wmi(struct ath11k *ar, struct sk_buff *skb,
+@@ -7110,6 +7110,54 @@ static int ath11k_mac_tx_over_wmi(struct ath11k *ar, struct sk_buff *skb,
  	return 0;
  }
  
@@ -92,7 +92,7 @@ index 4ed8b80..18ecf19 100644
  static void ath11k_mac_op_tx(struct ieee80211_hw *hw,
  			     struct ieee80211_tx_control *control,
  			     struct sk_buff *skb)
-@@ -7180,6 +7228,9 @@ static void ath11k_mac_op_tx(struct ieee80211_hw *hw,
+@@ -7183,6 +7231,9 @@ static void ath11k_mac_op_tx(struct ieee80211_hw *hw,
  	    test_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags))
  		skb_cb->flags |= ATH11K_SKB_TX_STATUS;
  
