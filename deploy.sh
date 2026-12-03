@@ -131,9 +131,13 @@ if [ $# = 0 ]; then
 	set -- "${aps[@]}"
 fi
 # Everything an AP's image is built from: what this repository puts into it
-# (ap-image.sh's image_tree), the blobs, the site and the two source trees.
+# (ap-image.sh's image_tree), the blobs, the site (site.conf and the root
+# logins it names, which site.conf holds only the path of) and the two source
+# trees.
 tree=$(image_tree) || fail "image_tree: cannot read this checkout's image inputs"
-image=$tree/$(head_of "$BLOBS")/$(sha256sum < site.conf | cut -c1-16)/$(head_of linux-7.2.8)/$(head_of backports-7.2)
+site=$(cat site.conf "$ROOT_AUTHORIZED_KEYS" | sha256sum | cut -c1-16) ||
+	fail "cannot read site.conf or ROOT_AUTHORIZED_KEYS ($ROOT_AUTHORIZED_KEYS)"
+image=$tree/$(head_of "$BLOBS")/$site/$(head_of linux-7.2.8)/$(head_of backports-7.2)
 # One deploy of this tree at a time (prune.sh takes the same lock), so two
 # never have two APs down at once.
 mkdir -p images

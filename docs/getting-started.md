@@ -124,7 +124,7 @@ Steps 5 to 8 need arm64 userland. They run on the native builder when `NATIVE_BU
 
 ### Which access points are booted
 
-An image's inputs are: the parts of this repository that go into an image (the list `IMAGE_PATHS` in `ap-image.sh`, plus the `Cargo.lock` entries of the agent and its helpers alone), the `$BLOBS` commit, `site.conf` and the two source trees.
+An image's inputs are: the parts of this repository that go into an image (the list `IMAGE_PATHS` in `ap-image.sh`, plus the `Cargo.lock` entries of the agent and its helpers alone), the `$BLOBS` commit, `site.conf` with the root logins it names (`ROOT_AUTHORIZED_KEYS`) and the two source trees.
 
 For each access point, `deploy.sh` compares these inputs with those of the image it runs (`stamps/ap-<ap>`):
 

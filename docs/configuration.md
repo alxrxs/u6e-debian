@@ -255,6 +255,6 @@ These are under test. They change what an image does, so an image built without 
 
 ## Applying changes
 
-- **Any edit to `site.conf` changes every image.** The file's checksum is one of each image's inputs, so the next `deploy.sh` builds new images and boots every access point.
+- **Any edit to `site.conf` or to the file `ROOT_AUTHORIZED_KEYS` names changes every image.** Their checksum is one of each image's inputs, so the next `deploy.sh` builds new images and boots every access point.
 - **Wi-Fi changes without a reboot.** `U6E_AP=ap1 boot/wifi-up.sh` installs the current Wi-Fi configuration on a running access point and restarts `u6e-wifi`. This drops any configuration the controller applied live since boot, and clients reconnect.
 - **Live changes through the controller.** With `CONFIG_KEY` set, the controller can apply a new Wi-Fi configuration with the least disruption each radio allows. See [Operations](operations.md#live-wi-fi-configuration).

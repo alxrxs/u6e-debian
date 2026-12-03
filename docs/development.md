@@ -120,7 +120,7 @@ See [Testing](testing.md) for what the tests cover and which need privileges.
 [Getting started](getting-started.md#what-deploysh-does) lists `deploy.sh`'s steps. Two keys decide what is rebuilt:
 
 - **Step stamps** (`stamps/<step>`): each step's inputs (commit IDs of trees and paths, package versions). A step runs only when they changed.
-- **The image key** (`ap-image.sh`'s `image_tree`): a hash of the paths in `IMAGE_PATHS` at `HEAD` and of the `Cargo.lock` entries of the access point's binaries and their dependencies. Together with the `$BLOBS` commit, `site.conf` and the two trees, it decides whether an access point needs a new image.
+- **The image key** (`ap-image.sh`'s `image_tree`): a hash of the paths in `IMAGE_PATHS` at `HEAD` and of the `Cargo.lock` entries of the access point's binaries and their dependencies. Together with the `$BLOBS` commit, `site.conf` with the root logins it names (`ROOT_AUTHORIZED_KEYS`) and the two trees, it decides whether an access point needs a new image.
 
 The keys are computed from committed content (`HEAD`), so commit a change before deploying it.
 
