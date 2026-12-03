@@ -12,7 +12,7 @@ u6e-qos serve     # answer hostapd's requests on the socket systemd passes, one 
 
 ## How it runs
 
-`u6e-qos.socket` listens on `/run/u6e-qos/sock` (`root:root`, 0600); hostapd's first request starts `u6e-qos.service`, which keeps running and answers every later one. It takes the connections one at a time, in the order they came (the kernel queues them in that order), and closes each once it has answered, so a request is applied only after every earlier one. A request takes it 50 to 80 ms on an access point (nft replacing the table, ECM's deceleration), well inside the 0.5 s hostapd has to answer a client; the helper stays running because starting one in its sandbox takes about 0.6 s. hostapd names the socket in `qos_mgmt_socket` (`boot/wifi-up.sh`), and the agent's configuration check allows no other.
+`u6e-qos.socket` listens on `/run/u6e-qos/sock` (`root:root`, 0600); hostapd's first request starts `u6e-qos.service`, which keeps running and answers every later one. It takes the connections one at a time, in the order they came (the kernel queues them in that order), and closes each once it has answered, so a request is applied only after every earlier one. A request takes it 35 to 60 ms on an access point (nft replacing the table, ECM's deceleration), well inside the 0.5 s hostapd has to answer a client; the helper stays running because starting one in its sandbox takes about 0.6 s. hostapd names the socket in `qos_mgmt_socket` (`boot/wifi-up.sh`), and the agent's configuration check allows no other.
 
 | Aspect | Value |
 |---|---|
