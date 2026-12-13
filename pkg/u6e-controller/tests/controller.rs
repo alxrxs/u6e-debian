@@ -5117,6 +5117,17 @@ fn identity_sessions_timeline_and_auth_problems() {
         (&json!("EAP-TLS"), &json!(false))
     );
 
+    // RADIUS's reject comes from the log reader and the timeout from the
+    // AP: the reject alone is one failed attempt, so wait for both.
+    wait_for("the client's EAP timeout listed", || {
+        let p = json_get(r.c.http, "/api/auth-problems");
+        p["clients"].as_array().is_some_and(|c| {
+            c.len() == 1
+                && c[0]["mac"] == "02:00:00:00:00:02"
+                && c[0]["attempts"] == 2
+                && c[0]["ap_side"]["kind"] == "eap-timeout"
+        })
+    });
     let problems = json_get(r.c.http, "/api/auth-problems");
     let rows = problems["clients"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "{problems}");
