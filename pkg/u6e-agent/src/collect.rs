@@ -1326,6 +1326,18 @@ mod tests {
         }
     }
 
+    /// The fixture's interfaces, stored as if nl80211 had just listed them
+    /// for the hostapd sockets in `paths`. The test has no nl80211 of its
+    /// own: the interfaces outlast hostapd, so the list stays whole while
+    /// its sockets go.
+    fn store_ifaces(c: &mut Collector, paths: &Paths) {
+        c.ifaces.store(
+            nl80211::parse_interfaces(INTERFACES),
+            bss_order(&paths.hostapd),
+            Instant::now(),
+        );
+    }
+
     /// hostapd exiting unlinks its control sockets: the radios stay, down,
     /// with no BSS and no station.
     #[test]
@@ -1343,11 +1355,7 @@ mod tests {
         answering_hostapds(&paths.hostapd, &ORDER);
         link_radios(&paths.sys());
         let mut c = Collector::with_paths(paths.clone());
-        c.ifaces.store(
-            nl80211::parse_interfaces(INTERFACES),
-            order(),
-            Instant::now(),
-        );
+        store_ifaces(&mut c, &paths);
         let state = |s: &Snapshot| {
             s.radios
                 .iter()
@@ -1367,6 +1375,9 @@ mod tests {
         for bss in ["wlan6", "wlan6-1"] {
             fs::remove_file(paths.hostapd.join(bss)).unwrap();
         }
+        // The sockets changed, so the collector would read the interfaces
+        // again. Give it the fixture list for the shorter order.
+        store_ifaces(&mut c, &paths);
         let snap = c.snapshot(2);
         assert_eq!(state(&snap)[2], ("radio6".into(), Band::B6, 0, false));
         assert!(snap.radios[..2].iter().all(|r| r.up));
@@ -1375,6 +1386,7 @@ mod tests {
         for bss in ORDER {
             let _ = fs::remove_file(paths.hostapd.join(bss));
         }
+        store_ifaces(&mut c, &paths);
         let snap = c.snapshot(3);
         assert_eq!(
             state(&snap),
