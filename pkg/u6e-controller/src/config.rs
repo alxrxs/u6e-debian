@@ -122,7 +122,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use u6e_proto::mac;
-use u6e_proto::msg::{Binding, GuardConfig, Limit, LimitTarget, Rate, check_limits};
+use u6e_proto::msg::{Binding, GuardConfig, Limit, LimitTarget, Rate, VLAN_IDS, check_limits};
 
 use crate::{configs, leases, macauth, mtls, presence, radius, rf, roaming, rollout, theme};
 
@@ -721,7 +721,7 @@ fn mac_auth_settings(file: MacAuthFile) -> Result<macauth::Settings, ConfigError
     if file.vlans.is_empty() || file.vlans.len() > 64 {
         return Err(bad("vlans: 1 to 64 are listed".into()));
     }
-    if file.vlans.iter().any(|v| !(1..=4094).contains(v)) {
+    if file.vlans.iter().any(|v| !VLAN_IDS.contains(v)) {
         return Err(bad("vlans: each is 1 to 4094".into()));
     }
     if file.ssids.is_empty() || file.ssids.iter().any(|s| s.is_empty() || s.len() > 32) {
@@ -808,17 +808,13 @@ fn limits(file: LimitsFile) -> Result<BTreeMap<String, Rate>, ConfigError> {
     Ok(out)
 }
 
-/// The guards' section, checked: real VLANs, each once, and unicast MACs.
+/// The guards' section, checked as the guards check it, each VLAN once.
 fn guards(file: GuardsFile) -> Result<GuardConfig, ConfigError> {
     let mut enforce = file.enforce;
-    if let Some(v) = enforce.iter().find(|v| !(1..=4094).contains(*v)) {
-        return Err(ConfigError::Guards(format!("enforce: {v} is no VLAN")));
-    }
     enforce.sort_unstable();
     enforce.dedup();
     let statics = file.statics.into_iter().map(|s| {
-        let mac = mac::parse(&s.mac).filter(|m| m[0] & 1 == 0);
-        let mac = mac.ok_or_else(|| {
+        let mac = mac::parse(&s.mac).ok_or_else(|| {
             ConfigError::Guards(format!("static: {:?} is no client's MAC", s.mac))
         })?;
         Ok(Binding {
@@ -827,12 +823,14 @@ fn guards(file: GuardsFile) -> Result<GuardConfig, ConfigError> {
             expires_ms: None,
         })
     });
-    Ok(GuardConfig {
+    let guards = GuardConfig {
         enforce,
         statics: statics.collect::<Result<_, _>>()?,
         dhcp_servers: file.dhcp_servers,
         dhcp_relays: file.dhcp_relays,
-    })
+    };
+    guards.check().map_err(ConfigError::Guards)?;
+    Ok(guards)
 }
 
 /// Whether `s` is `host:port`: a name or IPv4 address, or an IPv6 one in

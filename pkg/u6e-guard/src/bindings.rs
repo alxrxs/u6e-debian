@@ -10,10 +10,10 @@
 //! alike. The table counts its changes, so a reader can tell when to look
 //! again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
-use u6e_proto::msg::Binding;
+use u6e_proto::msg::{BINDINGS_MAX, Binding};
 
 /// Now, on both clocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,9 +73,15 @@ impl Held {
 
 #[derive(Debug, Default)]
 pub struct Bindings {
-    held: BTreeMap<([u8; 6], Ipv4Addr), Held>,
+    held: Table,
+    /// The same bindings by address, which every connection a client opens
+    /// is looked up by.
+    owners: BTreeSet<(Ipv4Addr, [u8; 6])>,
     /// Counts the changes to the table.
     pub generation: u64,
+    /// A lease was not learnt since the last [`Bindings::expire`]: the table
+    /// is full.
+    pub full: bool,
 }
 
 type Table = BTreeMap<([u8; 6], Ipv4Addr), Held>;
@@ -87,12 +93,23 @@ impl Bindings {
         change(&mut self.held);
         self.held.retain(|_, h| !h.empty());
         if self.list(now) != before {
-            self.generation += 1;
+            self.changed();
         }
     }
 
-    /// An acknowledgement of `ip` for `mac`, for `lease_ms`.
+    fn changed(&mut self) {
+        self.owners = self.held.keys().map(|(mac, ip)| (*ip, *mac)).collect();
+        self.generation += 1;
+    }
+
+    /// An acknowledgement of `ip` for `mac`, for `lease_ms`; past
+    /// [`BINDINGS_MAX`] a new one is not learnt, as whoever can forge a
+    /// server's answers could otherwise grow the table without end.
     pub fn learn(&mut self, mac: [u8; 6], ip: Ipv4Addr, lease_ms: u64, now: Clock) {
+        if self.held.len() >= BINDINGS_MAX && !self.bound(mac, ip) {
+            self.full = true;
+            return;
+        }
         self.change(now, |held| {
             let h = held.entry((mac, ip)).or_default();
             h.learned = h.learned.max(Some(now.boot_ms.saturating_add(lease_ms)));
@@ -102,6 +119,9 @@ impl Bindings {
     /// The client gave `ip` back: neither the seed nor what was seen here
     /// binds it any longer.
     pub fn release(&mut self, mac: [u8; 6], ip: Ipv4Addr, now: Clock) {
+        if !self.bound(mac, ip) {
+            return;
+        }
         self.change(now, |held| {
             if let Some(h) = held.get_mut(&(mac, ip)) {
                 h.learned = None;
@@ -139,8 +159,9 @@ impl Bindings {
         let before = self.held.len();
         self.held.retain(|_, h| h.holds(now));
         if self.held.len() != before {
-            self.generation += 1;
+            self.changed();
         }
+        self.full = false;
     }
 
     pub fn bound(&self, mac: [u8; 6], ip: Ipv4Addr) -> bool {
@@ -159,8 +180,8 @@ impl Bindings {
         if self.bound(not, ip) {
             return None;
         }
-        let mut held = self.held.keys();
-        held.find(|(_, i)| *i == ip).map(|(m, _)| *m)
+        let holders = (ip, [0; 6])..=(ip, [0xff; 6]);
+        self.owners.range(holders).next().map(|(_, m)| *m)
     }
 
     /// The bindings in force, by MAC and address.
@@ -277,6 +298,28 @@ mod tests {
         assert_eq!(t.owner(ip(10), A), None);
         assert_eq!(t.owner(ip(10), B), None);
         assert!(t.owner(ip(10), [2, 0, 0, 0, 0, 3]).is_some());
+    }
+
+    #[test]
+    fn a_full_table_learns_no_more() {
+        let now = at(1000, 1000);
+        let mut t = Bindings::default();
+        let leases: Vec<Binding> = (0..BINDINGS_MAX as u32)
+            .map(|i| Binding {
+                mac: A,
+                ip: (0x0a00_0000 + i).into(),
+                expires_ms: Some(5000),
+            })
+            .collect();
+        t.seed(&leases, now);
+        t.learn(B, ip(10), 9000, now);
+        assert!(t.full && !t.bound(B, ip(10)));
+        // One it holds is renewed all the same; with room again it learns.
+        t.learn(A, leases[0].ip, 9000, now);
+        t.expire(at(5000, 5000));
+        assert!(!t.full && t.bound(A, leases[0].ip));
+        t.learn(B, ip(10), 9000, at(5000, 5000));
+        assert_eq!(t.owner(ip(10), A), Some(B));
     }
 
     #[test]

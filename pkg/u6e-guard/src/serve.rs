@@ -21,7 +21,7 @@ use u6e_proto::frame::{read_frame, write_frame};
 use u6e_proto::guard::{Reply, Request};
 use u6e_proto::local::{self, poll, pollfd};
 use u6e_proto::log::Failures;
-use u6e_proto::msg::{Binding, Guard, GuardConfig};
+use u6e_proto::msg::{BINDINGS_MAX, Guard, check_bindings};
 use u6e_proto::packet::PacketSocket;
 
 use crate::bindings::Clock;
@@ -37,8 +37,6 @@ use crate::services::Table;
 const BURST: usize = 256;
 /// The longest a client may take to send its request or read the answer.
 const CLIENT_WAIT: Duration = Duration::from_secs(1);
-/// Bindings a seed or a mode may carry at most.
-const MAX_BINDINGS: usize = 16_384;
 /// How often what tc and the socket dropped is read: while enforcing, a read
 /// runs tc.
 const COUNTS_EVERY: Duration = Duration::from_secs(30);
@@ -159,6 +157,13 @@ impl<'a> Server<'a> {
         let scanned = ports::scan(&self.cfg.net).and_then(|ports| self.watch(ports));
         self.note("ports", &scanned);
         let now = Clock::now();
+        let learnt = match self.guards.bindings.full {
+            true => Err(io::Error::other(format!(
+                "{BINDINGS_MAX} are held: no more leases are learnt"
+            ))),
+            false => Ok(()),
+        };
+        self.note("bindings", &learnt);
         self.guards.expire(now);
         self.services.expire(now.boot_ms);
         if self.refused {
@@ -273,14 +278,14 @@ impl<'a> Server<'a> {
                     services,
                 }
             }
-            Request::Seed(leases) => match check(&leases) {
+            Request::Seed(leases) => match check_bindings(&leases) {
                 Err(why) => Reply::Refused(why),
                 Ok(()) => {
                     self.guards.bindings.seed(&leases, now);
                     Reply::Done
                 }
             },
-            Request::Mode(c) => match mode(&c) {
+            Request::Mode(c) => match c.check() {
                 Err(why) => Reply::Refused(why),
                 Ok(()) => {
                     if c.enforce != self.enforce {
@@ -324,27 +329,13 @@ impl<'a> Server<'a> {
     }
 }
 
-fn check(bindings: &[Binding]) -> Result<(), String> {
-    if bindings.len() > MAX_BINDINGS {
-        return Err(format!("{} bindings, past {MAX_BINDINGS}", bindings.len()));
-    }
-    Ok(())
-}
-
-fn mode(c: &GuardConfig) -> Result<(), String> {
-    if let Some(v) = c.enforce.iter().find(|v| !(1..=4094).contains(*v)) {
-        return Err(format!("VLAN {v} is no VLAN"));
-    }
-    check(&c.statics)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixDatagram;
     use std::thread;
-    use u6e_proto::msg::EventKind;
+    use u6e_proto::msg::{Binding, EventKind, GuardConfig};
 
     use crate::ports::tests::netdev;
     use u6e_proto::testing::TestDir;
@@ -445,9 +436,9 @@ mod tests {
         };
         assert_eq!(
             ask(&dir, &Request::Mode(bad)).unwrap(),
-            Reply::Refused("VLAN 4095 is no VLAN".into())
+            Reply::Refused("enforce: 4095 is no VLAN".into())
         );
-        let many = vec![leased; MAX_BINDINGS + 1];
+        let many = vec![leased; BINDINGS_MAX + 1];
         assert!(matches!(
             ask(&dir, &Request::Seed(many)).unwrap(),
             Reply::Refused(_)

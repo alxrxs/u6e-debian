@@ -16,6 +16,7 @@
 use std::fmt;
 use std::net::IpAddr;
 
+use u6e_proto::msg::VLAN_IDS;
 use u6e_proto::{mac, netdev};
 
 /// The TCLAS Type 4 mask bits the classification applies.
@@ -94,7 +95,12 @@ impl Request {
             ["set", bss, vlan, sta, ref rest @ ..] => {
                 let mut s = Sta {
                     bss: bss_name(bss)?,
-                    vlan: number(vlan, 1, 4094, "VLAN ID")?,
+                    vlan: number(
+                        vlan,
+                        (*VLAN_IDS.start()).into(),
+                        (*VLAN_IDS.end()).into(),
+                        "VLAN ID",
+                    )?,
                     mac: station(sta)?,
                     mscs: None,
                     scs: Vec::new(),

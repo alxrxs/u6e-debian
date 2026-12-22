@@ -45,7 +45,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 use tokio::time::{interval, sleep};
 use u6e_proto::mac;
-use u6e_proto::msg::CommandKind;
+use u6e_proto::msg::{CommandKind, VLAN_IDS};
 
 use crate::actions::{self, Ctx, Via, Web};
 use crate::fetch;
@@ -335,12 +335,13 @@ fn read_group(
     unread: &mut Vec<String>,
 ) {
     let vlan = g.get("id").and_then(Value::as_u64);
-    let Some(vlan) = vlan.filter(|v| (1..=4094).contains(v)) else {
+    let vlan = vlan.and_then(|v| u16::try_from(v).ok());
+    let Some(vlan) = vlan.filter(|v| VLAN_IDS.contains(v)) else {
         unread.push(format!("group {group}: no VLAN 1-4094"));
         return;
     };
     // Its devices are still read: they show where they were meant to go.
-    if !vlans.contains(&(vlan as u16)) {
+    if !vlans.contains(&vlan) {
         unread.push(format!(
             "group {group}: VLAN {vlan} is not one of the site's"
         ));
@@ -375,7 +376,7 @@ fn read_group(
             .and_then(Value::as_str)
             .unwrap_or_default();
         let entry = Entry {
-            vlan: vlan as u16,
+            vlan,
             group: group.to_owned(),
             description: description.to_owned(),
         };

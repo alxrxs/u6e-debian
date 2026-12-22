@@ -3,6 +3,7 @@
 //! order) bumps [`crate::PROTOCOL`].
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
 
@@ -580,6 +581,15 @@ pub struct Violation {
     pub repeats: u32,
 }
 
+/// The VLAN IDs a network may have (IEEE 802.1Q: 0 is no VLAN, 4095 is
+/// reserved).
+pub const VLAN_IDS: RangeInclusive<u16> = 1..=4094;
+
+/// The most bindings a seed or a mode carries, and the guards' table holds
+/// before it learns no more: four /20 networks' worth, whose list still
+/// fits a frame three times over.
+pub const BINDINGS_MAX: usize = 16_384;
+
 /// How the client guards run.
 ///
 /// On the wire: a change to it bumps [`crate::PROTOCOL`].
@@ -595,6 +605,29 @@ pub struct GuardConfig {
     /// acknowledgements bind addresses. Empty, none is learnt.
     pub dhcp_servers: Vec<Ipv4Addr>,
     pub dhcp_relays: Vec<Ipv4Addr>,
+}
+
+impl GuardConfig {
+    /// Why the guards cannot run so, if they cannot.
+    pub fn check(&self) -> Result<(), String> {
+        if let Some(v) = self.enforce.iter().find(|v| !VLAN_IDS.contains(v)) {
+            return Err(format!("enforce: {v} is no VLAN"));
+        }
+        if let Some(b) = self.statics.iter().find(|b| !crate::mac::is_station(b.mac)) {
+            let m = crate::mac::format(b.mac);
+            return Err(format!("static: {m} is no client's MAC"));
+        }
+        check_bindings(&self.statics)
+    }
+}
+
+/// Why `bindings` are more than the guards take, if they are.
+pub fn check_bindings(bindings: &[Binding]) -> Result<(), String> {
+    let n = bindings.len();
+    if n > BINDINGS_MAX {
+        return Err(format!("{n} bindings, past {BINDINGS_MAX}"));
+    }
+    Ok(())
 }
 
 /// The connections the AP forwards, per client, as the NSS connection

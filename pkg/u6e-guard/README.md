@@ -69,7 +69,7 @@ A binding ties a client's MAC to an IPv4 address. Addresses are bound by:
 | The controller's seed from the DHCP servers' leases | Until their expiry, on the wall clock the controller stated them in; each seed replaces the one before |
 | The controller's static list | Until changed |
 
-A client's own DHCP release or decline unbinds what was learnt or seeded. A seed or mode carries at most 16 384 bindings.
+A client's own DHCP release or decline unbinds what was learnt or seeded. A seed or mode carries at most 16 384 bindings, and a table that holds as many learns no more leases, which the journal says.
 
 ## Reporting
 
@@ -130,10 +130,10 @@ The agent connects to `/run/u6e-guard/sock` (members of its group only), one req
 
 | Bound | Value |
 |---|---|
-| Report rate | One per client and guard per minute (4096 clients tracked) |
+| Report rate | One per client and guard per minute (4096 clients and guards tracked; past them the tracking starts over) |
 | Violations kept | 256 |
-| RA offender memory | 1 hour |
-| Bindings in a seed or mode | 16 384 |
+| RA offender memory | 1 hour, 256 clients |
+| Bindings in a seed or mode, and those past which none is learnt | 16 384 |
 | Ports guarded | 160 |
 | Port rescan | Every 2 s |
 | Drop count read | Every 30 s while enforcing |

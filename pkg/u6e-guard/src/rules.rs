@@ -49,8 +49,13 @@ pub const QUIET_MS: u64 = 60_000;
 pub const RA_OFFENDER_MS: u64 = 3_600_000;
 /// A lease acknowledged without its length.
 const LEASE_DEFAULT_MS: u64 = 3_600_000;
-/// Clients tracked by the rate limit at most.
-const QUIET_CAP: usize = 4096;
+/// Clients that sent a rogue advertisement held at most, the one whose hour
+/// ends first given up for a new one, which `tc` gets a filter for each: far
+/// more than an AP has at once.
+pub const RA_OFFENDERS_MAX: usize = 256;
+/// Clients and guards the rate limit tracks at most: past it, it starts
+/// over, and a client may be reported again within its minute.
+const QUIET_MAX: usize = 4096;
 
 #[derive(Debug, Default)]
 pub struct Guards {
@@ -209,6 +214,12 @@ impl Guards {
                     let detail = "advertises itself as a router again, within the hour of a rogue advertisement".into();
                     return offender.then(|| found(Guard::Ra, None, detail, true));
                 };
+                if !offender && self.ra_offenders.len() >= RA_OFFENDERS_MAX {
+                    let first = self.ra_offenders.iter().min_by_key(|(_, until)| **until);
+                    if let Some(mac) = first.map(|(m, _)| *m) {
+                        self.ra_offenders.remove(&mac);
+                    }
+                }
                 self.ra_offenders.insert(src, now.boot_ms + RA_OFFENDER_MS);
                 let drops = offender || ra.lifetime != 0 || !ra.ext.is_empty();
                 let detail = format!("advertises itself as a router: {why}");
@@ -240,9 +251,8 @@ impl Guards {
             *repeats = repeats.saturating_add(1);
             return;
         }
-        if self.quiet.len() >= QUIET_CAP {
-            let fresh = |last: u64| now.boot_ms.saturating_sub(last) < QUIET_MS;
-            self.quiet.retain(|_, (last, _)| fresh(*last));
+        if self.quiet.len() >= QUIET_MAX {
+            self.quiet.clear();
         }
         let repeats = self.quiet.insert((mac, f.guard), (now.boot_ms, 0));
         let v = Violation {
@@ -272,11 +282,15 @@ impl Guards {
         newer.cloned().collect()
     }
 
-    /// Forgets the offenders and bindings whose time is up.
+    /// Forgets the offenders and bindings whose time is up, and the clients
+    /// that did nothing wrong since they were last reported, a minute ago.
     pub fn expire(&mut self, now: Clock) {
         self.bindings.expire(now);
         self.ra_offenders
             .retain(|_, &mut until| until > now.boot_ms);
+        self.quiet.retain(|_, (last, repeats)| {
+            *repeats > 0 || now.boot_ms.saturating_sub(*last) < QUIET_MS
+        });
     }
 }
 
@@ -506,6 +520,27 @@ pub mod tests {
         }
         assert_eq!(g.record.len(), RECORD);
         assert_eq!(g.record.front().unwrap().0, 300 - RECORD as u64 + 1);
+    }
+
+    #[test]
+    fn what_offending_macs_grow_is_bounded() {
+        let mut g = guards(&[]);
+        let mac = |i: usize| [2, 0, 0, 0, (i >> 8) as u8, i as u8];
+        for i in 0..=QUIET_MAX {
+            take(&mut g, true, tagged(mac(i)), 0);
+        }
+        assert!(g.quiet.len() <= QUIET_MAX);
+        assert_eq!(violations(&g).last().unwrap().mac, mac(QUIET_MAX));
+        // Rogue advertisers: the first to end goes.
+        for i in 0..=RA_OFFENDERS_MAX {
+            let ra = ipv6_frame(mac(i), 58, &ra_body(1800, &[]));
+            take(&mut g, true, ra, i as u64);
+        }
+        assert_eq!(g.ra_offenders.len(), RA_OFFENDERS_MAX);
+        assert!(!g.ra_offenders.contains_key(&mac(0)));
+        // Reported a minute ago and quiet since: forgotten.
+        g.expire(now(QUIET_MS + RA_OFFENDERS_MAX as u64));
+        assert!(g.quiet.is_empty());
     }
 
     /// An ARP frame from `mac` tagged for VLAN 0.
