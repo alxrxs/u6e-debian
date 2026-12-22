@@ -1,22 +1,18 @@
-//! The agent listener: one task per connection. The handshake admits only the
-//! keys of configured APs; the key then says which AP the peer is: an agent
-//! that names itself by another host name than that AP's, in its Hello or
-//! later, is turned away and counted. Each end then states its protocol in
-//! the version frame, and an agent of another protocol is turned away,
-//! recorded in the state for the metrics and the UI. The session then takes
-//! the agent's Hello, applies its key frames, deltas, events, flows and
-//! command and configuration results to the state, pings it, sets its tick
-//! and flow cadence from the AP's watchers, and passes on what the state
-//! queues for it (commands, requests for flows, signed configurations,
-//! captures); a capture's chunks are written to its file as they come, each
-//! then acknowledged (`captures`). A connection whose first message opens a
-//! speed test instead of saying Hello is that test's (`speedtest::ap`).
-//! After the first key frame of every connection it gives the AP the
-//! policy's blocks, all of them, since the AP
-//! keeps them in RAM only, the rate limits, all of them, which the AP keeps
-//! only until it restarts, its client guards' mode and the leases they are
-//! seeded with, and checks that it runs the latest configuration signed for
-//! it.
+//! The agent listener: one task per connection.
+//!
+//! The handshake admits only the keys of configured APs, and the key says
+//! which AP the peer is: an agent that names itself by another host name than
+//! that AP's, in its Hello or later, is turned away and counted. Each end then
+//! states its protocol in the version frame; an agent of another protocol is
+//! turned away and recorded for the metrics and the UI. A connection whose
+//! first message opens a speed test instead of saying Hello is that test's
+//! (`speedtest::ap`).
+//!
+//! A session applies what the agent sends to the state, writes a capture's
+//! chunks to its file and acknowledges each (`captures`), pings the agent,
+//! sets its tick and flow cadence from the AP's watchers, and passes on what
+//! the state queues for it. After its first key frame the AP is given what it
+//! may have lost (`Session::process`).
 //!
 //! Received bytes collect in a buffer and are cut into frames only when whole,
 //! so a read cancelled by another branch of the session's `select!` never
@@ -54,32 +50,37 @@ use crate::{HANDSHAKES_MAX, accept_failed, captures, clean, macauth, speedtest};
 /// Longest a handshake, or a write to a stalled peer, may take.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How often a session pings, how long it waits for any word from the peer
-/// before dropping it (as long as the agent waits on its side), how long
-/// an operator waits for a command's result and an apply for an AP's answer
-/// to a configuration, when scans stop, how long a rollout's gate a
-/// restarted controller goes on with waits at least for the AP, how often
-/// the radios are compared with the site file's plan (`rf::live`), and what
-/// the speed tests take.
+/// The controller's waits and intervals, which a test shortens.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
+    /// Between two pings of an agent.
     pub ping: Duration,
+    /// Without a word from the peer, a session is over: as long as the agent
+    /// waits on its side.
     pub silence: Duration,
+    /// For a command's result: an admin's page waits for it, and the longest
+    /// command, a steer, takes 3 s to hear from the client.
     pub command: Duration,
-    /// Longer than the longest install ([`INSTALL_MAX`]), so that the AP's
-    /// own answer comes first: the clients are steered before it, and a link
-    /// that went meanwhile is dialed again after it.
+    /// For an AP's answer to a configuration. Longer than the longest install
+    /// ([`INSTALL_MAX`]), so that the AP's own answer comes first: the clients
+    /// are steered before it, and a link that went meanwhile is dialed again
+    /// after it.
     pub apply: Duration,
+    /// When scans stop.
     pub spectrum: Limits,
-    /// Past the agent's longest redial (`msg::REDIAL_MAX`) and a boot's
-    /// tail.
+    /// What a rollout's gate a restarted controller goes on with gives the AP
+    /// at least: past the agent's longest redial (`msg::REDIAL_MAX`) and a
+    /// boot's tail.
     pub resume: Duration,
+    /// Between two looks whether the radios are as the site file plans them
+    /// (`rf::live`), each of which runs the planner.
     pub reconcile: Duration,
     /// The longest a UI WebSocket is served: the page then connects again,
     /// and its user's groups are judged again.
     pub ui_session: Duration,
     /// How long a write to a UI connection may make no progress before the
-    /// connection is ended (`stall`).
+    /// connection is ended (`stall`): longer than a phone's Wi-Fi takes to
+    /// come back, and nobody waits that long for a page.
     pub ui_stall: Duration,
     /// What the speed tests take.
     pub speedtest: speedtest::Limits,
@@ -312,7 +313,7 @@ struct Session {
     id: u64,
     /// A key frame was asked for and has not come yet.
     awaiting_key: bool,
-    /// The policy's blocks were given to the AP, after its first key frame.
+    /// What follows the first key frame was given to the AP.
     synced: bool,
     pings: u64,
 }
@@ -425,10 +426,15 @@ impl Session {
     }
 
     /// Applies every whole frame received so far; a delta that does not fit,
-    /// or a key frame that is not valid, asks once for a key frame. The first
-    /// key frame applied is followed by the policy's blocks and the check of
-    /// the installed configuration, and flows by lookups of the names of the
-    /// addresses they show. A change to the policy is saved.
+    /// or a key frame that is not valid, asks once for a key frame. A change
+    /// to the policy is saved, and the names of the addresses new flows show
+    /// are looked up.
+    ///
+    /// The first key frame applied is followed by what the AP keeps only until
+    /// it, or its agent, restarts: the policy's blocks and the rate limits, all
+    /// of them, and its client guards' mode with the leases they are seeded
+    /// with; and it is checked for running the latest configuration signed for
+    /// it.
     async fn process(&mut self) -> io::Result<()> {
         let mut used = 0;
         let mut want_key = false;

@@ -18,9 +18,9 @@
 //! Bounded: a client is asked one measurement at a time and at most once
 //! every [`INTERVAL`], an AP carries at most [`PER_AP`] at once (the agent
 //! runs at most 4), and the newest [`RECORDS_MAX`] are kept, in RAM, and any
-//! more only while they are open. They are shown to admins in the live view as `measurements`, newest first,
-//! each BSS heard with its band and power, and named by AP, BSS and SSID
-//! when it is one of the site's.
+//! more only while they are open. They are shown to admins in the live view as
+//! `measurements`, newest first, each BSS heard with its band and power, and
+//! named by AP, BSS and SSID when it is one of the site's.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime};
@@ -44,13 +44,17 @@ use crate::http::{NOT_A_STATION, error, json_response, unsent};
 use crate::state::{Action, Change, State, Waiter};
 use crate::time::unix_ms;
 
-/// The least time between two measurements of one client.
+/// The least time between two measurements of one client: an active one keeps
+/// its radio off its channel for a moment.
 pub const INTERVAL: Duration = Duration::from_secs(5);
-/// The measurements an AP carries at once.
+/// The measurements an AP carries at once: half of what its agent runs, so
+/// that one asked again after a restart of the controller finds room.
 pub const PER_AP: usize = 2;
-/// The measurements kept, newest last.
+/// The measurements kept, newest last: a page's list of them, each with up to
+/// `msg::HEARD_MAX` BSSs.
 pub const RECORDS_MAX: usize = 24;
-/// How long after its request a measurement's report may still come.
+/// How long after its request a measurement's report may still come: the AP
+/// waits 15 s for it, and its link may be dialed again meanwhile.
 pub const LOST_AFTER: Duration = Duration::from_secs(60);
 
 /// Where a measurement is.

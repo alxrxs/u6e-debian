@@ -341,7 +341,7 @@ pub enum ConfigError {
     BadKey(String),
     /// Two APs share a key, so a connection could not be told apart.
     SharedKey(String, String),
-    /// An AP's `hostname` is empty or longer than [`HOSTNAME_MAX`].
+    /// An AP's `hostname` is empty or longer than `HOSTNAME_MAX`.
     BadHostname(String),
     /// Two APs share a host name, so a configuration could not be routed.
     SharedHostname(String, String),
@@ -354,7 +354,7 @@ pub enum ConfigError {
     BadOrigin,
     /// `admin_group` is empty, which no group header could match.
     NoAdminGroup,
-    /// `sticky_dbm` is outside [`STICKY_DBM`].
+    /// `sticky_dbm` is outside `STICKY_DBM`.
     BadSticky,
     /// What this section says cannot be: why.
     Section(&'static str, String),

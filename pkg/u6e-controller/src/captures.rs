@@ -6,7 +6,7 @@
 //! acknowledged, which lets the AP send another. A capture the AP does not
 //! end in its time and a minute is ended here as lost, and one whose AP's
 //! link goes ends with it. The files are kept for [`KEEP`], [`TOTAL_MAX`]
-//! bytes in all and with the newest [`RECORDS_MAX`] captures, the oldest
+//! bytes in all and with the newest `RECORDS_MAX` captures, the oldest
 //! going first; a restarted controller starts with none.
 //!
 //!   POST /api/clients/{mac}/capture  {"secs": 60, "max_mb": 10, "snaplen": 128,

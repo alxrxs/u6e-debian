@@ -1,59 +1,30 @@
 //! The web listener (`listen_http`): the web UI, embedded in the binary, its
 //! JSON API, the operator's actions (`actions`), and the WebSocket that keeps
-//! the UI live.
+//! the UI live. The README lists the routes, which [`router`] serves.
 //!
 //! The UI's files are served under `/assets/<version>/`, the version a hash of
 //! them all, so they can be cached for good and a new binary still reaches
 //! every browser at once; the page itself is revalidated on each load, and
 //! carries the operator's brand and theme, the theme's files served under
-//! `/theme/` (`theme`). The WebSocket's first message names the APs it
-//! watches (`{"subscribe":["ap1"]}` or `{"subscribe":"*"}`, with `"flows":true` for their clients' flows too);
-//! it then gets their state as one JSON `key`, a JSON merge `patch` of what
-//! changed after each update, and their new `events`. While it is open each of
-//! those APs reports every 2 s, and its flows every 10 s (less often for a
-//! large connection table) while the socket asks for them, which it can
-//! change at any time with `{"flows":true|false}`.
+//! `/theme/` (`theme`).
+//!
+//! The WebSocket's first message names the APs it watches
+//! (`{"subscribe":["ap1"]}` or `{"subscribe":"*"}`, with `"flows":true` for
+//! their clients' flows too); it then gets their state as one JSON `key`, a
+//! JSON merge `patch` of what changed after each update, and their new
+//! `events`. While it is open each of those APs reports as one someone
+//! watches (`state::TICK_WATCHED`), and its flows (`state::FLOWS_WATCHED`)
+//! while the socket asks for them, which it can change at any time with
+//! `{"flows":true|false}`.
 //!
 //! `{"spectrum":"<ap>/<radio>"}` on an open socket watches that radio's scan,
 //! starting it if it is not running, and `{"spectrum":null}` stops watching;
 //! it is refused unless the socket's page could act (`actions::refusal`). The
 //! socket then gets the scan's state as `{"spectrum":{…}}` whenever it changes
 //! and each frame as one binary message (the layout is in `spectrum`). While
-//! it watches, it is pinged every second, and one silent for 3 s is dropped:
-//! a page whose network went away lets its scan stop as soon as one closed.
-//!
-//! `GET /api/flows?ap=&client=` is the latest flows, `GET /api/flows/full?ap=`
-//! asks the AP for every connection it forwards (at most every 10 s) and
-//! waits for the answer. `GET /api/config` is each AP's Wi-Fi configuration
-//! by hash (installed, acknowledged, sent last, drift), `GET /api/manage`
-//! whether the controller signs configurations and each AP's kept images and
-//! those it runs, `GET /api/rollouts` the image rollouts with their whole
-//! logs (the WebSocket's view carries both, the rollouts with their last
-//! lines). `GET /api/rf/plan` and `POST /api/rf/apply` are the RF
-//! planner's (`rf`). `GET /api/clients/{mac}/history` is a client's
-//! sessions and timeline, `GET /api/clients/{mac}/traffic` its volumes and,
-//! for an admin, its destinations over the last week (`traffic`), `GET
-//! /api/auth-problems`
-//! the clients that failed to get on in the last day; all read only what
-//! the controller holds.
-//! `GET /api/services?ap=&device=` is what the APs read of mDNS (the site's
-//! view, one AP's table, or one device and those it relates to), `GET
-//! /api/services/see?from=&to=` whether one device's queries for what
-//! another offers are answered (`services`); a service's change is an
-//! event of kind `service`. `GET /api/roaming?client=` is the roams, the
-//! clients sticky now and the steering, of the site or of one client
-//! (`roaming`). `POST /api/aps/{ap}/speedtest` is an admin's speed test of
-//! an AP to the controller (`speedtest::ap`), its progress and result in the
-//! view's `speedtests`; `/api/speedtest` and its routes are a signed-in
-//! viewer's test of their own device (`speedtest::client`). `GET
-//! /api/mac-auth` is RADIUS's MAC authentication mapping as last read, and
-//! `POST /api/clients/{mac}/vlan` an admin's change of one device's entry
-//! (`macauth`). `POST /api/clients/{mac}/measure` is an admin's 802.11k
-//! measurement of a client, what it hears or how it hears its AP
-//! (`measure`), its progress and report in the view's `measurements`, which
-//! only admins are sent.
-//!
-//! A connection whose writes make no progress for 30 s is ended (`stall`).
+//! it watches, it is pinged (`SCAN_PING`), and one silent for
+//! `SCAN_SILENCE` is dropped: a page whose network went away lets its scan
+//! stop as soon as one closed.
 //!
 //! The listener is reached only through the reverse proxy that signs users
 //! in, which names the user in `X-Forwarded-Preferred-Username` and their

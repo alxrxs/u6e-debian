@@ -9,9 +9,9 @@
 //!   POST /api/clients/{mac}/limit  {"down_kbit": n|null, "up_kbit": n|null}
 //!   POST /api/ssids/limit          {"ssid": "...", "down_kbit": ..., "up_kbit": ...}
 //!
-//! Rates are kbit/s; a direction without one is not limited, and neither a
-//! client's limit gone or an SSID's admin limit gone. Admins only, from the
-//! UI's own page (`actions::refusal`).
+//! Rates are kbit/s; a direction without one is not limited. A request without
+//! either clears the limit: the client has none then, the SSID the site
+//! file's. Admins only, from the UI's own page (`actions::refusal`).
 
 use std::collections::BTreeMap;
 

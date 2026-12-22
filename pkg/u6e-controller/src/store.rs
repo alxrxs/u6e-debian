@@ -3,9 +3,10 @@
 //! holds the site's secrets, so every file is 0600. Each file is its format
 //! ([`FORMAT`]) and one frame (`u6e_proto::frame`), written beside the old one
 //! and renamed over it (`u6e_proto::file`), so a crash leaves either; the
-//! bytes of each frame are wiped once used. A file of another format, or that does not decode, is
-//! not read: the controller sets it aside as `<name>.corrupt-<ms>` and goes
-//! on without it, and says so until someone removes it.
+//! bytes of each frame are wiped once used. A file of another format, or that
+//! does not decode, is not read: the controller sets it aside as
+//! `<name>.corrupt-<ms>` and goes on without it, and says so until someone
+//! removes it.
 
 use std::fs;
 use std::io::{self, ErrorKind};

@@ -1868,9 +1868,6 @@ fn actions_require_wifi_admins() {
     assert_eq!(status, 400);
 }
 
-/// Review focus 1: a client blocked, and another unblocked, while its AP is
-/// away is blocked (and let on) when the AP comes back, by the one sync that
-/// makes the AP's blocks the policy's.
 /// The limits an AP is given: each target and its rates.
 fn given(limits: &[u6e_proto::msg::Limit]) -> Vec<(String, Option<u32>, Option<u32>)> {
     use u6e_proto::msg::LimitTarget;
@@ -2272,6 +2269,9 @@ fn a_capture_chunk_out_of_place_stops_it_and_a_gone_link_ends_it() {
     assert_eq!(reason, "the AP's link went");
 }
 
+/// A client blocked, and another unblocked, while its AP is
+/// away is blocked (and let on) when the AP comes back, by the one sync that
+/// makes the AP's blocks the policy's.
 #[test]
 fn block_resent_on_reconnect() {
     let r = controller(Timing::default());
@@ -3095,7 +3095,7 @@ fn a_scan_needs_an_admin_on_the_uis_page() {
     assert_eq!(a.expect_scan(), scan_start("radio5"));
 }
 
-/// Review focus 1: the scan stops 4 s after its last watcher closes the page,
+/// The scan stops 4 s after its last watcher closes the page,
 /// and 4 s after one whose network went was last heard from, so the radio's
 /// scan is off within 5 s.
 #[test]
@@ -3141,7 +3141,7 @@ fn scan_stops_when_last_watcher_leaves() {
     drop(ui);
 }
 
-/// Review focus 3: two watchers of one radio and one of another make one scan
+/// Two watchers of one radio and one of another make one scan
 /// per radio, each frame reaches the watchers of its radio only, and each
 /// radio stops when its own last watcher leaves.
 #[test]

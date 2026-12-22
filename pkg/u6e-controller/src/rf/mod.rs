@@ -486,7 +486,7 @@ pub async fn apply(Ext(web): Ext<Web>, req: HeaderMap, body: Bytes) -> Response 
             }
         }
     }
-    let who = user.clone().unwrap_or_else(|| "(no user)".into());
+    let who = user.clone().unwrap_or_else(|| actions::NO_USER.into());
     let keys: Vec<String> = b.radios.iter().map(|c| c.key.clone()).collect();
     // The lock is held from the fetch to the push: one apply at a time.
     let mut clone = planner.clone.lock().await;

@@ -21,8 +21,8 @@
 //! good one) takes no change until it is fixed in OpenBao. A write whose
 //! answer is lost is settled by reading the mapping again. The description
 //! is the admin's or the client's name, without control or format
-//! characters, [`DESCRIPTION_MAX`] at most. Each change is an action `vlan` on the client,
-//! with the admin's name.
+//! characters, [`DESCRIPTION_MAX`] at most. Each change is an action `vlan` on
+//! the client, with the admin's name.
 //!
 //! A device moved onto a VLAN while it is on one of the MAC-authenticated
 //! `ssids` is then kicked once, 90 s after the write (by when every
@@ -53,7 +53,8 @@ use crate::http::{NOT_A_STATION, error, json_response};
 use crate::state::{Action, Change, Shared, State};
 use crate::time::unix_ms;
 
-/// The most entries the controller lets the mapping hold, unless set.
+/// The most entries the controller lets the mapping hold, unless set: many
+/// times a home's devices, and a page still lists them.
 pub const ENTRIES_MAX: usize = 512;
 /// The longest one request may take: an admin's page waits for a few of them.
 const REQUEST_WAIT: Duration = Duration::from_secs(10);
@@ -65,8 +66,8 @@ const ANSWER_MAX: usize = 1 << 20;
 const WRITE_TRIES: usize = 3;
 /// The longest description, in characters: a line of the page's table.
 pub const DESCRIPTION_MAX: usize = 64;
-/// How often a kicked device is looked for: an AP under no page's eyes
-/// reports no more often, and a station's age is in seconds.
+/// How often a kicked device is looked for: no AP reports more often, and how
+/// long a station has been on is told in seconds.
 const BACK_POLL: Duration = Duration::from_secs(1);
 
 /// An admin's description without its format characters; why it is

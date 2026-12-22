@@ -392,9 +392,8 @@ mod tests {
     }
 
     /// The rate tables give the rates the APs report at the top MCS:
-    /// HT MCS 7 of one stream at 20 MHz, VHT MCS 9 of two at 80 MHz, HE MCS
-    /// 9 of two at 160 MHz,
-    /// and HE MCS 11 of two at 160 MHz.
+    /// HT MCS 7 of one stream at 20 MHz, VHT MCS 9 of two at 80 MHz, and HE
+    /// MCS 9 and 11 of two at 160 MHz.
     #[test]
     fn the_best_rate_is_the_standards_rate_at_the_narrower_width() {
         let best = |c: Option<StationCaps>, w| best_rate_kbps(c.unwrap(), w);

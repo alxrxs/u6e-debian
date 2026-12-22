@@ -45,6 +45,7 @@ use u6e_proto::msg::{
 };
 use u6e_proto::{PROTOCOL, mac};
 
+use crate::actions::NO_USER;
 use crate::captures::{self, Captures};
 use crate::configs::Signer;
 use crate::fetch::Server;
@@ -1467,7 +1468,7 @@ impl State {
         let client = action.mac.map(|m| format!(" {}", mac::format(m)));
         eprintln!(
             "u6e-controller: {} {}{}{}: {}: {}",
-            action.user.as_deref().unwrap_or("(no user)"),
+            action.user.as_deref().unwrap_or(NO_USER),
             action.action,
             client.unwrap_or_default(),
             on.unwrap_or_default(),

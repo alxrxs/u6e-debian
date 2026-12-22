@@ -51,6 +51,9 @@ use crate::rollout::Engine;
 use crate::state::{Action, Shared, State, Unsent, Waiter, action_name};
 use crate::theme;
 
+/// What a log and an image's rollout call a request the sign-in proxy named no
+/// user for.
+pub const NO_USER: &str = "(no user)";
 /// The user the sign-in proxy names.
 pub const USER_HEADER: &str = "x-forwarded-preferred-username";
 /// The user's groups, comma-separated, as the sign-in proxy names them.
@@ -164,7 +167,7 @@ pub fn refusal(req: &HeaderMap, access: &Access, via: Via, what: &str) -> Option
     // Quoted: the client spells what it asks for.
     eprintln!(
         "u6e-controller: {} {what:?} refused: {why}",
-        user(req).as_deref().unwrap_or("(no user)")
+        user(req).as_deref().unwrap_or(NO_USER)
     );
     Some(why)
 }
@@ -248,9 +251,10 @@ pub async fn upgrade(
     if !image_name(&b.image_id) {
         return error(StatusCode::BAD_REQUEST, "image_id is not an image's name");
     }
-    let who = user(&req).unwrap_or_else(|| "(no user)".into());
+    let user = user(&req);
+    let who = user.as_deref().unwrap_or(NO_USER);
     let started = match &web.access.rollouts {
-        Some(engine) => engine.upgrade(&ap, &b.image_id, &who).await,
+        Some(engine) => engine.upgrade(&ap, &b.image_id, who).await,
         None => Err("rollouts are off: the controller has no [rollouts]".into()),
     };
     match started {
@@ -258,7 +262,7 @@ pub async fn upgrade(
         Err(why) => {
             web.state.write().record(Action {
                 at: SystemTime::now(),
-                user: Some(who),
+                user,
                 action: "upgrade",
                 mac: None,
                 ap: Some(ap),

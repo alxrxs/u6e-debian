@@ -8,9 +8,9 @@
 //!
 //! Each address is looked up at most once at a time, [`LOOKUPS`] at most at
 //! once. A confirmed name is kept for [`FOUND_TTL`], one that is not, or the
-//! lack of one, for [`MISSING_TTL`], as a resolver that failed says no more
-//! than that; past that the next flows that show the address look it up
-//! again, and the old name is shown until the answer comes. At most
+//! lack of one, for [`MISSING_TTL`]: a lookup that failed looks the same.
+//! Past that the next flows that show the address look it up again, and the
+//! old name is shown until the answer comes. At most
 //! [`CAPACITY`] addresses are known, the one whose answer goes stale first
 //! forgotten for a new one; while every one known is being looked up, a new
 //! one waits for the next flows.
