@@ -243,7 +243,7 @@ pub struct Saved {
 #[derive(Debug, Default)]
 pub struct Sessions {
     open: HashMap<[u8; 6], Session>,
-    /// Ended sessions, the newest last.
+    /// Ended sessions, by when they ended, the newest last.
     closed: VecDeque<Session>,
     pub timeline: Timeline,
     totals: BTreeMap<String, Totals>,
@@ -398,7 +398,8 @@ impl Sessions {
     /// A failure of `mac` on `ap` at `at` heard after its session there was
     /// found gone (the AP's snapshot came first): the session that ended
     /// there within [`CAUSE_WINDOW_MS`] before, as having left or gone
-    /// quiet, ended by it, its `Ended` entry too.
+    /// quiet, ended by it, its `Ended` entry too, wherever the client has
+    /// been since.
     fn late_cause(&mut self, mac: [u8; 6], ap: &str, at: u64, why: End) {
         if self.open.get(&mac).is_some_and(|s| s.place.ap == ap) {
             return;
@@ -408,9 +409,9 @@ impl Sessions {
             .iter_mut()
             .rev()
             .take_while(|s| s.end_ms.is_some_and(|e| e + CAUSE_WINDOW_MS >= at))
-            .find(|s| s.mac == mac)
-            .filter(|s| s.place.ap == ap && s.end_ms.is_some_and(|e| e <= at))
-            .filter(|s| matches!(s.end, Some(End::Left | End::Inactive)));
+            .filter(|s| s.mac == mac && s.place.ap == ap)
+            .filter(|s| s.end_ms.is_some_and(|e| e <= at))
+            .find(|s| matches!(s.end, Some(End::Left | End::Inactive)));
         let Some(s) = ended else {
             return;
         };
@@ -587,12 +588,14 @@ impl Sessions {
             t.seen_ms = t.seen_ms.max(at);
             self.cap_identities();
         }
-        self.closed.push_back(s);
-        if self.closed.len() > SESSIONS_MAX {
+        self.dirty = true;
+        if self.closed.len() == SESSIONS_MAX {
             self.closed.pop_front();
         }
-        self.dirty = true;
-        self.closed.back()
+        // Many are known to have ended only a while after they did.
+        let place = self.closed.partition_point(|c| c.end_ms <= s.end_ms);
+        self.closed.insert(place, s);
+        self.closed.get(place)
     }
 
     /// Takes a snapshot of `ap` received at `at_ms`; `fresh` when it is the
@@ -988,9 +991,12 @@ impl Sessions {
             let aside = store::set_aside(path)?;
             return Ok((Sessions::default(), Some(aside.display().to_string())));
         };
+        // A controller before this one kept them as they were found ended.
+        let mut closed = saved.closed;
+        closed.sort_by_key(|s| s.end_ms);
         let s = Sessions {
             open: saved.open.into_iter().map(|s| (s.mac, s)).collect(),
-            closed: saved.closed.into(),
+            closed: closed.into(),
             timeline: Timeline::from_saved(saved.timeline),
             totals: saved.totals.into_iter().collect(),
             certs: saved.certs.into_iter().collect(),
@@ -1755,6 +1761,50 @@ mod tests {
         s.event("ap1", &naming(), &timeout(late), late);
         let newest_first = [Some(End::Left), Some(End::Left), Some(End::EapTimedOut)];
         assert_eq!(ends(&s), newest_first);
+    }
+
+    /// The client's session on ap1 is found gone, and it has been on ap2 and
+    /// left it, before ap1's timeout comes: it ended the one on ap1.
+    #[test]
+    fn a_late_timeout_ends_the_session_on_its_own_ap() {
+        let mut s = Sessions::default();
+        assoc(&mut s, "ap1", 0, T0);
+        disassoc(&mut s, "ap1", 0, T0 + 1000);
+        assoc(&mut s, "ap2", 1, T0 + 15_000);
+        disassoc(&mut s, "ap2", 1, T0 + 16_000);
+        let kind = EventKind::EapTimeout {
+            mac: MAC,
+            bss: 0,
+            server: false,
+        };
+        s.event("ap1", &naming(), &ev(T0 + 17_000, kind), T0 + 17_000);
+        assert_eq!(ends(&s), [Some(End::Left), Some(End::EapTimedOut)]);
+    }
+
+    /// Between a client's leaving one AP and its joining the other, a
+    /// snapshot finds another client gone, which was last heard long before:
+    /// the first one's roam is a roam all the same.
+    #[test]
+    fn a_session_found_ended_long_ago_hides_no_roam() {
+        let mut s = Sessions::default();
+        let mut idle = station(0, 1, 0);
+        idle.mac = [2, 0, 0, 0, 0, 2];
+        s.snapshot("ap1", &snap(vec![idle], None), &naming(), T0, false);
+        assoc(&mut s, "ap1", 0, T0 + 400_000);
+        disassoc(&mut s, "ap1", 0, T0 + 500_000);
+        s.snapshot(
+            "ap1",
+            &snap(Vec::new(), None),
+            &naming(),
+            T0 + 501_000,
+            false,
+        );
+        assoc(&mut s, "ap2", 0, T0 + 503_000);
+        assert_eq!(kinds(&s), ["joined", "roamed"]);
+        assert_eq!(s.take_roams().len(), 1);
+        // The oldest go first, whichever was found ended last.
+        let ended: Vec<_> = s.closed.iter().map(|c| c.end_ms).collect();
+        assert_eq!(ended, [Some(T0), Some(T0 + 500_000)]);
     }
 
     /// An operator's kick of an earlier session is no cause of this one's
