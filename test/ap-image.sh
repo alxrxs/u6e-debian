@@ -36,8 +36,12 @@ check() {
 }
 booted() { echo "$2" > "stamps/ap-$1"; }
 
-check "a first run builds" images/1-ap1 ap1 k1
-check "BOOT=0 then a plain run boots the image built ahead" images/1-ap1 ap1 k1
+if BOOT=0 boot_ap ap1 k1 > /dev/null && [ "$(cat stamps/built-ap1)" = "k1 images/1-ap1" ] && [ ! -e stamps/ap-ap1 ]; then
+	echo "ok:   BOOT=0 builds and boots nothing"
+else
+	echo "FAIL: BOOT=0: $(head stamps/*)"; bad=1
+fi
+check "a plain run then boots the image built ahead" images/1-ap1 ap1 k1
 booted ap1 k1
 check "an AP that runs these inputs is left alone" skip ap1 k1
 FORCE=1 check "FORCE=1 boots the kept image again, no rebuild" images/1-ap1 ap1 k1
@@ -84,16 +88,16 @@ grep -qx ' "controller-only",' Cargo.lock || { echo "FAIL: the controller does n
 key "a dependency of the controller alone" same Cargo.lock
 sed -i '/^name = "libc"$/{n;s/^version = .*/version = "0.2.999"/}' Cargo.lock
 key "a dependency of the agent" new Cargo.lock
-echo >> pkg/u6e-agent/src/main.rs
-key "an agent source change" new pkg/u6e-agent/src/main.rs
 echo >> pkg/u6e-spectral/tests/fixtures/radio5-80mhz.relay
 key "a spectrum helper test fixture" same pkg/u6e-spectral/tests/fixtures/radio5-80mhz.relay
-echo >> pkg/u6e-spectral/src/main.rs
-key "a spectrum helper source change" new pkg/u6e-spectral/src/main.rs
-echo >> pkg/u6e-shaper/src/main.rs
-key "a rate-limit helper source change" new pkg/u6e-shaper/src/main.rs
-echo >> pkg/u6e-capture/src/main.rs
-key "a capture helper source change" new pkg/u6e-capture/src/main.rs
+# Every binary prep-rootfs.sh installs, and the library they share.
+crates=$(sed -n 's#^install .*/release/\(u6e-[a-z]*\) .*#\1#p' prep-rootfs.sh)
+[ "$(wc -l <<<"$crates")" = ${#AP_CRATES[@]} ] || { echo "FAIL: prep-rootfs.sh installs" $crates; bad=1; }
+for c in $crates u6e-proto; do
+	f=$(git ls-files "pkg/$c/src" | head -1)
+	echo >> "$f"
+	key "a source change in $c" new "$f"
+done
 echo >> prep-rootfs.sh
 key "a prep-rootfs.sh change" new prep-rootfs.sh
 exit $bad

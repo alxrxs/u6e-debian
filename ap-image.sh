@@ -3,6 +3,10 @@
 # this repository puts into an image, and which kept image an access point
 # boots.
 
+# The access point's binaries, each a crate in pkg/ (u6e-proto is their
+# library, and the controller's).
+AP_CRATES=(u6e-agent u6e-spectral u6e-guard u6e-shaper u6e-capture u6e-qos)
+
 # The paths an image is built from: the scripts that build it and everything
 # they build into it (prep-rootfs.sh reads boot/wifi-up.sh, u6e-caldata and
 # the outputs of the rest). The README, test/, the controller and the AP
@@ -10,11 +14,8 @@
 # those reboots no access point. A new input of the image goes into this list.
 IMAGE_PATHS=(deploy.sh ap-image.sh prep-rootfs.sh mkrootfs.sh config-u6e.sh u6e-caldata
 	boot/wifi-up.sh boot/lib.sh kernel backports nss fw shim pkg/hostapd pkg/iproute2-nss pkg/netlogd pkg/build-debian.sh
-	Cargo.toml .cargo rust-toolchain.toml toolchain.env
-	pkg/u6e-agent/Cargo.toml pkg/u6e-agent/src pkg/u6e-spectral/Cargo.toml pkg/u6e-spectral/src
-	pkg/u6e-guard/Cargo.toml pkg/u6e-guard/src pkg/u6e-shaper/Cargo.toml pkg/u6e-shaper/src
-	pkg/u6e-capture/Cargo.toml pkg/u6e-capture/src pkg/u6e-qos/Cargo.toml pkg/u6e-qos/src
-	pkg/u6e-proto/Cargo.toml pkg/u6e-proto/src)
+	Cargo.toml .cargo rust-toolchain.toml toolchain.env)
+for c in "${AP_CRATES[@]}" u6e-proto; do IMAGE_PATHS+=("pkg/$c/Cargo.toml" "pkg/$c/src"); done
 
 # image_tree [<rev>]: the key of IMAGE_PATHS and of agent_lock at <rev>
 # (default HEAD).
@@ -25,10 +26,9 @@ image_tree() {
 		sha256sum | cut -c1-16
 }
 
-# agent_lock <rev>: the Cargo.lock entries of the AP's binaries, u6e-agent and
-# its helpers and hostapd's u6e-qos, and of every package they depend on, at
-# <rev>; a dependency of the controller alone is left out. A helper not yet in
-# <rev>'s lock is none of its binaries.
+# agent_lock <rev>: the Cargo.lock entries of the AP's binaries and of every
+# package they depend on, at <rev>; a dependency of the controller alone is
+# left out. A helper not yet in <rev>'s lock is none of its binaries.
 agent_lock() {
 	git -c safe.directory='*' show "$1:Cargo.lock" | python3 -c '
 import sys, tomllib
@@ -37,8 +37,7 @@ def find(dep):  # "name", "name version" or "name version (source)"
     name, *rest = dep.split(" ")
     return next(p for p in pkgs if p["name"] == name and (not rest or p["version"] == rest[0]))
 names = {p["name"] for p in pkgs}
-roots = ["u6e-agent", "u6e-spectral", "u6e-guard", "u6e-shaper", "u6e-capture", "u6e-qos"]
-todo, seen = [find(r) for r in roots if r in names], {}
+todo, seen = [find(r) for r in sys.argv[1:] if r in names], {}
 while todo:
     p = todo.pop()
     if (p["name"], p["version"]) not in seen:
@@ -46,7 +45,7 @@ while todo:
         todo += [find(d) for d in p.get("dependencies", [])]
 for k in sorted(seen):
     print(seen[k])
-'
+' "${AP_CRATES[@]}"
 }
 
 # ap_image <ap> <key>: set IMAGE to the images/ directory to boot on <ap> for
