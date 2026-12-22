@@ -484,11 +484,11 @@ The access point's side is [u6e-spectral](../u6e-spectral/README.md).
 **A viewer's own device** (the UI's Test page):
 
 ```text
-POST /api/speedtest               {}  → {"id", "secs", "max_bytes", "client"}
-GET  /api/speedtest/{id}/down     filler for 10 s or 1 GB
-POST /api/speedtest/{id}/up       bodies of at most 8 MiB, two at a time
+POST /api/speedtest               {}  → {"id", "secs", "max_bytes", "body_max", "in_flight", "client"}
+GET  /api/speedtest/{id}/down     filler for `secs` (10) or `max_bytes` (1 GB)
+POST /api/speedtest/{id}/up       bodies of at most `body_max` (8 MiB), `in_flight` (two) at a time
 POST /api/speedtest/{id}/done     {"down_bytes", "down_ms"} → the result
-GET  /api/speedtest               the user's own tests
+GET  /api/speedtest               the user's own tests, and how many an hour (`per_hour`)
 ```
 
 - The download is timed by the browser, its bytes held to what was sent and its time to no less than the sending took; the upload is timed by the controller, read as it comes and never held, for 10 s from the first body and 2 s after.

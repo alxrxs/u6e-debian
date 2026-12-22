@@ -1,8 +1,8 @@
 //! The speed tests: an admin's of an AP's throughput to the controller
 //! (`ap`), and a signed-in viewer's of their own device through the UI
-//! (`client`). Each is kept in RAM from its request to its end, for a week
-//! at most (the newest [`AP_KEEP`] AP tests, the newest `client::KEEP`
-//! client tests), its result an action on its AP or client (the events, the
+//! (`client`). Each is kept in RAM, for [`KEPT_FOR`] at most (the newest
+//! [`APS_MAX`] AP tests and [`CLIENTS_MAX`] client tests), its result an
+//! action on its AP or client (the events, the
 //! journal and the client's timeline) and the last result of each AP, and of
 //! each AP and band for the clients, in the metrics; the live view carries
 //! the newest [`SHOWN`] AP tests, and each user fetches their own.
@@ -11,17 +11,21 @@ pub mod ap;
 pub mod client;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 use u6e_proto::msg::CpuUse;
 use u6e_proto::speedtest::bits_per_second;
 
 use crate::time::unix_ms;
+use crate::timeline;
 
-/// The AP tests kept, and for how long.
-pub const AP_KEEP: usize = 100;
-pub const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
+/// How long a test is kept: as long as the clients' timelines beside it.
+pub const KEPT_FOR: Duration = Duration::from_millis(timeline::KEEP_MS);
+/// The AP tests and the client tests kept, at most: the last of every AP of
+/// a large site, and a page of them for each of 25 users.
+pub const APS_MAX: usize = 100;
+pub const CLIENTS_MAX: usize = 500;
 /// The AP tests the live view carries, newest first.
 pub const SHOWN: usize = 20;
 /// The tests' kinds and results, as the metrics count them; every pair is
@@ -44,6 +48,24 @@ impl Status {
             Status::Done => "done",
             Status::Failed => "failed",
         }
+    }
+}
+
+/// What the kept tests have in common.
+trait Test {
+    fn status(&self) -> Status;
+    fn at(&self) -> SystemTime;
+}
+
+/// Drops of `tests`, the newest last, what is past its keeping at `now`,
+/// and the oldest beyond `max`; one that runs is never dropped.
+fn prune(tests: &mut VecDeque<impl Test>, max: usize, now: SystemTime) {
+    let runs = |t: &dyn Test| t.status() == Status::Running;
+    tests.retain(|t| runs(t) || t.at() + KEPT_FOR >= now);
+    while tests.len() > max
+        && let Some(oldest) = tests.iter().position(|t| !runs(t))
+    {
+        tests.remove(oldest);
     }
 }
 
@@ -99,6 +121,16 @@ pub struct ApTest {
     pub ended: Option<SystemTime>,
 }
 
+impl Test for ApTest {
+    fn status(&self) -> Status {
+        self.status
+    }
+
+    fn at(&self) -> SystemTime {
+        self.at
+    }
+}
+
 impl ApTest {
     fn json(&self) -> Value {
         let mut v = json!({
@@ -143,8 +175,6 @@ pub struct SpeedTests {
     pub aps: VecDeque<ApTest>,
     /// Client tests, newest last.
     pub clients: VecDeque<client::ClientTest>,
-    /// When each running AP test was asked, for its deadlines.
-    asked: BTreeMap<u64, Instant>,
     /// Tests by kind and result.
     pub counts: BTreeMap<(&'static str, &'static str), u64>,
     /// What the tests take.
@@ -154,6 +184,11 @@ pub struct SpeedTests {
 impl SpeedTests {
     pub fn count(&mut self, kind: &'static str, result: &'static str) {
         *self.counts.entry((kind, result)).or_default() += 1;
+    }
+
+    /// Counts a test of `kind` that ended, `well` or not.
+    fn count_end(&mut self, kind: &'static str, well: bool) {
+        self.count(kind, if well { "ok" } else { "failed" });
     }
 
     /// The AP test running, on any AP.
@@ -173,18 +208,6 @@ impl SpeedTests {
 
     fn ap_test_mut(&mut self, id: u64) -> Option<&mut ApTest> {
         self.aps.iter_mut().find(|t| t.id == id)
-    }
-
-    /// Drops what is past keeping at `now`; a running test is never dropped.
-    fn prune(&mut self, now: SystemTime) {
-        self.aps
-            .retain(|t| t.status == Status::Running || t.at + KEEP >= now);
-        while self.aps.len() > AP_KEEP {
-            let Some(at) = self.aps.iter().position(|t| t.status != Status::Running) else {
-                break;
-            };
-            self.aps.remove(at);
-        }
     }
 }
 

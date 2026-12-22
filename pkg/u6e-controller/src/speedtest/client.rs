@@ -1,11 +1,14 @@
 //! A signed-in viewer's speed test of their own device, from the UI's "Test"
 //! page, through the sign-in proxy as the UI is reached:
 //!
-//!   POST /api/speedtest               {}  → {"id", "secs", "max_bytes", "client"}
+//!   POST /api/speedtest               {}  → {"id", "secs", "max_bytes", "body_max",
+//!                                            "in_flight", "client"}
 //!   GET  /api/speedtest/{id}/down     filler for the test's time or bytes
-//!   POST /api/speedtest/{id}/up       a body of at most 8 MiB, two at a time
+//!   POST /api/speedtest/{id}/up       a body of at most `body_max` bytes, of
+//!                                     which `in_flight` at a time
 //!   POST /api/speedtest/{id}/done     {"down_bytes", "down_ms"} → the result
-//!   GET  /api/speedtest               the user's own tests, newest first
+//!   GET  /api/speedtest               the user's own tests, newest first, and
+//!                                     how many an hour they may make
 //!
 //! The download is timed by the browser, which says what it received and in
 //! how long, its bytes held to what was sent and its time to no less than
@@ -16,8 +19,9 @@
 //! upload's time runs from the first and [`UP_SLACK`] after; a body past
 //! that, or past the test's bytes, or of an ended test, is read no further.
 //! The client is the associated client one of whose addresses (leased, or
-//! seen in its flows) is the request's: the last `X-Forwarded-For` entry, which the sign-in proxy
-//! sets and nothing else can, since only the proxy reaches the listener.
+//! seen in its flows) is the request's: the last `X-Forwarded-For` entry,
+//! which the sign-in proxy sets and nothing else can, since only the proxy
+//! reaches the listener.
 //! Its AP, band, SSID, signal and rates are taken at the start, and a move
 //! during the test is noted; a device that is no Wi-Fi client of these APs
 //! is tested all the same, unattributed.
@@ -29,6 +33,7 @@
 //! controller. A test not finished [`Limits::abandon`] after it started is
 //! abandoned. Its end is an action `speedtest` on its client.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -46,7 +51,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use u6e_proto::mac;
 
-use super::{Measured, SpeedTests, Status, mbits};
+use super::{CLIENTS_MAX, Measured, SpeedTests, Status, Test, mbits, prune};
 use crate::actions::{Access, Via, Web, cross_site, user};
 use crate::http::{error, json_response};
 use crate::sessions;
@@ -57,10 +62,8 @@ use crate::view;
 /// Each user's tests in an hour, and the tests running across the site.
 pub const PER_HOUR: usize = 6;
 pub const AT_ONCE: usize = 2;
-/// The client tests kept, newest last, for a week at most.
-pub const KEEP: usize = 500;
-/// The largest upload body, and the bodies a test takes at once (the page
-/// keeps two in flight).
+/// The largest upload body, and the bodies a test takes at once, so that the
+/// next is on its way as one ends.
 pub const BODY_MAX: usize = 8 << 20;
 pub const IN_FLIGHT: u8 = 2;
 /// How long after the upload's time a body may still be read.
@@ -183,11 +186,33 @@ impl ClientTest {
     }
 }
 
+impl Test for ClientTest {
+    fn status(&self) -> Status {
+        self.status
+    }
+
+    fn at(&self) -> SystemTime {
+        self.at
+    }
+}
+
+/// Why a request of a test is refused.
+type Refused = (StatusCode, String);
+
 impl SpeedTests {
     fn client_test(&mut self, id: &str, user: &str) -> Option<&mut ClientTest> {
         self.clients
             .iter_mut()
             .find(|t| t.id == id && t.user == user)
+    }
+
+    /// The same, while it runs.
+    fn running_client(&mut self, id: &str, user: &str) -> Result<&mut ClientTest, Refused> {
+        match self.client_test(id, user) {
+            Some(t) if t.status == Status::Running => Ok(t),
+            Some(_) => Err((StatusCode::CONFLICT, "the test is over".into())),
+            None => Err((StatusCode::NOT_FOUND, "no such test".into())),
+        }
     }
 
     /// Why `user` may not start a test at `now`.
@@ -237,12 +262,7 @@ impl SpeedTests {
         t.detail = why.unwrap_or_default();
         t.ended = Some(SystemTime::now());
         let t = t.clone();
-        let result = if t.status == Status::Done {
-            "ok"
-        } else {
-            "failed"
-        };
-        self.count("client", result);
+        self.count_end("client", t.status == Status::Done);
         Some(t)
     }
 
@@ -254,21 +274,6 @@ impl SpeedTests {
             .filter(|t| t.started.elapsed() > abandon)
             .map(|t| t.id.clone())
             .collect()
-    }
-
-    fn prune_clients(&mut self, now: SystemTime) {
-        self.clients
-            .retain(|t| t.status == Status::Running || t.at + super::KEEP >= now);
-        while self.clients.len() > KEEP {
-            let Some(at) = self
-                .clients
-                .iter()
-                .position(|t| t.status != Status::Running)
-            else {
-                break;
-            };
-            self.clients.remove(at);
-        }
     }
 }
 
@@ -416,12 +421,13 @@ pub async fn start(Ext(web): Ext<Web>, req: HeaderMap) -> Response {
         ended: None,
     };
     state.speedtests.clients.push_back(test);
-    state.speedtests.prune_clients(now);
+    prune(&mut state.speedtests.clients, CLIENTS_MAX, now);
     json_response(&json!({
         "id": id,
         "secs": limits.secs,
         "max_bytes": limits.max_bytes,
         "body_max": BODY_MAX,
+        "in_flight": IN_FLIGHT,
         "client": client.as_ref().map(At::json),
     }))
 }
@@ -450,10 +456,11 @@ pub async fn down(Ext(web): Ext<Web>, Path(id): Path<String>, req: HeaderMap) ->
     let limits = {
         let mut state = web.state.write();
         let limits = state.speedtests.limits.client;
-        let Some(t) = state.speedtests.client_test(&id, &who) else {
-            return error(StatusCode::NOT_FOUND, "no such test");
+        let t = match state.speedtests.running_client(&id, &who) {
+            Ok(t) => t,
+            Err((status, why)) => return error(status, &why),
         };
-        if t.status != Status::Running || t.down_asked {
+        if t.down_asked {
             return error(StatusCode::CONFLICT, "its download was taken");
         }
         t.down_asked = true;
@@ -547,28 +554,28 @@ pub async fn up(
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()?.parse().ok());
     if length.is_some_and(|n: usize| n > BODY_MAX) {
-        return error(StatusCode::PAYLOAD_TOO_LARGE, "a body is 8 MiB at most");
+        let (status, why) = too_large();
+        return error(status, &why);
     }
     let arrived = Instant::now();
     let until = {
         let mut state = web.state.write();
         let limits = state.speedtests.limits.client;
-        let Some(t) = state.speedtests.client_test(&id, &who) else {
-            return error(StatusCode::NOT_FOUND, "no such test");
+        let t = match state.speedtests.running_client(&id, &who) {
+            Ok(t) => t,
+            Err((status, why)) => return error(status, &why),
         };
-        if t.status != Status::Running {
-            return error(StatusCode::CONFLICT, "the test is over");
-        }
         if t.up_in_flight >= IN_FLIGHT {
-            return error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "two bodies are in flight already",
-            );
+            let why = format!("{IN_FLIGHT} bodies are in flight already");
+            return error(StatusCode::TOO_MANY_REQUESTS, &why);
         }
         let first = *t.up_first.get_or_insert(arrived);
         let window = Duration::from_secs(u64::from(limits.secs));
-        if arrived > first + window || t.up_bytes >= limits.max_bytes {
-            return error(StatusCode::CONFLICT, "the upload's time is up");
+        if arrived > first + window {
+            return error(StatusCode::CONFLICT, TIME_UP);
+        }
+        if t.up_bytes >= limits.max_bytes {
+            return error(StatusCode::CONFLICT, BYTES_UP);
         }
         t.up_in_flight += 1;
         first + window + UP_SLACK
@@ -580,9 +587,18 @@ pub async fn up(
     };
     match tokio::time::timeout_at(until.into(), flight.read(body)).await {
         Ok(Ok(bytes)) => json_response(&json!({ "bytes": bytes })),
-        Ok(Err((status, why))) => error(status, why),
-        Err(_) => error(StatusCode::CONFLICT, "the upload's time is up"),
+        Ok(Err((status, why))) => error(status, &why),
+        Err(_) => error(StatusCode::CONFLICT, TIME_UP),
     }
+}
+
+/// Why an upload is read no further.
+const TIME_UP: &str = "the upload's time is up";
+const BYTES_UP: &str = "the upload's bytes are used up";
+
+fn too_large() -> Refused {
+    let why = format!("a body is {} MiB at most", BODY_MAX >> 20);
+    (StatusCode::PAYLOAD_TOO_LARGE, why)
 }
 
 /// An upload body being read: counted in its test's bodies in flight until
@@ -596,7 +612,7 @@ struct InFlight {
 impl InFlight {
     /// Reads the body frame by frame into its test's count, nothing kept;
     /// the test's upload bytes once it ended, or why it was read no further.
-    async fn read(&self, body: Body) -> Result<u64, (StatusCode, &'static str)> {
+    async fn read(&self, body: Body) -> Result<u64, Refused> {
         let mut frames = body.into_data_stream();
         let mut read = 0;
         loop {
@@ -606,23 +622,19 @@ impl InFlight {
                 let t = state.speedtests.client_test(&self.id, &self.user);
                 return Ok(t.map_or(0, |t| t.up_bytes));
             };
-            let bytes = frame.map_err(|_| (StatusCode::BAD_REQUEST, "the body broke off"))?;
+            let broke = |_| (StatusCode::BAD_REQUEST, "the body broke off".to_owned());
+            let bytes = frame.map_err(broke)?;
             read += bytes.len();
             if read > BODY_MAX {
-                return Err((StatusCode::PAYLOAD_TOO_LARGE, "a body is 8 MiB at most"));
+                return Err(too_large());
             }
             let mut state = self.state.write();
             let max = state.speedtests.limits.client.max_bytes;
-            let Some(t) = state.speedtests.client_test(&self.id, &self.user) else {
-                return Err((StatusCode::NOT_FOUND, "no such test"));
-            };
-            if t.status != Status::Running {
-                return Err((StatusCode::CONFLICT, "the test is over"));
-            }
+            let t = state.speedtests.running_client(&self.id, &self.user)?;
             t.up_bytes += bytes.len() as u64;
             t.up_last = Some(Instant::now());
             if t.up_bytes >= max {
-                return Err((StatusCode::CONFLICT, "the upload's bytes are used up"));
+                return Err((StatusCode::CONFLICT, BYTES_UP.into()));
             }
         }
     }
@@ -658,24 +670,20 @@ pub async fn done(
     let Ok(b) = serde_json::from_slice::<DoneBody>(&body) else {
         return error(StatusCode::BAD_REQUEST, "not {\"down_bytes\", \"down_ms\"}");
     };
-    let mut state = web.state.write();
-    let now_at = {
-        let Some(t) = state.speedtests.client_test(&id, &who) else {
-            return error(StatusCode::NOT_FOUND, "no such test");
-        };
-        if t.status != Status::Running {
-            return error(StatusCode::CONFLICT, "the test is over");
-        }
-        t.address
-    };
-    let moved = client_at(&state, now_at);
-    let Some(t) = state.speedtests.client_test(&id, &who) else {
-        return error(StatusCode::NOT_FOUND, "no such test");
+    let state = &mut *web.state.write();
+    let address = state
+        .speedtests
+        .running_client(&id, &who)
+        .map(|t| t.address);
+    let now = address.as_ref().ok().and_then(|a| client_at(state, *a));
+    let t = match state.speedtests.running_client(&id, &who) {
+        Ok(t) => t,
+        Err((status, why)) => return error(status, &why),
     };
     let (sent, sent_us) = t.sent.map_or((0, 0), |s| (s.bytes, s.us));
     t.down = Some(Measured {
         bytes: b.down_bytes.min(sent),
-        us: (b.down_ms.max(1) * 1000).max(sent_us),
+        us: b.down_ms.max(1).saturating_mul(1000).max(sent_us),
     });
     let span = t.up_first.zip(t.up_last).map(|(a, z)| z - a);
     t.up = Some(Measured {
@@ -683,33 +691,32 @@ pub async fn done(
         us: span.map_or(0, |s| s.as_micros() as u64),
     });
     let place = |a: &At| (a.mac, a.ap.clone(), a.band);
-    if t.client.as_ref().map(place) != moved.as_ref().map(place) {
-        t.moved = moved;
+    if t.client.as_ref().map(place) != now.as_ref().map(place) {
+        t.moved = now;
     }
     let why = (sent == 0 || t.up_bytes == 0).then(|| "a direction carried nothing".to_owned());
-    match end(&mut state, &id, why) {
+    match end(state, &id, why) {
         Some(t) => json_response(&t.json()),
         None => error(StatusCode::CONFLICT, "the test is over"),
     }
 }
 
 /// The last result on each AP and band, for the metrics.
-pub fn last_by_place(tests: &SpeedTests) -> Vec<(&str, &'static str, &ClientTest)> {
-    let mut out: Vec<(&str, &'static str, &ClientTest)> = Vec::new();
+pub fn last_by_place(tests: &SpeedTests) -> BTreeMap<(&str, &'static str), &ClientTest> {
     let done = tests.clients.iter().filter(|t| t.status == Status::Done);
-    for t in done {
-        let Some(c) = &t.client else { continue };
-        let Some(band) = c.band else { continue };
-        out.retain(|(a, b, _)| !(*a == c.ap && *b == band));
-        out.push((&c.ap, band, t));
-    }
-    out.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-    out
+    let placed = done.filter_map(|t| {
+        let c = t.client.as_ref()?;
+        Some(((c.ap.as_str(), c.band?), t))
+    });
+    placed.collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use super::*;
+    use crate::speedtest::KEPT_FOR;
 
     fn headers(xff: &[&str]) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -780,19 +787,17 @@ mod tests {
     #[test]
     fn the_tests_kept_are_bounded() {
         let now = SystemTime::now();
-        let mut t = SpeedTests::default();
-        t.clients
-            .push_back(test("run", now - super::super::KEEP * 2, Status::Running));
-        t.clients
-            .push_back(test("old", now - super::super::KEEP * 2, Status::Done));
-        for i in 0..KEEP + 10 {
-            t.clients
-                .push_back(test(&format!("u{i}"), now, Status::Done));
+        let mut t = VecDeque::new();
+        let old = now - 2 * KEPT_FOR;
+        t.push_back(test("run", old, Status::Running));
+        t.push_back(test("old", old, Status::Done));
+        for i in 0..CLIENTS_MAX + 10 {
+            t.push_back(test(&format!("u{i}"), now, Status::Done));
         }
-        t.prune_clients(now);
-        assert_eq!(t.clients.len(), KEEP);
-        assert_eq!(t.clients[0].user, "run");
-        assert_eq!(t.clients[1].user, "u11");
+        prune(&mut t, CLIENTS_MAX, now);
+        assert_eq!(t.len(), CLIENTS_MAX);
+        assert_eq!(t[0].user, "run");
+        assert_eq!(t[1].user, "u11");
     }
 
     #[test]
@@ -821,7 +826,7 @@ mod tests {
         }
         let last: Vec<(&str, &str, &str)> = last_by_place(&t)
             .into_iter()
-            .map(|(a, b, c)| (a, b, c.user.as_str()))
+            .map(|((a, b), c)| (a, b, c.user.as_str()))
             .collect();
         assert_eq!(last, [("ap1", "5", "u3"), ("ap2", "5", "u2")]);
     }

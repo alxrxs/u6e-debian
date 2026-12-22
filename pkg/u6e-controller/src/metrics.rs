@@ -579,7 +579,7 @@ fn speedtests(m: &mut Text, state: &State) {
         GAUGE,
         "The last client speed test on the AP and band: the download as the browser timed it, the upload as the controller did.",
     );
-    for (ap, band, t) in &clients {
+    for ((ap, band), t) in &clients {
         for (dir, d) in [("down", &t.down), ("up", &t.up)] {
             if let Some(d) = d {
                 let labels = [("ap", *ap), ("band", *band), ("direction", dir)];
@@ -592,7 +592,7 @@ fn speedtests(m: &mut Text, state: &State) {
         GAUGE,
         "When the last client speed test on the AP and band started.",
     );
-    for (ap, band, t) in &clients {
+    for ((ap, band), t) in &clients {
         m.sample(&[("ap", *ap), ("band", *band)], unix_seconds(t.at));
     }
 }

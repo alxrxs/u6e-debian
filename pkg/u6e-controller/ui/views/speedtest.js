@@ -1,9 +1,10 @@
 // Speed tests. The Test page measures the viewer's own device to the
-// controller: the browser downloads filler for up to 10 s and times it, then
-// uploads 8 MiB bodies, two at a time, for up to 10 s, which the controller
-// times; the controller names the device by the address the sign-in proxy
-// gives and says where it was. Each AP's panel on Devices shows its tests to
-// the controller (`state.speedtests`), and an admin runs one there.
+// controller: the browser downloads filler and times it, then uploads
+// bodies, some at a time, which the controller times; how long, how large
+// and how many, the controller says. It names the device by the address the
+// sign-in proxy gives and says where it was. Each AP's panel on Devices shows
+// its tests to the controller (`state.speedtests`), and an admin runs one
+// there.
 
 import { h, icon, ago, bandName, hm, time } from '../util.js';
 
@@ -11,10 +12,6 @@ const ADMIN_GROUP = 'wifi-admins';
 const GAUGE = 'M12 21a9 9 0 1 1 9-9M12 12l4-4';
 const OK = 'M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18M8 12l3 3 5-6';
 const BAD = 'M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18M12 8v5M12 16.5v.01';
-/** The upload's body, made once: random, so nothing on the way shrinks it. */
-const BODY_BYTES = 8 << 20;
-/** Upload bodies in flight at once. */
-const IN_FLIGHT = 2;
 
 /** A rate in bit/s in Mbit/s, to a sensible precision, without its unit. */
 function mbitNumber(bps) {
@@ -69,7 +66,7 @@ export function apSpeedBox(store, name, ap) {
     if (why) return;
     run.setAttribute('aria-busy', '');
     const res = await store.apSpeedTest(name);
-    const text = res.status === 202 ? `Started (~20 s), ${res.detail}.`
+    const text = res.status === 202 ? `The AP: ${res.detail}.`
       : res.status === 0 ? 'Not started: controller unreachable.'
         : res.status === 403 && res.error === 'not an admin' ? `Not started: needs ${ADMIN_GROUP}.`
           : `Not started: ${res.error || `status ${res.status}`}.`;
@@ -77,7 +74,7 @@ export function apSpeedBox(store, name, ap) {
     resultLine(result, ui.result.tone, text);
   });
   const last = mine.find((t) => t.status !== 'running');
-  const status = running?.ap === name ? `Running since ${time(running.at)} · 10 s down, 10 s up`
+  const status = running?.ap === name ? `Running since ${time(running.at)}, down, then up`
     : !last ? 'No test yet'
       : last.status === 'failed' ? `Failed ${ago(last.at)}: ${last.detail}`
         : `${mbit(last.down.bits_per_second)} down · ${mbit(last.up.bits_per_second)} up · ${ago(last.at)}${last.user ? ` by ${last.user}` : ''} · ${cpuText(last.cpu)}`;
@@ -88,7 +85,8 @@ export function apSpeedBox(store, name, ap) {
     result);
 }
 
-/** A random body of `n` bytes, as a Blob the upload sends again and again. */
+/** A random body of `n` bytes, which nothing on the way shrinks, as a Blob
+ *  the upload sends again and again. */
 function randomBody(n) {
   const part = new Uint8Array(1 << 16);
   const parts = [];
@@ -116,13 +114,14 @@ export default {
     const who = h('p', { class: 'st-who' });
     const result = h('p', { class: 'result', role: 'status', hidden: true });
     const history = h('div', { class: 'panel table-wrap' });
+    const allowed = h('span', {}, 'One test at a time');
     root.append(
       h('div', { class: 'head' }, h('h1', {}, 'Test my connection'),
         h('p', {}, 'This device to the Wi-Fi controller, both ways')),
       h('section', { class: 'panel tool st-run' },
         h('div', { class: 'st-head' }, start, phase), who, live, result,
         h('p', { class: 'muted st-foot', title: 'Path: Wi-Fi, AP network processor, access router, sign-in proxy (TLS), controller. Any can be the bottleneck.' },
-          'Up to 10 s each way · one test at a time, 6 per hour')),
+          allowed)),
       h('h2', { class: 'section-title' }, 'Your recent tests'), history);
     let running = false;
     let figs = { down: undefined, up: undefined };
@@ -135,7 +134,10 @@ export default {
 
     async function loadHistory() {
       const r = await store.getJson('/api/speedtest');
-      tests = r.status === 200 ? r.tests : tests;
+      if (r.status === 200) {
+        tests = r.tests;
+        allowed.textContent = `One test at a time, ${r.per_hour} per hour`;
+      }
       drawHistory();
     }
 
@@ -185,28 +187,28 @@ export default {
       return { down_bytes: bytes, down_ms: ms };
     }
 
-    async function upload(id, secs) {
-      const body = randomBody(BODY_BYTES);
-      const url = `/api/speedtest/${encodeURIComponent(id)}/up`;
+    async function upload(test) {
+      const body = randomBody(test.body_max);
+      const url = `/api/speedtest/${encodeURIComponent(test.id)}/up`;
       const t0 = performance.now();
       let sent = 0;
       let open = true;
       // A body refused (the upload's time is up at the controller) ends it;
       // an engine may report that refusal as a failed request.
       const one = async () => {
-        while (open && performance.now() - t0 < secs * 1000) {
+        while (open && performance.now() - t0 < test.secs * 1000) {
           const r = await fetch(url, { method: 'POST', body, headers: { 'Content-Type': 'application/octet-stream' }, cache: 'no-store' })
             .catch(() => null);
           if (!r?.ok) {
             open = false;
             break;
           }
-          sent += BODY_BYTES;
+          sent += body.size;
           figs.up = (sent * 8 * 1000) / (performance.now() - t0);
           draw();
         }
       };
-      await Promise.all(Array.from({ length: IN_FLIGHT }, one));
+      await Promise.all(Array.from({ length: test.in_flight }, one));
     }
 
     async function test() {
@@ -228,7 +230,7 @@ export default {
         phase.textContent = 'Downloading…';
         const down = await download(s.id);
         phase.textContent = 'Uploading…';
-        await upload(s.id, s.secs);
+        await upload(s);
         phase.textContent = 'Finishing…';
         const { http, test: d } = await store.finishSpeedTest(s.id, down);
         if (http !== 200) throw new Error(http ? d.error || `status ${http}` : 'controller unreachable');

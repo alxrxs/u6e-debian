@@ -4,16 +4,17 @@
 //! command, and its agent opens a connection of its own to the agent
 //! listener, the link's TLS with its own key, whose first message names the
 //! test (`agents`). On it the controller sends the download for its
-//! [`Limits`]' time or bytes (10 s, 2 GiB), times the upload the agent sends
-//! back, and takes the agent's report of the download and of its CPU
+//! [`Limits`]' time or bytes, times the upload the agent sends back, and
+//! takes the agent's report of the download and of its CPU
 //! (`u6e_proto::speedtest`).
 //!
 //! One test at a time across the APs, and none while a rollout runs on any
 //! of them, while the AP is held, not connected, or has a configuration or
 //! a channel or power command on its way (`State::sendable`, which in turn
 //! sends none of those to an AP under test). Only the AP the test was asked
-//! of may open it, once, within 15 s; the whole test ends 30 s after it
-//! opened. Its end is an action `speedtest` on the AP.
+//! of may open it, once, within [`Limits::open`]; the whole test ends
+//! [`Limits::run`] after it opened. Its end is an action `speedtest` on the
+//! AP.
 
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
@@ -29,14 +30,14 @@ use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::server::TlsStream;
 use u6e_proto::frame::decode_frame;
-use u6e_proto::msg::{AgentMsg, CommandKind};
+use u6e_proto::msg::{AgentMsg, CommandKind, CommandResult};
 use u6e_proto::speedtest::{self, BYTES_MAX, CHUNK, Chunks};
 
-use super::{ApResult, ApTest, Measured, SpeedTests, Status, mbits};
+use super::{APS_MAX, ApResult, ApTest, Measured, SpeedTests, Status, mbits, prune};
 use crate::actions::{Via, Web, refusal, user};
 use crate::agents::Counted;
 use crate::http::{error, json_response, unsent_status};
-use crate::state::{Action, Change, Shared, State, Waiter};
+use crate::state::{Change, Shared, State, Waiter};
 
 /// What an AP test takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +58,9 @@ impl Default for Limits {
         Limits {
             secs: speedtest::SECS_MAX,
             max_bytes: BYTES_MAX,
+            // Many times what the agent's dial and handshake take.
             open: Duration::from_secs(15),
+            // Both directions at SECS_MAX, and half as long again.
             run: Duration::from_secs(30),
         }
     }
@@ -100,24 +103,19 @@ impl SpeedTests {
             detail: String::new(),
             ended: None,
         });
-        self.asked.insert(id, Instant::now());
-        self.prune(SystemTime::now());
+        prune(&mut self.aps, APS_MAX, SystemTime::now());
     }
 
     /// Takes the connection that opens test `id` from `ap`: refused unless
-    /// it is that AP's running test, not opened yet, asked within its
-    /// limits' time to open.
+    /// it is that AP's running test, not opened yet. One not opened in time
+    /// runs no more (`unopened`).
     pub fn open_ap(&mut self, id: u64, ap: &str) -> Result<(), &'static str> {
-        let (asked, open) = (self.asked.get(&id).copied(), self.limits.ap.open);
         let t = self.ap_test_mut(id).filter(|t| t.ap == ap);
         let Some(t) = t.filter(|t| t.status == Status::Running) else {
             return Err("no such test runs on this AP");
         };
         if t.opened {
             return Err("the test is opened already");
-        }
-        if asked.is_none_or(|a| a.elapsed() > open) {
-            return Err("opened too late");
         }
         t.opened = true;
         Ok(())
@@ -126,7 +124,6 @@ impl SpeedTests {
     /// Ends test `id` with its result or why it failed; the test as it
     /// ended, unless it had.
     fn end_ap(&mut self, id: u64, result: Result<ApResult, String>) -> Option<ApTest> {
-        self.asked.remove(&id);
         let t = self
             .ap_test_mut(id)
             .filter(|t| t.status == Status::Running)?;
@@ -142,14 +139,7 @@ impl SpeedTests {
         }
         t.ended = Some(SystemTime::now());
         let t = t.clone();
-        self.count(
-            "ap",
-            if t.status == Status::Done {
-                "ok"
-            } else {
-                "failed"
-            },
-        );
+        self.count_end("ap", t.status == Status::Done);
         Some(t)
     }
 }
@@ -172,15 +162,8 @@ fn end(state: &Shared, id: u64, result: Result<ApResult, String>) {
         ),
         None => t.detail.clone(),
     };
-    state.record(Action {
-        at: SystemTime::now(),
-        user: t.user.clone(),
-        action: "speedtest",
-        mac: None,
-        ap: Some(t.ap.clone()),
-        ok: t.status == Status::Done,
-        detail,
-    });
+    let ok = t.status == Status::Done;
+    state.record_deploy("speedtest", Some(&t.ap), t.user, ok, detail);
     state.notify(Change::SpeedTests);
 }
 
@@ -216,38 +199,51 @@ pub async fn start(Ext(web): Ext<Web>, Path(ap): Path<String>, req: HeaderMap) -
             }
             Err((why, status)) => {
                 state.speedtests.count("ap", "refused");
-                state.record(Action {
-                    at: SystemTime::now(),
-                    user: who,
-                    action: "speedtest",
-                    mac: None,
-                    ap: Some(ap),
-                    ok: false,
-                    detail: why.clone(),
-                });
+                state.record_deploy("speedtest", Some(&ap), who, false, why.clone());
                 return error(status, &why);
             }
         }
     };
-    let (status, why) = match timeout(web.access.timeout, rx).await {
+    // A task of its own: this request ends with the page that made it, and
+    // the test would run on for good, holding up the AP.
+    let begun = tokio::spawn(begun(web.state, ap, id, rx, web.access.timeout));
+    let begun = begun
+        .await
+        .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())));
+    match begun {
+        Ok(detail) => {
+            let body = json!({ "id": id.to_string(), "detail": detail });
+            (StatusCode::ACCEPTED, json_response(&body)).into_response()
+        }
+        Err((status, why)) => error(status, &why),
+    }
+}
+
+/// Waits `wait` for the `answer` of `ap` to the command of test `id`: what
+/// it says when it started, and its time to open the test begins; else why
+/// not, and the test ended.
+async fn begun(
+    state: Shared,
+    ap: String,
+    id: u64,
+    answer: oneshot::Receiver<CommandResult>,
+    wait: Duration,
+) -> Result<String, (StatusCode, String)> {
+    let (status, why) = match timeout(wait, answer).await {
         Ok(Ok(r)) if r.ok => {
-            tokio::spawn(unopened(web.state.clone(), id));
-            let body = json!({ "id": id.to_string(), "detail": r.detail });
-            return (StatusCode::ACCEPTED, json_response(&body)).into_response();
+            tokio::spawn(unopened(state, id));
+            return Ok(r.detail);
         }
         Ok(Ok(r)) => (StatusCode::CONFLICT, r.detail),
         Ok(Err(_)) => (StatusCode::BAD_GATEWAY, format!("{ap} went away")),
         Err(_) => {
-            web.state.write().forget(id);
-            let t = web.access.timeout;
-            (
-                StatusCode::GATEWAY_TIMEOUT,
-                format!("no answer from {ap} in {t:?}"),
-            )
+            state.write().forget(id);
+            let why = format!("no answer from {ap} in {wait:?}");
+            (StatusCode::GATEWAY_TIMEOUT, why)
         }
     };
-    end(&web.state, id, Err(why.clone()));
-    error(status, &why)
+    end(&state, id, Err(why.clone()));
+    Err((status, why))
 }
 
 /// Ends test `id` as failed if its AP has not opened it in its limits'
@@ -380,7 +376,7 @@ fn invalid(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::speedtest::{AP_KEEP, KEEP};
+    use crate::speedtest::KEPT_FOR;
 
     #[test]
     fn the_tests_kept_are_bounded_and_a_running_one_is_never_dropped() {
@@ -390,31 +386,29 @@ mod tests {
             t.begin_ap(id, "ap2", None);
             t.end_ap(id, Err("no".into()));
         }
-        assert_eq!(t.aps.len(), AP_KEEP);
+        assert_eq!(t.aps.len(), APS_MAX);
         assert_eq!(t.aps.front().map(|t| t.id), Some(0));
         assert_eq!(t.aps.get(1).map(|t| t.id), Some(52));
         // A week old, it goes at the next test; the running one stays.
         for old in t.aps.iter_mut().skip(1).take(10) {
-            old.at -= KEEP + Duration::from_secs(1);
+            old.at -= KEPT_FOR + Duration::from_secs(1);
         }
         t.begin_ap(151, "ap2", None);
-        assert_eq!(t.aps.len(), AP_KEEP - 9);
+        assert_eq!(t.aps.len(), APS_MAX - 9);
         assert_eq!(t.aps.front().map(|t| t.id), Some(0));
         assert!(t.end_ap(0, Err("no".into())).is_some());
         assert!(t.end_ap(0, Err("again".into())).is_none(), "ended once");
     }
 
     #[test]
-    fn a_test_opens_once_from_its_own_ap_in_time() {
+    fn a_test_opens_once_from_its_own_ap() {
         let mut t = SpeedTests::default();
         t.begin_ap(1, "ap1", None);
         assert_eq!(t.open_ap(1, "ap2"), Err("no such test runs on this AP"));
         assert_eq!(t.open_ap(2, "ap1"), Err("no such test runs on this AP"));
         assert_eq!(t.open_ap(1, "ap1"), Ok(()));
         assert_eq!(t.open_ap(1, "ap1"), Err("the test is opened already"));
-        t.limits.ap.open = Duration::ZERO;
-        t.begin_ap(3, "ap1", None);
-        std::thread::sleep(Duration::from_millis(1));
-        assert_eq!(t.open_ap(3, "ap1"), Err("opened too late"));
+        t.end_ap(1, Err("no".into()));
+        assert_eq!(t.open_ap(1, "ap1"), Err("no such test runs on this AP"));
     }
 }

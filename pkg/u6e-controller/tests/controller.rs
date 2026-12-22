@@ -5798,6 +5798,27 @@ fn an_ap_speed_test_is_an_admins_and_one_at_a_time() {
     wait_for("the test's end", || test_status(&r, id) == Some("failed"));
 }
 
+/// The page that asked for a test went away while its AP had not answered:
+/// the test ends all the same, and holds up no later one.
+#[test]
+fn a_test_whose_page_went_away_still_ends() {
+    let mut timing = quick_tests(WAIT, WAIT);
+    timing.command = Duration::from_millis(500);
+    let r = controller(timing);
+    let mut a = ap_with_client(&r, KEY_AP1, "ap1", &[]);
+    let admin = format!("{SAME_SITE}{ADMIN}");
+    let page = open_post(r.c.http, "/api/aps/ap1/speedtest", &admin, 0, &[]);
+    let CtlMsg::Command(asked) = a.expect() else {
+        panic!("not the test's command");
+    };
+    drop(page);
+    wait_for("the test's end", || {
+        test_status(&r, asked.id) == Some("failed")
+    });
+    a.reply(asked.id, true, "started");
+    ask_test(&r, &mut a, "ap1");
+}
+
 #[test]
 fn only_the_ap_a_test_was_asked_of_opens_it_once_and_in_time() {
     let r = controller(quick_tests(Duration::from_millis(600), WAIT));
@@ -5914,7 +5935,13 @@ fn a_client_speed_test_is_timed_both_ways_and_attributed_by_its_address() {
     assert_eq!(status, 200, "{started}");
     let id = started["id"].as_str().unwrap().to_owned();
     assert_eq!(id.len(), 32);
-    assert_eq!(started["secs"], 1);
+    // What the page is to keep to.
+    let kept = (
+        &started["secs"],
+        &started["body_max"],
+        &started["in_flight"],
+    );
+    assert_eq!(kept, (&json!(1), &json!(8 << 20), &json!(2)));
     assert_eq!(started["client"]["mac"], "02:00:00:00:00:01");
     assert_eq!(started["client"]["ap"], "ap1");
     assert_eq!(started["client"]["band"], "5");
@@ -6151,13 +6178,15 @@ fn a_slow_upload_body_is_cut_at_the_uploads_time_and_none_counts_after_the_end()
     );
     assert!(h.starts_with("HTTP/1.0 200"), "{h}");
     let mut late = open_post(r.c.http, &up, &alice, 1 << 20, &[]);
+    // A time no browser measures counts as the longest there is.
     let (status, done) = post(
         r.c.http,
         &format!("/api/speedtest/{id}/done"),
         &page_of("alice", "198.51.100.7"),
-        r#"{"down_bytes": 1, "down_ms": 1000}"#,
+        r#"{"down_bytes": 1, "down_ms": 18446744073709551615}"#,
     );
     assert_eq!(status, 200, "{done}");
+    assert_eq!(done["down"]["bits_per_second"], 0.0);
     assert_eq!(done["up"]["bytes"], 4096);
     late.write_all(&[7; 4096]).unwrap();
     assert_eq!(status_on(&mut late), 409);
