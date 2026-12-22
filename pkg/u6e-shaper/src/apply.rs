@@ -495,7 +495,7 @@ pub fn sync<H: Host>(h: &mut H, cur: &State, spec: &Spec, away: bool) -> Result<
     if tags != cur.tags
         && let Err(e) = h.nft(&plan::ruleset(&tags))
     {
-        let why = format!("nftables refused the tags: {e}");
+        let why = format!("the tags were refused: {e}");
         for p in &plans {
             refused
                 .entry(p.target.clone())
@@ -973,7 +973,7 @@ pub mod tests {
             out.state
                 .outcomes
                 .iter()
-                .all(|o| !o.ok && o.detail.contains("nftables"))
+                .all(|o| !o.ok && o.detail.contains("the tags were refused"))
         );
         assert_eq!(out.state.tags, Tags::default());
         assert!(h.roots.is_empty(), "nothing is left that tags nothing");

@@ -16,6 +16,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use u6e_proto::cmd;
 use u6e_proto::ecm::{DEFUNCT_BY_MAC, NO_ACCEL_MARK};
 use u6e_proto::frame::{decode_frame, write_frame};
 use u6e_proto::msg::{AgentMsg, CaptureFilter, CaptureMechanism, CaptureRequest};
@@ -117,19 +118,19 @@ fn request(secs: u16) -> CaptureRequest {
 /// `t`'s scratch AP, its marks made by the host's nft.
 fn scratch_ap(t: &TestDir) -> Paths {
     Paths {
-        nft: "/usr/sbin/nft".into(),
+        nft: cmd::NFT.into(),
         ..ap(t, false)
     }
 }
 
 fn nft(script: &str) -> Result<(), String> {
-    u6e_proto::nft::run(std::path::Path::new("/usr/sbin/nft"), script)
+    u6e_proto::nft::run(std::path::Path::new(cmd::NFT), script)
 }
 
 /// How many frames carrying the no-offload mark came in by `wlan5`, by
 /// `wlan6.42` and by `vlan42`, as the counters `count_marks` adds count them.
 fn marked() -> (u64, u64, u64) {
-    let out = Command::new("nft")
+    let out = Command::new(cmd::NFT)
         .args(["list", "table", "netdev", "count"])
         .output()
         .unwrap();

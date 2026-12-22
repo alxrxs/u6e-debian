@@ -30,7 +30,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::{env, process};
 
-use u6e_proto::local;
+use u6e_proto::{cmd, local};
 
 use offload::Paths;
 
@@ -41,7 +41,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let paths = Paths {
         root: "/".into(),
-        nft: "/usr/sbin/nft".into(),
+        nft: cmd::NFT.into(),
     };
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["serve"] => serve(paths),

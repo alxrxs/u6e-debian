@@ -27,15 +27,14 @@
 //! guards' qdiscs and actions, and fails loudly when it cannot.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
+use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use u6e_proto::mac;
 use u6e_proto::msg::{Binding, Guard};
+use u6e_proto::{cmd, mac};
 
 use crate::ports::Port;
 
@@ -234,41 +233,25 @@ fn ra_lines(add: bool, m: [u8; 6], h: u32) -> Vec<String> {
     }
 }
 
+fn tc(tc: &Path, args: &[&str], script: &str) -> io::Result<String> {
+    cmd::run(tc, args, script).map_err(io::Error::other)
+}
+
 /// Runs `tc -batch` with `lines`.
-fn batch(tc: &Path, lines: &[String]) -> io::Result<()> {
+fn batch(path: &Path, lines: &[String]) -> io::Result<()> {
     if lines.is_empty() {
         return Ok(());
     }
-    let mut child = Command::new(tc)
-        .args(["-batch", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child.stdin.take().expect("piped");
-    for l in lines {
-        writeln!(stdin, "{l}")?;
-    }
-    drop(stdin);
-    let out = child.wait_with_output()?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let why = String::from_utf8_lossy(&out.stderr);
-    Err(io::Error::other(format!("tc: {}", why.trim())))
+    tc(path, &["-batch", "-"], &(lines.join("\n") + "\n")).map(drop)
 }
 
-fn output(tc: &Path, args: &[&str]) -> io::Result<String> {
-    let out = Command::new(tc).args(args).output()?;
-    if !out.status.success() {
-        let why = String::from_utf8_lossy(&out.stderr);
-        return Err(io::Error::other(format!(
-            "tc {}: {}",
-            args.join(" "),
-            why.trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+/// The generic actions, with their counts.
+fn actions(path: &Path) -> io::Result<BTreeMap<u32, u64>> {
+    Ok(counts(&tc(
+        path,
+        &["-s", "actions", "ls", "action", "gact"],
+        "",
+    )?))
 }
 
 /// Each `index` of `tc -s actions ls action gact` with the count of the
@@ -296,24 +279,24 @@ fn counts(text: &str) -> BTreeMap<u32, u64> {
 const UNBIND_WAIT: Duration = Duration::from_secs(2);
 
 /// Removes the guards' qdiscs, wherever they are, and then their actions.
-pub fn clear(tc: &Path) -> io::Result<()> {
+pub fn clear(path: &Path) -> io::Result<()> {
     let block = format!("ingress_block {BLOCK}");
-    let qdiscs = output(tc, &["qdisc", "show"])?;
+    let qdiscs = tc(path, &["qdisc", "show"], "")?;
     let lines: Vec<String> = qdiscs
         .lines()
         .filter(|l| l.contains(&block))
         .filter_map(|l| l.split_whitespace().skip_while(|w| *w != "dev").nth(1))
         .map(|dev| format!("qdisc del dev {dev} ingress"))
         .collect();
-    batch(tc, &lines)?;
+    batch(path, &lines)?;
     let deadline = Instant::now() + UNBIND_WAIT;
     loop {
-        let actions = counts(&output(tc, &["-s", "actions", "ls", "action", "gact"])?);
-        let ours = ACTIONS.iter().filter(|(_, i)| actions.contains_key(i));
+        let held = actions(path)?;
+        let ours = ACTIONS.iter().filter(|(_, i)| held.contains_key(i));
         let lines: Vec<String> = ours
             .map(|(_, i)| format!("actions delete action gact index {i}"))
             .collect();
-        match batch(tc, &lines) {
+        match batch(path, &lines) {
             Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
             done => return done,
         }
@@ -495,10 +478,7 @@ impl Enforcer {
         if !self.actions {
             return Ok(Vec::new());
         }
-        let counts = counts(&output(
-            &self.tc,
-            &["-s", "actions", "ls", "action", "gact"],
-        )?);
+        let counts = actions(&self.tc)?;
         let ours = ACTIONS
             .iter()
             .map(|(g, i)| (*g, counts.get(i).copied().unwrap_or(0)));

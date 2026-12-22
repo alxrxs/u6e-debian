@@ -388,7 +388,7 @@ pub mod tests {
         // nft refuses the marks: nothing else is changed.
         fs::write(t.path().join("nft.fail"), "").unwrap();
         let e = take(&p, CaptureMechanism::OffOffload, MAC, 128, &devs()).unwrap_err();
-        assert!(e.starts_with("Error: no"), "{e}");
+        assert!(e.starts_with("nft: Error: no"), "{e}");
         assert_eq!(read(&p, DEFUNCT_BY_MAC), "02:00:00:00:00:01\n");
         assert!(pending(&p), "nft cannot remove the table either");
         fs::remove_file(t.path().join("nft.fail")).unwrap();

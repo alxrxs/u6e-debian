@@ -26,7 +26,7 @@ use std::path::Path;
 use std::time::Duration;
 use std::{env, process};
 
-use u6e_proto::{ecm, local, mac, nft};
+use u6e_proto::{cmd, ecm, local, mac, nft};
 
 use spec::{Request, Sta};
 
@@ -94,7 +94,7 @@ struct System;
 
 impl Host for System {
     fn nft(&mut self, script: &str) -> Result<(), String> {
-        nft::run(Path::new("/usr/sbin/nft"), script)
+        nft::run(Path::new(cmd::NFT), script)
     }
 
     fn decelerate(&mut self, m: [u8; 6]) -> Result<(), String> {

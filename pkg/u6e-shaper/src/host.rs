@@ -4,10 +4,9 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
-use u6e_proto::nft::{self, complaint};
 use u6e_proto::shaper::Netdev;
+use u6e_proto::{cmd, nft};
 
 pub trait Host {
     /// Runs `tc` with `args`: what it printed, or the first line of its
@@ -31,8 +30,8 @@ pub struct System {
 impl Default for System {
     fn default() -> Self {
         System {
-            tc: "/usr/sbin/tc".into(),
-            nft: "/usr/sbin/nft".into(),
+            tc: cmd::TC.into(),
+            nft: cmd::NFT.into(),
             net: "/sys/class/net".into(),
         }
     }
@@ -40,15 +39,8 @@ impl Default for System {
 
 impl Host for System {
     fn tc(&mut self, args: &[String]) -> Result<String, String> {
-        let out = Command::new(&self.tc)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("tc: {e}"))?;
-        if !out.status.success() {
-            return Err(complaint(&out));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        cmd::run(&self.tc, &args, "")
     }
 
     fn nft(&mut self, script: &str) -> Result<(), String> {

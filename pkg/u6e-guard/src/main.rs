@@ -43,12 +43,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{env, process};
 
-use u6e_proto::local;
+use u6e_proto::{cmd, local};
 
 /// The group whose members are served: the agent's.
 const AGENT_GROUP: &str = "u6e-agent";
 const NET: &str = "/sys/class/net";
-const TC: &str = "/usr/sbin/tc";
 /// How often the ports are looked at again: a new per-VLAN interface of a
 /// client is watched within this.
 const RESCAN: Duration = Duration::from_secs(2);
@@ -57,7 +56,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["serve"] => serve(),
-        ["clear"] => enforce::clear(Path::new(TC)),
+        ["clear"] => enforce::clear(Path::new(cmd::TC)),
         _ => {
             eprintln!("usage: u6e-guard serve | clear");
             process::exit(2);
@@ -76,7 +75,7 @@ fn serve() -> io::Result<()> {
     let cfg = serve::Config {
         gid,
         net: PathBuf::from(NET),
-        tc: PathBuf::from(TC),
+        tc: PathBuf::from(cmd::TC),
         rescan: RESCAN,
     };
     // What a guard that ended without its last step left behind.

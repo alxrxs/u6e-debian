@@ -18,6 +18,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use u6e_proto::cmd;
 use u6e_proto::msg::{Binding, EventKind, Guard, Violation};
 
 use crate::bindings::Clock;
@@ -343,7 +344,7 @@ fn the_guards_read_and_drop_on_a_real_kernel() {
         // Enforcing: the same frames reported, and those dropped; the rest
         // forwarded.
         g.enforce = vec![42];
-        let tc = Path::new("/usr/sbin/tc");
+        let tc = Path::new(cmd::TC);
         enforce::clear(tc).unwrap();
         let mut e = Enforcer::new(tc.into());
         let sync = |g: &Guards, e: &mut Enforcer| {
@@ -417,7 +418,7 @@ fn the_guards_read_and_drop_on_a_real_kernel() {
         }
         assert_eq!(received(&out, &bad).len(), bad.len());
         enforce::clear(tc).unwrap();
-        let actions = Command::new("tc")
+        let actions = Command::new(cmd::TC)
             .args(["actions", "ls", "action", "gact"])
             .output()
             .unwrap();
