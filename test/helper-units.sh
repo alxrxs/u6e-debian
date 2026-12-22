@@ -22,7 +22,7 @@ made=()
 cleanup() {
 	for h in shaper capture qos; do
 		systemctl stop "u6e-unit-test-$h.socket" 2> /dev/null
-		systemctl stop "u6e-unit-test-$h.service" 2> /dev/null
+		systemctl stop "u6e-unit-test-$h@*.service" "u6e-unit-test-$h.service" 2> /dev/null
 		systemctl reset-failed "u6e-unit-test-$h@*" "u6e-unit-test-$h.service" "u6e-unit-test-$h.socket" 2> /dev/null
 		rm -f "$units/u6e-unit-test-$h.socket" "$units/u6e-unit-test-$h@.service" "$units/u6e-unit-test-$h.service"
 	done
