@@ -8,10 +8,11 @@ set -euo pipefail
 cd "$(dirname "$0")"
 . ./site.conf
 . ./ap-image.sh
-if [ "${1:-}" = --dry-run ]; then
-	DRY_RUN=1 prune_images
-	exit
-fi
+case $* in
+'') ;;
+--dry-run) DRY_RUN=1 prune_images; exit ;;
+*) echo "usage: $0 [--dry-run]" >&2; exit 2 ;;
+esac
 exec {lock}< images
 flock -n "$lock" || { echo "images/ is locked: a deploy is under way" >&2; exit 1; }
 prune_images

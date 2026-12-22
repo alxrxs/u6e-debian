@@ -5,7 +5,8 @@ images/) by its retention rule: keep each access point's running image
 and the newest --newest (3) of each access point (by name, which starts
 with the build time); prune nothing while what an
 access point named by --ap runs is not known (its stamps/ap-<ap> names other
-inputs than its built image and no running image is recorded). An image is a
+inputs than its built image and no running image is recorded, or a stamp or
+stamps/ itself cannot be read). An image is a
 directory whose MANIFEST names its access point (`ap:`); anything else,
 names starting with a dot included, is left alone.
 
@@ -36,22 +37,23 @@ def say(*what):
 
 
 def read_small(dir_fd, name):
-    """The text of regular file `name` in the directory, at most SMALL bytes;
-    None when it is missing, not a regular file, too long or unreadable."""
+    """The text of regular file `name` in the directory, at most SMALL bytes:
+    empty when it is missing, None, said, when it is there but cannot be read
+    or is no such file."""
     try:
         fd = os.open(name, FILE, dir_fd=dir_fd)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > SMALL:
-            say(f"{name}: not a small regular file; taken as missing")
-            return None
-        return os.read(fd, SMALL).decode(errors="replace")
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and st.st_size <= SMALL:
+                return os.read(fd, SMALL).decode(errors="replace")
+            say(f"{name}: not a small regular file")
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return ""
+    except OSError as e:
+        say(f"{name}: {e}")
+    return None
 
 
 def manifest_ap(image_fd):
@@ -72,7 +74,9 @@ def images(dir_fd):
             continue
         try:
             fd = os.open(name, DIR, dir_fd=dir_fd)
-        except OSError:
+        except OSError as e:
+            if not isinstance(e, NotADirectoryError):
+                say(f"{name}: {e}; skipped")
             continue
         try:
             ap = manifest_ap(fd)
@@ -116,22 +120,21 @@ def remove(dir_fd, name):
 
 def stamps(tree_fd, aps):
     """The images the stamps name (built and running), and the access points
-    whose running image is not known."""
-    try:
-        fd = os.open("stamps", DIR, dir_fd=tree_fd)
-    except OSError:
-        return set(), []
+    whose running image is not known, or whose stamps cannot be read."""
+    fd = os.open("stamps", DIR, dir_fd=tree_fd)
     keep, unknown = set(), []
     try:
         for ap in aps:
-            built = (read_small(fd, f"built-{ap}") or "").strip()
-            running = (read_small(fd, f"running-{ap}") or "").strip()
+            texts = [read_small(fd, f"{stamp}-{ap}") for stamp in ("built", "running", "ap")]
+            if None in texts:
+                unknown.append(ap)
+                continue
+            built, running, booted = (t.strip() for t in texts)
             if built:
                 keep.add(built.rsplit("/", 1)[-1])
             if running:
                 keep.add(running)
                 continue
-            booted = (read_small(fd, f"ap-{ap}") or "").strip()
             if booted and booted != built.split(" ", 1)[0]:
                 unknown.append(ap)
     finally:
@@ -149,12 +152,12 @@ def main():
     try:
         tree_fd = os.open(a.tree, DIR)
         dir_fd = os.open("images", DIR, dir_fd=tree_fd)
+        keep, unknown = stamps(tree_fd, a.ap)
     except OSError as e:
         say(f"images: {a.tree}: {e}; none pruned")
         return
-    keep, unknown = stamps(tree_fd, a.ap)
     if unknown:
-        print(f"images: what {' '.join(unknown)} runs is not known (no stamps/running-<ap>); none pruned")
+        print(f"images: what {' '.join(unknown)} runs is not known (stamps/running-<ap>); none pruned")
         return
     if not a.dry_run:
         for name in os.listdir(dir_fd):

@@ -60,7 +60,7 @@ Every image `deploy.sh` builds is kept in `images/`. After a run that went throu
 - its image of the current inputs (`stamps/built-<ap>`);
 - the newest `KEEP_IMAGES` (default 3) of each access point.
 
-It prunes nothing while what an access point runs is not known.
+It prunes nothing while what an access point runs is not known, which includes a stamp, or `stamps/` itself, that it cannot read.
 
 The pruner is safe to run as root in a directory another user can write:
 
