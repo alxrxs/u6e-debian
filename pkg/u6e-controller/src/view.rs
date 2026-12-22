@@ -410,7 +410,7 @@ pub fn events(state: &State, ap: Option<&str>, admin: bool) -> Vec<Value> {
 
 /// One event as the UI shows it, its BSS or radio named as the AP last
 /// reported them, a sleep proxy's guard report with the device it answers
-/// for (`sleep_proxy_for`); `None` for a kind this controller does not know.
+/// for (`sleep_proxy_for`); `None` for a client's report, which goes with its measurement.
 pub fn event(state: &State, ap_name: &str, ap: &Ap, l: &Logged) -> Option<Value> {
     let ev = &l.ev;
     let mut o = Map::new();
@@ -453,7 +453,7 @@ pub fn event(state: &State, ap_name: &str, ap: &Ap, l: &Logged) -> Option<Value>
             }
             ("btm-response", Ok((mac, *bss)))
         }
-        _ => return None,
+        EventKind::Measured(_) => return None,
     };
     o.insert("kind".into(), kind.into());
     match who {
