@@ -1670,19 +1670,19 @@ impl State {
         let (Some(signer), Some(entry)) = (self.signer.as_mut(), self.aps.get_mut(ap)) else {
             return Err("live configuration is off".into());
         };
-        let (config, signed) = match radios {
+        let live = entry.session.as_ref();
+        let live = live.ok_or_else(|| format!("{ap} is not connected"))?;
+        // Its place first: what cannot go is not signed, nor the AP's latest.
+        let place = live.outbox.try_reserve();
+        let place = place.map_err(|_| format!("{ap} is not keeping up"))?;
+        let signed = match radios {
             Some(r) => signer.sign(&entry.hostname, r),
-            None => signer
-                .resign(&entry.hostname)
-                .ok_or_else(|| format!("nothing was signed for {ap}"))?,
+            None => signer.resign(&entry.hostname),
         };
+        let (config, signed) =
+            signed.map_err(|e| format!("the configuration of {ap} was not signed: {e}"))?;
+        place.send(CtlMsg::ApplyConfig(config));
         entry.latest = Some(signed);
-        let Some(live) = &entry.session else {
-            return Err(format!("{ap} is not connected"));
-        };
-        if live.outbox.try_send(CtlMsg::ApplyConfig(config)).is_err() {
-            return Err(format!("{ap} is not keeping up"));
-        }
         entry.relay = Some(Relay {
             waiter,
             config: signed,
@@ -2406,7 +2406,10 @@ impl Drop for WatchGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::Ed25519KeyPair;
     use u6e_proto::msg::{Bss, FieldDelta, SnapshotDelta};
+    use u6e_proto::testing::TestDir;
 
     fn hello(ap: &str) -> Hello {
         Hello {
@@ -2476,6 +2479,31 @@ mod tests {
         assert_eq!(s.ap("ap1").unwrap().snapshot.as_ref().unwrap().seq, 1);
         s.apply("ap1", id, AgentMsg::Delta(delta(2, 1))).unwrap();
         assert_eq!(s.ap("ap1").unwrap().snapshot.as_ref().unwrap().seq, 2);
+    }
+
+    /// A configuration an AP too far behind cannot be sent is not its latest,
+    /// which it would be given at its next session.
+    #[test]
+    fn a_configuration_that_cannot_go_is_not_signed() {
+        let dir = TestDir::new();
+        let settings = crate::configs::Settings {
+            signing_key: "/unused".into(),
+            state: dir.path().join("configs"),
+        };
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let (signer, _) = Signer::open(&settings, key, ["ap1"]).unwrap();
+        let mut s = state(&["ap1"]).with_signer(signer);
+        let mut reg = s.connect("ap1", hello("ap1")).unwrap();
+        while s.tell("ap1", CtlMsg::WantKey).is_ok() {}
+        let refused = s.apply_config("ap1", Vec::new());
+        assert_eq!(refused.err().as_deref(), Some("ap1 is not keeping up"));
+        assert_eq!(s.ap("ap1").unwrap().latest, None);
+        assert_eq!(s.signer.as_ref().unwrap().latest("ap1"), None);
+        // It reads on: the same goes.
+        reg.outbox.try_recv().unwrap();
+        s.apply_config("ap1", Vec::new()).unwrap();
+        assert!(s.ap("ap1").unwrap().latest.is_some());
     }
 
     /// A link that went is not the end of an answer, which the agent keeps

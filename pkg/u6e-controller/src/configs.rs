@@ -177,8 +177,14 @@ impl Signer {
     }
 
     /// `radios`, signed for the AP of `hostname` under the next sequence
-    /// number, and kept as its latest; with what it is kept as.
-    pub fn sign(&mut self, hostname: &str, radios: Vec<RadioConfig>) -> (SignedConfig, ConfigId) {
+    /// number, and kept as its latest; with what it is kept as. One that
+    /// cannot be kept is not signed: a restarted controller would put the
+    /// one before it back.
+    pub fn sign(
+        &mut self,
+        hostname: &str,
+        radios: Vec<RadioConfig>,
+    ) -> io::Result<(SignedConfig, ConfigId)> {
         self.sign_as(hostname, radios, None)
     }
 
@@ -186,10 +192,11 @@ impl Signer {
     /// a new sequence number (the old one is a replay to the AP), still of
     /// the time its radios were first signed: an image built since carries
     /// a newer configuration than this one.
-    pub fn resign(&mut self, hostname: &str) -> Option<(SignedConfig, ConfigId)> {
-        let latest = self.latest.get(hostname)?;
+    pub fn resign(&mut self, hostname: &str) -> io::Result<(SignedConfig, ConfigId)> {
+        let latest = self.latest.get(hostname);
+        let latest = latest.ok_or_else(|| io::Error::other("there is none"))?;
         let (radios, signed_ms) = (latest.radios.clone(), latest.signed_ms);
-        Some(self.sign_as(hostname, radios, Some(signed_ms)))
+        self.sign_as(hostname, radios, Some(signed_ms))
     }
 
     fn sign_as(
@@ -197,9 +204,8 @@ impl Signer {
         hostname: &str,
         radios: Vec<RadioConfig>,
         signed_ms: Option<u64>,
-    ) -> (SignedConfig, ConfigId) {
-        self.last_seq = unix_ms().max(self.last_seq + 1);
-        let seq = self.last_seq;
+    ) -> io::Result<(SignedConfig, ConfigId)> {
+        let seq = unix_ms().max(self.last_seq + 1);
         let signed = config::sign(&self.key, hostname, seq, radios.clone());
         let latest = Latest {
             seq,
@@ -207,11 +213,17 @@ impl Signer {
             radios,
         };
         if let Err(e) = self.store.save(&file_of(hostname), &latest) {
-            eprintln!("u6e-controller: {hostname}: the latest configuration was not kept: {e}");
+            let why = format!("it could not be kept: {e}");
+            if signed_ms.is_none() {
+                return Err(io::Error::new(e.kind(), why));
+            }
+            // The same radios are kept, under their number before this.
+            eprintln!("u6e-controller: {hostname}: the configuration signed again: {why}");
         }
+        self.last_seq = seq;
         let id = latest.id();
         self.latest.insert(hostname.to_owned(), latest);
-        (signed, id)
+        Ok((signed, id))
     }
 }
 
@@ -265,8 +277,8 @@ mod tests {
         let public = k.public_key().as_ref().to_vec();
         let (mut s, aside) = Signer::open(&settings, k, ["ap1"]).unwrap();
         assert!(aside.is_empty());
-        let (a, _) = s.sign("ap1", radios(1));
-        let (b, b_id) = s.sign("ap1", radios(2));
+        let (a, _) = s.sign("ap1", radios(1)).unwrap();
+        let (b, b_id) = s.sign("ap1", radios(2)).unwrap();
         assert!(b.seq > a.seq && a.seq + 10 * 60 * 1000 == a.not_after);
         assert_eq!((b_id.seq, b_id.signed_ms), (b.seq, b.seq));
         let pk: [u8; 32] = public.try_into().unwrap();
@@ -287,7 +299,27 @@ mod tests {
         drop(s);
         let (mut s, _) = Signer::open(&settings, key(), ["ap1"]).unwrap();
         assert_eq!(s.latest("ap1"), Some(c_id));
-        assert!(s.resign("ap2").is_none());
+        assert!(s.resign("ap2").is_err());
+    }
+
+    /// A new configuration that cannot be kept is refused, the one before it
+    /// still the latest; that one is signed again all the same.
+    #[test]
+    fn what_cannot_be_kept_is_not_signed() {
+        let t = TestDir::new();
+        let settings = Settings {
+            signing_key: "/unused".into(),
+            state: t.path().join("configs"),
+        };
+        let (mut s, _) = Signer::open(&settings, key(), ["ap1"]).unwrap();
+        let (_, kept) = s.sign("ap1", radios(1)).unwrap();
+        fs::remove_dir_all(&settings.state).unwrap();
+        let e = s.sign("ap1", radios(2)).err().unwrap();
+        assert!(e.to_string().starts_with("it could not be kept: "), "{e}");
+        assert_eq!(s.latest("ap1"), Some(kept));
+        let (again, _) = s.resign("ap1").unwrap();
+        assert_eq!(again.sha256, kept.sha256);
+        assert!(again.seq > kept.seq);
     }
 
     /// A latest file that cannot be read is set aside and named, and the
