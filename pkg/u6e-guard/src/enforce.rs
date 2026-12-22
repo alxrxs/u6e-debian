@@ -151,7 +151,7 @@ fn fixed() -> Vec<String> {
 }
 
 /// What the block holds beyond its fixed filters, each with its handle.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone)]
 struct Held {
     pairs: BTreeMap<([u8; 6], Ipv4Addr), u32>,
     ips: BTreeMap<Ipv4Addr, u32>,
@@ -160,7 +160,7 @@ struct Held {
 }
 
 /// The lines that add, or (`add` false) delete, the filters of one key.
-fn pair_lines(add: bool, (m, ip): ([u8; 6], Ipv4Addr), h: u32) -> Vec<String> {
+fn pair_lines(add: bool, &(m, ip): &([u8; 6], Ipv4Addr), h: u32) -> Vec<String> {
     let m = mac::format(m);
     if add {
         vec![
@@ -181,7 +181,7 @@ fn pair_lines(add: bool, (m, ip): ([u8; 6], Ipv4Addr), h: u32) -> Vec<String> {
     }
 }
 
-fn ip_lines(add: bool, ip: Ipv4Addr, h: u32) -> Vec<String> {
+fn ip_lines(add: bool, ip: &Ipv4Addr, h: u32) -> Vec<String> {
     if add {
         vec![
             format!(
@@ -211,8 +211,8 @@ fn ip_lines(add: bool, ip: Ipv4Addr, h: u32) -> Vec<String> {
     }
 }
 
-fn mac_lines(add: bool, m: [u8; 6], h: u32) -> Vec<String> {
-    let m = mac::format(m);
+fn mac_lines(add: bool, m: &[u8; 6], h: u32) -> Vec<String> {
+    let m = mac::format(*m);
     if add {
         vec![
             format!(
@@ -240,9 +240,9 @@ fn mac_lines(add: bool, m: [u8; 6], h: u32) -> Vec<String> {
     }
 }
 
-fn ra_lines(add: bool, m: [u8; 6], h: u32) -> Vec<String> {
+fn ra_lines(add: bool, m: &[u8; 6], h: u32) -> Vec<String> {
     if add {
-        let m = mac::format(m);
+        let m = mac::format(*m);
         vec![format!(
             "filter add {} flower src_mac {m} ip_proto icmpv6 type 134 {}",
             filter("ipv6", 0, 5, h),
@@ -328,33 +328,56 @@ pub fn clear(path: &Path) -> io::Result<()> {
     }
 }
 
-/// What the guards have made `tc` hold.
-#[derive(Debug)]
-pub struct Enforcer {
-    tc: PathBuf,
+/// Brings one kind of filter from `old` to the keys `want`: the lines of
+/// those new to it, those of the ones gone, and what it holds then. `next`
+/// is the last handle given.
+fn step<K: Ord + Copy>(
+    old: &BTreeMap<K, u32>,
+    want: &BTreeSet<K>,
+    next: &mut u32,
+    lines: fn(bool, &K, u32) -> Vec<String>,
+) -> (Vec<String>, Vec<String>, BTreeMap<K, u32>) {
+    let mut adds = Vec::new();
+    let mut handle = |k: &K| {
+        old.get(k).copied().unwrap_or_else(|| {
+            *next += 1;
+            adds.extend(lines(true, k, *next));
+            *next
+        })
+    };
+    let held = want.iter().map(|k| (*k, handle(k))).collect();
+    let gone = old.iter().filter(|(k, _)| !want.contains(k));
+    let dels = gone.flat_map(|(k, h)| lines(false, k, *h)).collect();
+    (adds, dels, held)
+}
+
+/// What `tc` holds of the guards'.
+#[derive(Debug, Default, Clone)]
+struct State {
     /// The ports with the guards' qdisc, by name and interface index (a port
     /// made again under its name has none).
     attached: BTreeSet<(String, i32)>,
     /// The block's filters, while it exists.
     held: Option<Held>,
-    next: u32,
     actions: bool,
+}
+
+/// What the guards have made `tc` hold.
+#[derive(Debug)]
+pub struct Enforcer {
+    tc: PathBuf,
+    state: State,
+    /// The last handle given to a filter.
+    next: u32,
 }
 
 impl Enforcer {
     pub fn new(tc: PathBuf) -> Self {
         Enforcer {
             tc,
-            attached: BTreeSet::new(),
-            held: None,
+            state: State::default(),
             next: 1,
-            actions: false,
         }
-    }
-
-    fn handle(&mut self) -> u32 {
-        self.next += 1;
-        self.next
     }
 
     /// Makes the Wi-Fi ports of the VLANs `enforce`, and only those, drop
@@ -366,19 +389,16 @@ impl Enforcer {
         bindings: &[Binding],
         ra: &[[u8; 6]],
     ) -> io::Result<()> {
-        let lines = self.plan(ports, enforce, bindings, ra);
-        let done = batch(&self.tc, &lines.0);
-        match done {
+        let (lines, state) = self.plan(ports, enforce, bindings, ra);
+        match batch(&self.tc, &lines) {
             Ok(()) => {
-                (self.attached, self.held, self.actions) = lines.1;
+                self.state = state;
                 Ok(())
             }
             Err(e) => {
                 // Unknown state: back to dropping nothing, and all again
                 // next time.
-                self.attached.clear();
-                self.held = None;
-                self.actions = false;
+                self.state = State::default();
                 Err(match clear(&self.tc) {
                     Ok(()) => e,
                     Err(c) => {
@@ -390,14 +410,13 @@ impl Enforcer {
     }
 
     /// The lines that bring `tc` to what is wanted, and the state after.
-    #[allow(clippy::type_complexity)]
     fn plan(
         &mut self,
         ports: &[Port],
         enforce: &[u16],
         bindings: &[Binding],
         ra: &[[u8; 6]],
-    ) -> (Vec<String>, (BTreeSet<(String, i32)>, Option<Held>, bool)) {
+    ) -> (Vec<String>, State) {
         let present: BTreeSet<(String, i32)> =
             ports.iter().map(|p| (p.name.clone(), p.ifindex)).collect();
         let want: BTreeSet<(String, i32)> = ports
@@ -406,15 +425,25 @@ impl Enforcer {
             .map(|p| (p.name.clone(), p.ifindex))
             .collect();
         // A port that went took its qdisc with it.
-        let still: BTreeSet<_> = self.attached.intersection(&present).cloned().collect();
+        let still: BTreeSet<_> = self
+            .state
+            .attached
+            .intersection(&present)
+            .cloned()
+            .collect();
         let mut lines: Vec<String> = still
             .difference(&want)
             .map(|(name, _)| format!("qdisc del dev {name} ingress"))
             .collect();
         if want.is_empty() {
-            return (lines, (want, None, self.actions));
+            let state = State {
+                attached: want,
+                held: None,
+                ..self.state
+            };
+            return (lines, state);
         }
-        if !self.actions {
+        if !self.state.actions {
             lines.extend(GUARDS.map(|g| format!("actions add action drop index {}", action(g))));
         }
         lines.extend(
@@ -423,7 +452,7 @@ impl Enforcer {
         );
         // Without a port left the block went, and its filters with it.
         let fresh = still.intersection(&want).next().is_none();
-        let old = if fresh { None } else { self.held.clone() };
+        let old = if fresh { None } else { self.state.held.clone() };
         if old.is_none() {
             lines.extend(fixed());
         }
@@ -432,75 +461,32 @@ impl Enforcer {
         let ips: BTreeSet<Ipv4Addr> = pairs.iter().map(|(_, ip)| *ip).collect();
         let macs: BTreeSet<[u8; 6]> = pairs.iter().map(|(m, _)| *m).collect();
         let ra: BTreeSet<[u8; 6]> = ra.iter().copied().collect();
-        let mut held = Held::default();
-        let mut adds = Vec::new();
-        let mut dels = Vec::new();
+        let next = &mut self.next;
+        let (add_pairs, del_pairs, pairs) = step(&old.pairs, &pairs, next, pair_lines);
+        let (add_ips, del_ips, ips) = step(&old.ips, &ips, next, ip_lines);
+        let (add_macs, del_macs, macs) = step(&old.macs, &macs, next, mac_lines);
+        let (add_ra, del_ra, ra) = step(&old.ra, &ra, next, ra_lines);
         // Passes are added before drops and deleted after them, so no
         // client's own frames are dropped in between.
-        for p in &pairs {
-            let h = old.pairs.get(p).copied().unwrap_or_else(|| {
-                let h = self.handle();
-                adds.extend(pair_lines(true, *p, h));
-                h
-            });
-            held.pairs.insert(*p, h);
-        }
-        for ip in &ips {
-            let h = old.ips.get(ip).copied().unwrap_or_else(|| {
-                let h = self.handle();
-                adds.extend(ip_lines(true, *ip, h));
-                h
-            });
-            held.ips.insert(*ip, h);
-        }
-        for m in &macs {
-            let h = old.macs.get(m).copied().unwrap_or_else(|| {
-                let h = self.handle();
-                adds.extend(mac_lines(true, *m, h));
-                h
-            });
-            held.macs.insert(*m, h);
-        }
-        for m in &ra {
-            let h = old.ra.get(m).copied().unwrap_or_else(|| {
-                let h = self.handle();
-                adds.extend(ra_lines(true, *m, h));
-                h
-            });
-            held.ra.insert(*m, h);
-        }
-        dels.extend(
-            old.ra
-                .iter()
-                .filter(|(m, _)| !ra.contains(*m))
-                .flat_map(|(m, h)| ra_lines(false, *m, *h)),
-        );
-        dels.extend(
-            old.ips
-                .iter()
-                .filter(|(ip, _)| !ips.contains(*ip))
-                .flat_map(|(ip, h)| ip_lines(false, *ip, *h)),
-        );
-        dels.extend(
-            old.macs
-                .iter()
-                .filter(|(m, _)| !macs.contains(*m))
-                .flat_map(|(m, h)| mac_lines(false, *m, *h)),
-        );
-        dels.extend(
-            old.pairs
-                .iter()
-                .filter(|(p, _)| !pairs.contains(*p))
-                .flat_map(|(p, h)| pair_lines(false, *p, *h)),
-        );
-        lines.extend(adds);
-        lines.extend(dels);
-        (lines, (want, Some(held), true))
+        let adds = [add_pairs, add_ips, add_macs, add_ra];
+        let dels = [del_ra, del_ips, del_macs, del_pairs];
+        lines.extend(adds.into_iter().chain(dels).flatten());
+        let state = State {
+            attached: want,
+            held: Some(Held {
+                pairs,
+                ips,
+                macs,
+                ra,
+            }),
+            actions: true,
+        };
+        (lines, state)
     }
 
     /// The frames each guard's filters dropped since they were set up.
     pub fn dropped(&self) -> io::Result<Vec<(Guard, u64)>> {
-        if !self.actions {
+        if !self.state.actions {
             return Ok(Vec::new());
         }
         let counts = actions(&self.tc)?;
@@ -561,7 +547,7 @@ pub mod tests {
         let mut e = Enforcer::new("/bin/false".into());
         let ports = [port("vlan42", 7, 42, false), port("wlan5", 10, 42, true)];
         let (first, state) = e.plan(&ports, &[42], &[b(1, [192, 0, 2, 10])], &[]);
-        (e.attached, e.held, e.actions) = state;
+        e.state = state;
         assert!(
             first
                 .iter()
@@ -576,7 +562,7 @@ pub mod tests {
             &[b(1, [192, 0, 2, 10]), b(1, [192, 0, 2, 11])],
             &[],
         );
-        (e.attached, e.held, e.actions) = state;
+        e.state = state;
         assert_eq!(next.len(), 5, "{next:#?}");
         assert!(
             next.iter()
@@ -584,7 +570,7 @@ pub mod tests {
         );
         // Its loss deletes them again, the drops first.
         let (gone, state) = e.plan(&ports, &[42], &[b(1, [192, 0, 2, 10])], &[]);
-        (e.attached, e.held, e.actions) = state;
+        e.state = state;
         assert_eq!(gone.len(), 5);
         assert!(gone[0].contains("prio 2") && gone[4].contains("prio 1"));
         assert!(gone.iter().all(|l| l.starts_with("filter del")));
@@ -595,9 +581,9 @@ pub mod tests {
         );
         // Leaving enforcement removes the qdisc; the block goes with it.
         let (off, state) = e.plan(&ports, &[], &[b(1, [192, 0, 2, 10])], &[]);
-        (e.attached, e.held, e.actions) = state;
+        e.state = state;
         assert_eq!(off, ["qdisc del dev wlan5 ingress"]);
-        assert!(e.held.is_none() && e.actions);
+        assert!(e.state.held.is_none() && e.state.actions);
         // Back on: the block is built whole again, the actions kept.
         let (again, _) = e.plan(
             &ports,
@@ -644,6 +630,6 @@ pub mod tests {
         let mut e = Enforcer::new(tc);
         let ports = [port("fail0", 10, 42, true)];
         assert!(e.sync(&ports, &[42], &[], &[]).is_err());
-        assert!(e.attached.is_empty() && e.held.is_none() && !e.actions);
+        assert!(e.state.attached.is_empty() && e.state.held.is_none() && !e.state.actions);
     }
 }
