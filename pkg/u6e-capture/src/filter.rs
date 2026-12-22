@@ -253,10 +253,20 @@ pub fn ports(
     Ok(assemble(&p))
 }
 
-/// The program for the mirror netdev: the copies `f` keeps, frames or IP
-/// packets, cut at `snaplen`.
-pub fn mirror(mac: [u8; 6], f: &CaptureFilter, snaplen: u16) -> Vec<libc::sock_filter> {
-    let mut p = Vec::new();
+/// The program for the mirror netdev, of index `ifindex`: the copies `f`
+/// keeps, frames or IP packets, cut at `snaplen`.
+pub fn mirror(
+    ifindex: u32,
+    mac: [u8; 6],
+    f: &CaptureFilter,
+    snaplen: u16,
+) -> Vec<libc::sock_filter> {
+    let mut p = vec![
+        Op(LD | ABS, IFINDEX),
+        Jump(JMP | JEQ, ifindex, ("copy", 0)),
+        Op(RET, 0),
+        Label(("copy", 0)),
+    ];
     mac_at(&mut p, 0, mac, ("l2", 0), 1);
     mac_at(&mut p, 6, mac, ("l2", 0), 2);
     body(&mut p, f, false, ("keep", 0));
@@ -486,11 +496,11 @@ pub mod tests {
     #[test]
     fn the_mirror_keeps_frames_and_packets_alike() {
         let f = filter(Some(FilterProto::Tcp), Some(443), None);
-        let prog = mirror(CLIENT, &f, 200);
+        let prog = mirror(9, CLIENT, &f, 200);
         let packet = ipv4(6, A, B, &ports_l4(5000, 443));
         let frame_up = eth(OTHER, CLIENT, 0x0800, &packet);
         let frame_down = eth(CLIENT, OTHER, 0x0800, &ipv4(6, B, A, &ports_l4(443, 5000)));
-        let any = Meta::default();
+        let any = incoming(9);
         assert_eq!(run(&prog, &frame_up, any), 200);
         assert_eq!(run(&prog, &frame_down, any), 200);
         assert_eq!(run(&prog, &packet, any), 200);
@@ -501,7 +511,8 @@ pub mod tests {
         assert!(is_frame(&frame_up, CLIENT) && is_frame(&frame_down, CLIENT));
         assert!(!is_frame(&packet, CLIENT));
         // With no filter, all of it.
-        let all = mirror(CLIENT, &CaptureFilter::default(), 64);
+        let all = mirror(9, CLIENT, &CaptureFilter::default(), 64);
         assert_eq!(run(&all, &udp, any), 64);
+        assert_eq!(run(&all, &udp, incoming(10)), 0, "another netdev's");
     }
 }

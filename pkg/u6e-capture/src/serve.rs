@@ -197,10 +197,12 @@ struct Capture {
     started: Instant,
 }
 
-/// A packet socket for the capture, on the interface `ifindex` or on every
-/// one, and the bytes the kernel holds for it.
-fn socket(ifindex: Option<i32>) -> io::Result<(PacketSocket, usize)> {
-    let s = PacketSocket::open(ifindex)?;
+/// A packet socket for the capture, and the bytes the kernel holds for it.
+/// It is on every interface, its program picking the capture's: one on the
+/// mirror netdev alone could not be read, as that is down until `u6e-pcc`
+/// has a client, and comes up without a word to the sockets on it.
+fn socket() -> io::Result<(PacketSocket, usize)> {
+    let s = PacketSocket::open()?;
     s.timestamps()?;
     let held = s.hold(RCVBUF)?;
     Ok((s, held))
@@ -219,11 +221,11 @@ impl Capture {
         mirror_dev: Option<u32>,
         conn: UnixStream,
     ) -> io::Result<Self> {
-        let (ports, held) = socket(None)?;
+        let (ports, held) = socket()?;
         let mirror = match (how, mirror_dev) {
             (CaptureMechanism::Mirror, Some(i)) => {
-                let s = socket(Some(i as i32))?.0;
-                s.filter(&filter::mirror(req.mac, &req.filter, req.snaplen))?;
+                let s = socket()?.0;
+                s.filter(&filter::mirror(i, req.mac, &req.filter, req.snaplen))?;
                 Some(s)
             }
             _ => None,

@@ -48,9 +48,9 @@ pub struct PacketSocket {
 }
 
 impl PacketSocket {
-    /// A socket on the interface `ifindex`, or on every one; it keeps
-    /// nothing until [`PacketSocket::filter`].
-    pub fn open(ifindex: Option<i32>) -> io::Result<Self> {
+    /// A socket on every interface; it keeps nothing until
+    /// [`PacketSocket::filter`].
+    pub fn open() -> io::Result<Self> {
         let kind = libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
         // SAFETY: plain socket creation; the descriptor is owned at once.
         let fd = unsafe { libc::socket(libc::AF_PACKET, kind, i32::from(EVERY_PROTOCOL)) };
@@ -66,18 +66,6 @@ impl PacketSocket {
             jf: 0,
             k: 0,
         }])?;
-        if let Some(i) = ifindex {
-            // SAFETY: a zeroed sockaddr_ll is valid, filled in below.
-            let mut sa: libc::sockaddr_ll = unsafe { mem::zeroed() };
-            sa.sll_family = libc::AF_PACKET as u16;
-            sa.sll_protocol = EVERY_PROTOCOL;
-            sa.sll_ifindex = i;
-            let len = mem::size_of_val(&sa) as libc::socklen_t;
-            // SAFETY: `sa` is a valid sockaddr_ll of the size passed.
-            if unsafe { libc::bind(s.fd(), (&raw const sa).cast(), len) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
         // What arrived before the filter was in place passed none.
         while s.recv(&mut [0; 64])?.is_some() {}
         Ok(s)
@@ -258,7 +246,7 @@ mod tests {
             ip("link add a0 type veth peer name b0");
             ip("link set a0 up");
             ip("link set b0 up");
-            let s = PacketSocket::open(None).unwrap();
+            let s = PacketSocket::open().unwrap();
             s.ignore_outgoing().unwrap();
             let held = s.hold(0).unwrap();
             assert!(s.hold(held * 2).unwrap() >= held * 2);

@@ -37,7 +37,7 @@ Most of a client's traffic is forwarded by the NSS and never reaches the host. T
 
 | Image | How |
 |---|---|
-| With `U6E_PCC=1` (`u6e-pcc` loaded and `mirror.0` up) | The client's TCP and UDP connections are accelerated again with an NSS mirror rule: they stay offloaded and the NSS copies each packet, cut at the snaplen, to `mirror.0`, where the capture reads it. |
+| With `U6E_PCC=1` (`u6e-pcc` loaded and `mirror.0` there; it is up only while a client is mirrored) | The client's TCP and UDP connections are accelerated again with an NSS mirror rule: they stay offloaded and the NSS copies each packet, cut at the snaplen, to `mirror.0`, where the capture reads it. |
 | Otherwise | An nftables `netdev` table, `u6e-capture`, marks the client's frames both ways with `0x75360000`, which ECM keeps off the NSS (our ECM patch `904`), and the client's connections are decelerated. |
 
 **Always given back.** Before it changes anything, the capture writes what it is about to change to `/run/u6e-capture/restore`. A restore puts those back in order, and removes the file only once all of them are. Whatever ends the helper, its unit's last step restores; the next capture restores a file left behind before it takes anything; the capture's own deadline ends it; and the unit's runtime limit backs that up. A restore changes only what a capture changed. The agent reports an offload held back, and the controller shows it.

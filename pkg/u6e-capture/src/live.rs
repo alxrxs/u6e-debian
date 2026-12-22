@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use u6e_proto::cmd;
 use u6e_proto::ecm::{DEFUNCT_BY_MAC, NO_ACCEL_MARK};
 use u6e_proto::frame::{decode_frame, read_frame, write_frame};
-use u6e_proto::msg::{AgentMsg, CaptureFilter, CaptureMechanism, CaptureRequest};
+use u6e_proto::msg::{AgentMsg, CaptureFilter, CaptureMechanism, CaptureRequest, FilterProto};
 use u6e_proto::testing::{TestDir, in_netns, ip, raw, send};
 
 use crate::filter::tests::{CLIENT, OTHER, eth, ipv4, ports_l4};
@@ -225,6 +225,36 @@ fn a_clients_frames_both_ways_are_captured_once_and_only_its_flows_leave_the_off
             let text = String::from_utf8_lossy(&out.stdout);
             assert_eq!(text.lines().count(), 3, "{text}");
         }
+    });
+}
+
+/// The mirror's netdev is down when the capture opens its sockets, and up
+/// once `u6e-pcc` has the client.
+#[test]
+fn a_mirror_that_comes_up_with_the_capture_is_read() {
+    on_an_ap(|| {
+        ip("link add mirror.0 type veth peer name m0");
+        ip("link set m0 up");
+        let t = TestDir::new();
+        let p = ap(&t, true);
+        // The host's own frames on the netdev are not TCP.
+        let mut req = request(60);
+        req.filter.proto = Some(FilterProto::Tcp);
+        let (mut agent, h) = start(&p, &req);
+        let AgentMsg::Capture(s) = first(&mut agent) else {
+            panic!()
+        };
+        assert_eq!(s.mechanism, Some(CaptureMechanism::Mirror), "{s:?}");
+        ip("link set mirror.0 up");
+        let packet = ipv4(6, [192, 0, 2, 10], [198, 51, 100, 7], &[0; 20]);
+        let up = eth(OTHER, CLIENT, 0x0800, &packet);
+        send(&raw("m0"), &up);
+        thread::sleep(Duration::from_millis(100));
+        agent.shutdown(Shutdown::Write).unwrap();
+        let msgs = read_all(&mut agent);
+        h.join().unwrap().unwrap();
+        let (_, end) = file(&msgs);
+        assert_eq!((end.packets, end.reason.as_str()), (1, "stopped"));
     });
 }
 

@@ -167,7 +167,7 @@ pub fn program(ports: &[Port]) -> Vec<libc::sock_filter> {
 /// The guards' packet socket, on every interface; it keeps nothing until it
 /// is given a [`program`].
 pub fn open() -> io::Result<PacketSocket> {
-    let s = PacketSocket::open(None)?;
+    let s = PacketSocket::open()?;
     s.ignore_outgoing()?;
     Ok(s)
 }
