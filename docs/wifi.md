@@ -81,7 +81,7 @@ This matters because a client that still acknowledges some frames on the old cha
 
 **Neighbor reports (802.11k).** Every 10 seconds, `u6e-agent` reads this access point's own neighbor report entries from hostapd, serves them to the other access points (TCP port 8211), reads theirs, and makes each BSS's neighbor list carry the other access points' BSSs of its SSID. It changes hostapd only where something differs, and an access point that stops answering drops out within a round. Within one access point, an SSID's BSSs list each other, marked co-located.
 
-**Transition management (802.11v).** BSS transition management and WNM sleep mode are on. The controller can ask a client to move, politely or by force; see [The controller](controller.md).
+**Transition management (802.11v).** BSS transition management is on. WNM sleep mode is not offered: the driver has no state for it and would go on sending to a client that sleeps. The controller can ask a client to move, politely or by force; see [The controller](controller.md).
 
 ## Client assistance
 

@@ -55,6 +55,14 @@ Over commits to a scratch clone of the repository, it also checks that only a ch
 test/ap-image.sh
 ```
 
+**`test/wifi-up.sh`** needs no access point either. In a scratch directory, it renders `site.conf.example` with invented secrets through `boot/wifi-up.sh --print` and checks the hostapd configuration that comes out:
+
+- no BSS offers WNM sleep mode.
+
+```sh
+test/wifi-up.sh
+```
+
 **`test/helper-units.sh`** needs no access point either, but root, systemd and host builds of the helpers:
 
 ```sh
