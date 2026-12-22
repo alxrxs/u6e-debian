@@ -1,7 +1,7 @@
 #!/bin/bash
 # Turn the Debian rootfs into the RAM-boot set of the AP that U6E_AP names:
 #   prep-rootfs.sh -> out/{shim.bin,Image,u6e.dtb,u6e.initrd}
-# from rootfs/, the kernel in linux-7.2.8 and the NSS drivers, wireless stack
+# from rootfs/, the kernel in trees.sh's tree and the NSS drivers, wireless stack
 # and NSS firmware from nss/build.sh. Run as root after those builds (deploy.sh
 # runs it); boot the output with boot/stage.sh.
 # Site details (addresses, VLANs, keys, the blobs checkout) come from site.conf.
@@ -14,7 +14,8 @@ case " $WIFI_VLANS " in *" $CLIENT_VLAN "*) ;; *) echo "WIFI_VLANS must include 
 MGMT_IP=${MGMT_ADDR%/*}
 MGMT_BCAST=$(python3 -c 'import ipaddress, sys; print(ipaddress.ip_interface(sys.argv[1]).network.broadcast_address)' "$MGMT_ADDR")
 INITRD_ADDR=0x52200000   # must match go8.sh
-RF=rootfs.ap K=linux-7.2.8 X=aarch64-linux-gnu- OUT=out
+K=$(. kernel/source; echo "$DIR") BP=$(. backports/source; echo "$DIR")
+RF=rootfs.ap X=aarch64-linux-gnu- OUT=out
 # Each image starts from mkrootfs.sh's rootfs/, so nothing this script wrote
 # for an earlier image, or for the other AP, carries over.
 rm -rf $RF
@@ -1339,10 +1340,10 @@ ln -sf /etc/systemd/system/u6e-nss.service $RF/etc/systemd/system/multi-user.tar
 # reboot.
 g() { git -c safe.directory='*' -C "$1" log -1 --format='%h %s'; }
 built_ms=$(date +%s%3N)
-A=images/$(date -u -d "@${built_ms%???}" +%Y%m%d-%H%M%S)-$(git -c safe.directory='*' -C $K rev-parse --short HEAD)-$(git -c safe.directory='*' -C backports-7.2 rev-parse --short HEAD)
+A=images/$(date -u -d "@${built_ms%???}" +%Y%m%d-%H%M%S)-$(git -c safe.directory='*' -C $K rev-parse --short HEAD)-$(git -c safe.directory='*' -C $BP rev-parse --short HEAD)
 A=$A-${U6E_AP:-default}
 versions="kernel:    $(g $K)
-backports: $(g backports-7.2)
+backports: $(g $BP)
 debian-ap: $(g .)
 hostapd:   $(dpkg-query --admindir=$RF/var/lib/dpkg -W -f '${Version}' hostapd)"
 printf 'image:     %s\nbuilt_ms:  %s\n%s\n' "${A#images/}" "$built_ms" "$versions" > $RF/etc/u6e-image

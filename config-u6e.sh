@@ -1,10 +1,10 @@
 #!/bin/bash
-# Configure the U6-Enterprise kernel in linux-7.2.8: arm64, entered through
+# Configure the U6-Enterprise kernel in trees.sh's tree: arm64, entered through
 # shim/ via the TrustZone switch, with the Qualcomm NSS offload hooks; Wi-Fi
 # comes from the out-of-tree backports build, so not from here.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-cd "$here/linux-7.2.8"
+cd "$here/$(. "$here/kernel/source"; echo "$DIR")"
 platforms=$(grep -hE "^(menu)?config ARCH_[A-Z0-9_]+$" arch/arm64/Kconfig.platforms | awk '{print $2}' | sort -u)
 export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
 make -s defconfig

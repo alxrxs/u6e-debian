@@ -1,21 +1,21 @@
 #!/bin/bash
 # Build Qualcomm's NSS host drivers, then the 7.2 wireless stack (backports:
-# cfg80211, mac80211, ath11k with NSS Wi-Fi offload), out of tree against
-# linux-7.2.8:
+# cfg80211, mac80211, ath11k with NSS Wi-Fi offload), out of tree against the
+# kernel trees.sh and config-u6e.sh make:
 #   nss/build.sh   (everything, in dependency order)
 # Each source is cloned on first use, reset to its pinned commit (sources.txt)
 # and gets its patch set (patches/<package>: kuncy7/nss-packages' series for
 # nss-drv, ECM, the clients and MCS, qosmio's fixes for the client managers and
 # nss-drv paths kuncy7 does not build, and our own); headers a later package
 # includes are staged in stage/, modules land in out/<kernel release>/. The wireless stack is the
-# patched ../backports-7.2 tree that trees.sh builds; u6e-pcc/ is our own module. Ethernet is mainline
+# patched backports tree that trees.sh builds; u6e-pcc/ is our own module. Ethernet is mainline
 # dwmac-ipq5018; qca-dwmac-nss hands its GMACs to the NSS firmware.
 # Flags mirror the OpenWrt package recipes with every engine the IPQ5018
 # firmware ships switched on.
 set -euo pipefail
 N=$(cd "$(dirname "$0")" && pwd)
-K=$N/../linux-7.2.8
-BP=$N/../backports-7.2
+K=$N/../$(. "$N/../kernel/source"; echo "$DIR")
+BP=$N/../$(. "$N/../backports/source"; echo "$DIR")
 KV=$(cat "$K/include/config/kernel.release")
 STAGE=$N/stage OUT=$N/out/$KV
 X=aarch64-linux-gnu-

@@ -100,10 +100,11 @@ arm64() {
 
 as_owner ./trees.sh > "$L/trees.log" 2>&1 || fail "trees: failed, see $L/trees.log"
 step board-files "$(head_of "$BLOBS")" as_owner fw/mk-board2.sh
-kernel=$(head_of linux-7.2.8)/$(head_of . HEAD:config-u6e.sh)
-step kernel "$kernel" as_owner sh -c './config-u6e.sh &&
-	make -C linux-7.2.8 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image modules qcom/ipq5018-ubnt-u6-enterprise.dtb'
-step nss "$kernel/$(head_of backports-7.2)/$(head_of . HEAD:nss)" as_owner nss/build.sh
+K=$(. kernel/source; echo "$DIR") BP=$(. backports/source; echo "$DIR")
+kernel=$(head_of "$K")/$(head_of . HEAD:config-u6e.sh)
+step kernel "$kernel" as_owner sh -c "./config-u6e.sh &&
+	make -C $K ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image modules qcom/ipq5018-ubnt-u6-enterprise.dtb"
+step nss "$kernel/$(head_of "$BP")/$(head_of . HEAD:nss)" as_owner nss/build.sh
 
 hostapd=$(sed -n 's/.* VER=2:\([^ ]*\).*/\1/p' pkg/hostapd/build.sh)
 iproute2=$(pkg_version iproute2-nss)
@@ -153,7 +154,7 @@ fi
 tree=$(image_tree) || fail "image_tree: cannot read this checkout's image inputs"
 site=$(cat site.conf "$ROOT_AUTHORIZED_KEYS" | sha256sum | cut -c1-16) ||
 	fail "cannot read site.conf or ROOT_AUTHORIZED_KEYS ($ROOT_AUTHORIZED_KEYS)"
-image=$tree/$(head_of "$BLOBS")/$site/$(head_of linux-7.2.8)/$(head_of backports-7.2)
+image=$tree/$(head_of "$BLOBS")/$site/$(head_of "$K")/$(head_of "$BP")
 whole image "$image"
 # One deploy of this tree at a time (prune.sh takes the same lock), so two
 # never have two APs down at once.
