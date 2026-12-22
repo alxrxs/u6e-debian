@@ -105,13 +105,10 @@ fn planned(settings: &Settings, state: &State, text: &str) -> Result<(Plan, Site
         .aps()
         .map(|(n, a)| (n.to_owned(), a.snapshot.as_ref()))
         .collect();
-    // The agents report no scans yet, so no AP hears others' networks.
-    let neighbours = BTreeMap::new();
     let inputs = Inputs {
         site: &site,
         live: &live,
         history: &state.history,
-        neighbours: &neighbours,
         rules: &settings.rules,
     };
     Ok((plan::plan(&inputs), site))

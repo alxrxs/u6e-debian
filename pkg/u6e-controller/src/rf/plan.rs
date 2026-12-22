@@ -5,16 +5,15 @@
 //! - **Constraints.** A setting is one of the country's channels in the
 //!   configured table (DFS ones only when allowed, and then taken there by
 //!   the next configuration push, which runs the radar check a live switch
-//!   cannot), at a configured width, on a 6 GHz
-//!   preferred scanning channel (PSC), sharing no spectrum with a radio of
-//!   another AP of the site, with the primary of any 20/40 MHz network of
-//!   others the AP hears in its block (802.11 20/40 coexistence), and at no
-//!   more power than the radio's own limit there: its primary channel's, as
-//!   its AP reports it from the radio's own regulatory rules, or what it
-//!   sends on its channel now when it holds itself below that. What the site file keeps (`planner:
-//!   fixed`), a radio whose AP is away or runs other than the file says,
-//!   keeps its channel; its spectrum is then taken first, so the others plan
-//!   around it. `no_pri_sec_switch` keeps a radio's primary channel.
+//!   cannot), at a configured width, on a 6 GHz preferred scanning channel
+//!   (PSC), sharing no spectrum with a radio of another AP of the site, and
+//!   at no more power than the radio's own limit there: its primary
+//!   channel's, as its AP reports it from the radio's own regulatory rules,
+//!   or what it sends on its channel now when it holds itself below that.
+//!   What the site file keeps (`planner: fixed`) and a radio whose AP is away
+//!   or runs other than the file says keep their channel; their spectrum is
+//!   taken first, so the others plan around it. `no_pri_sec_switch` keeps a
+//!   radio's primary channel.
 //! - **Score.** The airtime-fair (harmonic mean) throughput of its clients:
 //!   for each signal bin of the window's client time, the Shannon rate (with
 //!   a 6 dB implementation gap, capped at 1024-QAM 5/6) at the width and the
@@ -70,15 +69,6 @@ pub struct Rules {
     pub countries: BTreeMap<String, [Vec<Allowed>; 3]>,
 }
 
-/// A 20/40 MHz network of others an AP hears: its primary and secondary
-/// channels.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Neighbour {
-    pub band: Band,
-    pub primary: u16,
-    pub secondary: u16,
-}
-
 /// What a plan is made from.
 pub struct Inputs<'a> {
     pub site: &'a Site,
@@ -86,8 +76,6 @@ pub struct Inputs<'a> {
     /// away; an AP of the site it does not serve keeps its spectrum.
     pub live: &'a BTreeMap<String, Option<&'a Snapshot>>,
     pub history: &'a History,
-    /// The 20/40 MHz networks of others each AP hears, by AP.
-    pub neighbours: &'a BTreeMap<String, Vec<Neighbour>>,
     pub rules: &'a Rules,
 }
 
@@ -325,7 +313,6 @@ struct Ctx<'a> {
     country: &'a str,
     table: Option<&'a [Vec<Allowed>; 3]>,
     live: &'a BTreeMap<String, Option<&'a Snapshot>>,
-    neighbours: &'a BTreeMap<String, Vec<Neighbour>>,
     spectrum: Spectrum,
     /// The blocks already decided: band, channels, whose.
     taken: Vec<(Band, Vec<u16>, String)>,
@@ -394,20 +381,6 @@ impl Ctx<'_> {
         if dfs && !self.rules.dfs {
             return Err("needs DFS, which is off".into());
         }
-        let heard = self.neighbours.get(ap).into_iter().flatten();
-        let mut theirs = heard.filter(|n| {
-            n.band == band
-                && band != Band::B6
-                && width >= 40
-                && (chans.contains(&n.primary) || chans.contains(&n.secondary))
-        });
-        if let Some(n) = theirs.find(|n| n.primary != primary) {
-            // 20/40 coexistence makes their primary this one's too.
-            return Err(format!(
-                "neighbour network on ch {}+{} sets primary {}",
-                n.primary, n.secondary, n.primary
-            ));
-        }
         let clash = self.taken.iter().find(|(b, other, who)| {
             *b == band && who != ap && channels::overlap(band, &chans, other)
         });
@@ -468,7 +441,6 @@ pub fn plan(inputs: &Inputs) -> Plan {
         site,
         live,
         history,
-        neighbours,
         rules,
     } = inputs;
     let country = site.country.as_deref().unwrap_or("");
@@ -487,7 +459,6 @@ pub fn plan(inputs: &Inputs) -> Plan {
         country,
         table,
         live,
-        neighbours,
         spectrum: spectrum(history),
         taken: Vec::new(),
     };
@@ -1039,26 +1010,15 @@ mod tests {
         b
     }
 
-    fn run_with(
-        site: &str,
-        snaps: &[(&str, Option<&Snapshot>)],
-        h: &History,
-        rules: &Rules,
-        neighbours: &BTreeMap<String, Vec<Neighbour>>,
-    ) -> Plan {
+    fn run(site: &str, snaps: &[(&str, Option<&Snapshot>)], h: &History, rules: &Rules) -> Plan {
         let site = site::read(site).unwrap();
         let live = snaps.iter().map(|(a, s)| (a.to_string(), *s)).collect();
         plan(&Inputs {
             site: &site,
             live: &live,
             history: h,
-            neighbours,
             rules,
         })
-    }
-
-    fn run(site: &str, snaps: &[(&str, Option<&Snapshot>)], h: &History, rules: &Rules) -> Plan {
-        run_with(site, snaps, h, rules, &BTreeMap::new())
     }
 
     fn of<'a>(p: &'a Plan, key: &str) -> &'a Proposal {
@@ -1135,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    fn no_pri_sec_switch_keeps_the_primary_and_neighbours_set_it() {
+    fn no_pri_sec_switch_keeps_the_primary() {
         let mut h = History::new(24);
         // ap1's 5 GHz radio spent an hour on 165-177, far quieter than its
         // own 36-48 now: a move it would make, but for the primary kept.
@@ -1159,23 +1119,6 @@ mod tests {
         let r5 = of(&run(&kept, &snaps, &h, &rules()), "ap1/radio5").clone();
         assert_eq!(r5.proposed.channel, 36);
         assert!(r5.reason.contains("primary pinned"), "{}", r5.reason);
-        // A 20/40 MHz network of others on 165 and 169 heard by ap1: the
-        // block there must take its primary, whichever it is.
-        let heard = |primary, secondary| {
-            [(
-                "ap1".to_owned(),
-                vec![Neighbour {
-                    band: Band::B5,
-                    primary,
-                    secondary,
-                }],
-            )]
-            .into()
-        };
-        let p = run_with(SITE, &snaps, &h, &rules(), &heard(165, 169));
-        assert_eq!(of(&p, "ap1/radio5").proposed.channel, 165);
-        let p = run_with(SITE, &snaps, &h, &rules(), &heard(169, 165));
-        assert_eq!(at(&of(&p, "ap1/radio5").proposed), (169, 80, Some(23)));
     }
 
     #[test]

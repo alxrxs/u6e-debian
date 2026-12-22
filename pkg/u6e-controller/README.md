@@ -568,7 +568,7 @@ A range holds every channel of its band from its first to its last. `dfs = true`
 ### How it scores
 
 - **Measured history.** Each radio's survey busy time, its own airtime, the noise floor and its clients' signals, per hour, kept in RAM over `window_hours`; a restarted controller starts over.
-- **Constraints.** One of the country's channels at a configured width; on 6 GHz a preferred scanning channel; no two access points' radios on shared spectrum; the primary of any 20/40 MHz network of others in the block; within the radio's power limit.
+- **Constraints.** One of the country's channels at a configured width; on 6 GHz a preferred scanning channel; no two access points' radios on shared spectrum; within the radio's power limit.
 - **Score.** The airtime-fair (harmonic mean) throughput of its clients: per signal bin, the Shannon rate with a 6 dB implementation gap, capped at 1024-QAM 5/6, at the width and the SNR the clients hear, times the air other networks leave.
 - **Power.** What clients hear of the access point is estimated from their signal less an assumed client power (`client_dbm`). Power is set so the weakest tenth of clients hear it at 25 dB SNR or more, and given back while even that tenth would hear it 15 dB above that, within the limit and 6 dB under it. A change under 3 dB is not proposed; a power above the limit counts as the limit (shown "clamped").
 - **Measured only.** A radio moves only onto spectrum one of the site's radios measured, or off a conflict, and only for a 15 % better score. A move onto a DFS channel is marked as needing a radar check, which the next configuration push runs.
