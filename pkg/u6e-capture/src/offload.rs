@@ -192,9 +192,7 @@ pub fn restore_from(paths: &Paths) -> Result<bool, String> {
     };
     let mut failed = Vec::new();
     for line in text.lines() {
-        let Some((p, v)) = line.split_once(' ') else {
-            continue;
-        };
+        let (p, v) = line.split_once(' ').unwrap_or((line, ""));
         if p == CLIENT {
             let Some(m) = mac::parse(v) else {
                 failed.push(format!("{v}: not a client's MAC"));
@@ -398,5 +396,8 @@ pub mod tests {
         assert_eq!(read(&p, PCC_TARGET), "none\n", "the rest is put back");
         assert!(nft_log(&p).is_empty());
         assert!(pending(&p), "the file stays: the alert keeps it seen");
+        // A line cut short is no line to pass over.
+        fs::write(p.at(RESTORE), "client").unwrap();
+        assert!(restore_from(&p).is_err() && pending(&p));
     }
 }
