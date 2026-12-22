@@ -12,8 +12,8 @@
 //! with the radio's own regulatory rules (its wiphy's `GET_REG`, read again
 //! every [`REGS_FOR`]) says the most it sends. How each station
 //! authenticated, and what it supports, is hostapd's answer to `STA`
-//! (`stainfo`), asked once per association, and again each tick until
-//! hostapd has authorized it.
+//! (`stainfo`), asked once per association, again each tick until hostapd
+//! has authorized it, and again when its BSS changes width.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -22,7 +22,7 @@ use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use u6e_proto::msg::{Band, Bss, Flows, Radio, Snapshot, Station, StationAuth, StationCaps, Temp};
+use u6e_proto::msg::{Bss, Flows, Radio, Snapshot, Station, StationAuth, StationCaps, Temp};
 use u6e_proto::{capture, mac};
 
 use crate::ecm;
@@ -239,10 +239,12 @@ pub struct Collector {
 
 /// A station's authentication and capabilities as hostapd answered for its
 /// association: the BSS it was on and its connected time at the last tick,
-/// which going back says it associated again.
+/// which going back says it associated again, and the channel its capabilities
+/// were read for.
 #[derive(Debug, Clone, PartialEq)]
 struct Known {
     bss: u16,
+    channel: Option<stainfo::Channel>,
     connected_s: u32,
     auth: StationAuth,
     caps: Option<StationCaps>,
@@ -367,9 +369,10 @@ impl Collector {
             },
         );
         self.up.retain(|bss, _| order.contains(bss));
-        let band = |bss: u16| {
+        let channel = |bss: u16| {
             let phy = &bsss.get(usize::from(bss))?.phy;
-            Some(radios.iter().find(|r| &r.phy == phy)?.band)
+            let r = radios.iter().find(|r| &r.phy == phy)?;
+            Some((r.band, r.width_mhz))
         };
         let ask = |bss, mac| {
             let h = hostapd.as_mut().ok_or(io::ErrorKind::NotFound)?;
@@ -377,7 +380,7 @@ impl Collector {
             h.try_request(ifname, &format!("STA {}", mac::format(mac)))
         };
         let (auth, caps) =
-            authentications(&mut self.auth, &stations, &mut self.ask_from, band, ask);
+            authentications(&mut self.auth, &stations, &mut self.ask_from, channel, ask);
         vlans(&self.auth, &mut stations);
         let mut radios = radios;
         let asked = wificonf::read_asked(&self.paths.wifi);
@@ -456,16 +459,16 @@ impl Collector {
 /// once), in their order: what `known` holds of each association, after
 /// asking hostapd (`ask`: a BSS's index and a MAC, its answer to `STA`)
 /// about the stations it holds nothing of, has not authorized yet, or that
-/// associated again: at most [`ASK_MAX`] of them, from `*from` on among them
-/// (moved on past those asked, so stations that stay unauthorized hold up no
-/// other), none more once hostapd has not answered in time. A station's
-/// capabilities are read for the band of its BSS (`band`). `known` keeps
-/// only the stations present.
+/// associated again, and those whose BSS changed width: at most [`ASK_MAX`]
+/// of them, from `*from` on among them (moved on past those asked, so stations
+/// that stay unauthorized hold up no other), none more once hostapd has not
+/// answered in time. A station's capabilities are read for the band and width
+/// of its BSS (`channel`). `known` keeps only the stations present.
 fn authentications(
     known: &mut HashMap<[u8; 6], Known>,
     stations: &[Station],
     from: &mut usize,
-    band: impl Fn(u16) -> Option<Band>,
+    channel: impl Fn(u16) -> Option<stainfo::Channel>,
     mut ask: impl FnMut(u16, [u8; 6]) -> io::Result<String>,
 ) -> Answers {
     known.retain(|mac, _| stations.binary_search_by_key(mac, |t| t.mac).is_ok());
@@ -477,7 +480,7 @@ fn authentications(
         match current {
             Some(k) => {
                 k.connected_s = st.connected_s;
-                if k.auth.authorized {
+                if k.auth.authorized && k.channel == channel(st.bss) {
                     continue;
                 }
             }
@@ -498,9 +501,11 @@ fn authentications(
                 Err(_) => String::new(),
             };
             asked += 1;
-            if let Some((auth, caps, vlan)) = stainfo::parse(&answer, st.mac, band(st.bss)) {
+            let on = channel(st.bss);
+            if let Some((auth, caps, vlan)) = stainfo::parse(&answer, st.mac, on) {
                 let k = Known {
                     bss: st.bss,
+                    channel: on,
                     connected_s: st.connected_s,
                     auth,
                     caps,
@@ -790,7 +795,7 @@ mod tests {
     use crate::testdir::TestDir;
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixDatagram;
-    use u6e_proto::msg::RateMode;
+    use u6e_proto::msg::{Band, RateMode};
 
     const INTERFACES: &[u8] = include_bytes!("../tests/fixtures/interfaces.bin");
     const STATIONS: &[u8] = include_bytes!("../tests/fixtures/station-wlan5.42.bin");
@@ -1024,9 +1029,9 @@ mod tests {
         }
     }
 
-    /// Every BSS on 5 GHz.
-    fn five(_: u16) -> Option<Band> {
-        Some(Band::B5)
+    /// Every BSS on an 80 MHz channel of 5 GHz.
+    fn five(_: u16) -> Option<stainfo::Channel> {
+        Some((Band::B5, 80))
     }
 
     /// hostapd is asked once per association, again each tick until it
@@ -1139,28 +1144,58 @@ mod tests {
         assert!(held.is_empty());
     }
 
-    /// A station's capabilities are read for its BSS's band, kept with its
-    /// association and gone with it; a BSS of no known band reads none.
+    /// A station's capabilities are read for its BSS's channel, kept with its
+    /// association and gone with it; a BSS of no known channel reads none.
     #[test]
     fn capabilities_are_kept_per_association() {
         let mut known = HashMap::new();
         let answer = include_str!("../tests/fixtures/sta-he.txt");
         let mut from = 0;
-        let band = |bss| [Some(Band::B24), Some(Band::B6), None][usize::from(bss)];
+        let channel = |bss| [Some((Band::B24, 20)), Some((Band::B6, 160)), None][usize::from(bss)];
         let stations = [on(0x23, 0, 5)];
         let ask = |_, _| Ok(answer.to_owned());
-        let (_, caps) = authentications(&mut known, &stations, &mut from, band, ask);
+        let (_, caps) = authentications(&mut known, &stations, &mut from, channel, ask);
         assert_eq!(caps.len(), 1);
         assert_eq!((caps[0].1.mode, caps[0].1.width_mhz), (RateMode::He, 20));
-        // Roamed to the 6 GHz BSS: read again, for its band.
+        // Roamed to the 6 GHz BSS: read again, for its channel.
         let stations = [on(0x23, 1, 1)];
-        let (_, caps) = authentications(&mut known, &stations, &mut from, band, ask);
+        let (_, caps) = authentications(&mut known, &stations, &mut from, channel, ask);
         assert_eq!(caps[0].1.width_mhz, 160);
         let stations = [on(0x23, 2, 1)];
-        let (auth, caps) = authentications(&mut known, &stations, &mut from, band, ask);
+        let (auth, caps) = authentications(&mut known, &stations, &mut from, channel, ask);
         assert_eq!((auth.len(), caps.len()), (1, 0));
-        let (auth, caps) = authentications(&mut known, &[], &mut from, band, ask);
+        let (auth, caps) = authentications(&mut known, &[], &mut from, channel, ask);
         assert!(auth.is_empty() && caps.is_empty() && known.is_empty());
+    }
+
+    /// A BSS that moves to a channel of another width has its stations asked
+    /// about again, once; until hostapd answers, what is held stays.
+    #[test]
+    fn a_new_channel_width_reads_the_capabilities_again() {
+        // Two streams of MCS 11 up to 80 MHz, one of MCS 9 at 160 MHz.
+        let answer = include_str!("../tests/fixtures/sta-he.txt")
+            .replace("fafffafffafffaff", "fafffafffdfffdff");
+        let (mut known, mut from) = (HashMap::new(), 0);
+        let mut tick = |s, width, answer: &str| {
+            let mut asked = 0;
+            let (auth, caps) = authentications(
+                &mut known,
+                &[on(0x23, 0, s)],
+                &mut from,
+                |_| Some((Band::B5, width)),
+                |_, _| {
+                    asked += 1;
+                    Ok(answer.to_owned())
+                },
+            );
+            assert_eq!(auth.len(), 1);
+            (asked, caps[0].1.nss, caps[0].1.mcs)
+        };
+        assert_eq!(tick(5, 80, &answer), (1, 2, 11));
+        assert_eq!(tick(6, 80, &answer), (0, 2, 11));
+        assert_eq!(tick(7, 160, ""), (1, 2, 11));
+        assert_eq!(tick(8, 160, &answer), (1, 1, 9));
+        assert_eq!(tick(9, 160, &answer), (0, 1, 9));
     }
 
     #[test]

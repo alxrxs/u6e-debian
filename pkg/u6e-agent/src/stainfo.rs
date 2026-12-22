@@ -6,7 +6,7 @@
 //! streams, the highest MCS with them and its widest channel); and the VLAN
 //! hostapd put it in, which is the only record of it once the driver offloads
 //! VLANs and keeps every station on its BSS's interface. The collector asks
-//! once per association (see `collect`).
+//! once per association and again when the BSS changes width (see `collect`).
 //!
 //! The identity is the client's own text, and hostapd prints it as it came,
 //! so an identity holding a newline could forge the lines after it. A key
@@ -27,14 +27,17 @@ const USER_NAME: &str = "dot1xAuthSessionUserName";
 /// The longest hex value read: an HE capabilities element is 54 bytes.
 const HEX_MAX: usize = 128;
 
-/// The authentication of the station `mac`, what it supports on `band` when
-/// the answer says, and its VLAN (0 for none); `None` for an answer that is
-/// not about it (hostapd's `FAIL`, nothing, or a late answer to an earlier
+/// The channel of a station's BSS: its band and its width in MHz.
+pub type Channel = (Band, u16);
+
+/// The authentication of the station `mac`, what it supports on `channel`
+/// when the answer says, and its VLAN (0 for none); `None` for an answer that
+/// is not about it (hostapd's `FAIL`, nothing, or a late answer to an earlier
 /// question about another station).
 pub fn parse(
     answer: &str,
     mac: [u8; 6],
-    band: Option<Band>,
+    channel: Option<Channel>,
 ) -> Option<(StationAuth, Option<StationCaps>, u16)> {
     let mut lines = answer.lines();
     (u6e_proto::mac::parse(lines.next()?.trim())? == mac).then_some(())?;
@@ -70,21 +73,27 @@ pub fn parse(
         },
     };
     let vlan = number("vlan_id").and_then(|n| u16::try_from(n).ok());
-    Some((auth, band.and_then(|b| caps(get, b)), vlan.unwrap_or(0)))
+    Some((auth, channel.and_then(|c| caps(get, c)), vlan.unwrap_or(0)))
 }
 
-/// What the station supports on `band`, by the newest mode its flags name
+/// What the station supports on `channel`, by the newest mode its flags name
 /// that its capability lines describe; `None` when they describe none of
 /// the modes the flags name.
-fn caps<'a>(get: impl Fn(&str) -> Option<&'a str>, band: Band) -> Option<StationCaps> {
+fn caps<'a>(
+    get: impl Fn(&str) -> Option<&'a str>,
+    (band, channel_mhz): Channel,
+) -> Option<StationCaps> {
     let flags = get("flags").unwrap_or_default();
     let has = |f: &str| flags.contains(f);
     let he = || {
         let c = hex(get("he_capab")?)?;
-        // MAC (6 bytes) and PHY capabilities (11), then the receive HE-MCS
-        // map up to 80 MHz; the PHY's first byte holds the widths.
+        // MAC (6 bytes) and PHY capabilities (11), whose first byte holds the
+        // widths; then the HE-MCS maps, receive before transmit: those up to
+        // 80 MHz, and those at 160 MHz, which are there when that width is.
         let phy0 = *c.get(6)?;
-        let (nss, code) = streams(u16::from_le_bytes([*c.get(17)?, *c.get(18)?]))?;
+        let at_160 = channel_mhz == 160 && phy0 & 0x08 != 0;
+        let map = if at_160 { 21 } else { 17 };
+        let (nss, code) = streams(u16::from_le_bytes([*c.get(map)?, *c.get(map + 1)?]))?;
         let width_mhz = match band {
             Band::B24 if phy0 & 0x02 != 0 => 40,
             Band::B24 => 20,
@@ -213,8 +222,14 @@ mod tests {
         parse(answer, EAP_MAC, None).map(|(a, _, _)| a)
     }
 
+    /// On an 80 MHz channel, 20 MHz on 2.4 GHz.
     fn caps(answer: &str, last: u8, band: Band) -> Option<StationCaps> {
-        parse(answer, [2, 0, 0, 0, 0, last], Some(band))?.1
+        let width = if band == Band::B24 { 20 } else { 80 };
+        caps_at(answer, last, (band, width))
+    }
+
+    fn caps_at(answer: &str, last: u8, channel: Channel) -> Option<StationCaps> {
+        parse(answer, [2, 0, 0, 0, 0, last], Some(channel))?.1
     }
 
     fn sc(mode: RateMode, nss: u8, mcs: u8, width_mhz: u16) -> Option<StationCaps> {
@@ -396,6 +411,29 @@ mod tests {
         assert_eq!(caps(&mixed, 0x23, Band::B24), sc(He, 2, 7, 20));
     }
 
+    /// At 160 MHz an HE client receives by a map of its own, which counts
+    /// where both it and the channel are that wide.
+    #[test]
+    fn a_160_mhz_channel_has_its_own_he_map() {
+        use RateMode::{He, Vht};
+        // Two streams of MCS 11 up to 80 MHz, one of MCS 9 at 160 MHz.
+        let he = |maps: &str| HE.replace("fafffafffafffaff", maps);
+        let phone = he("fafffafffdfffdff");
+        for band in [Band::B5, Band::B6] {
+            assert_eq!(caps_at(&phone, 0x23, (band, 160)), sc(He, 1, 9, 160));
+            assert_eq!(caps_at(&phone, 0x23, (band, 80)), sc(He, 2, 11, 160));
+        }
+        // One of up to 80 MHz has no such map, on any channel.
+        let narrow = he("fafffaff").replace("he_capab=0174889845884c", "he_capab=01748898458844");
+        assert_eq!(caps_at(&narrow, 0x23, (Band::B6, 160)), sc(He, 2, 11, 80));
+        // One that says it does 160 MHz and is cut before that map, or
+        // supports nothing there, is not read as HE.
+        for bad in ["fafffaff", "fafffafffa", "fafffaffffffffff"] {
+            let c = caps_at(&he(bad), 0x23, (Band::B5, 160));
+            assert_eq!(c, sc(Vht, 2, 9, 160), "{bad}");
+        }
+    }
+
     /// The client writes its capabilities, and hostapd prints them as hex:
     /// lines that are short, odd, oversized or of no stream fall back to
     /// the next mode the flags name, or to nothing, never a panic.
@@ -429,7 +467,7 @@ mod tests {
             "UserName=host/laptop1.example.org",
             &format!("UserName=x\nflags=[HT][HE]\n{he}\nht_caps_info=0x116e"),
         );
-        let read = |a: &str| parse(a, EAP_MAC, Some(Band::B5)).unwrap().1;
+        let read = |a: &str| parse(a, EAP_MAC, Some((Band::B5, 80))).unwrap().1;
         assert_eq!(read(&real), sc(Ht, 1, 7, 20));
         assert_eq!(read(&forged), read(&real));
     }

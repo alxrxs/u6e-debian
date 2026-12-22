@@ -87,12 +87,12 @@ One thread owns the connection and waits with `poll` for the socket, an event, a
 
 A radio seen once stays in every snapshot, reported down while it serves no network, so a hostapd that exits reads as radios down rather than no radios. A source that is missing reads as zeros; collecting never fails.
 
-**How each station authenticated**, from hostapd's `STA` answer, asked once per association and again each tick until hostapd authorizes it (at most 16 a tick, the stations taking turns, nothing more that tick from a hostapd that did not answer in time; an answer about another station is not taken):
+**How each station authenticated**, from hostapd's `STA` answer, asked once per association and again each tick until hostapd authorizes it, and once more when its BSS changes width (at most 16 a tick, the stations taking turns, nothing more that tick from a hostapd that did not answer in time; an answer about another station is not taken):
 
 - its AKM suite, whether the association was a fast transition, whether hostapd authorized it;
 - over 802.1X, the EAP identity, the EAP method and the reauthentication period RADIUS set;
 - the VLAN hostapd put it in, the only record of it once every station sits on its BSS's interface;
-- what it supports, as it announced it when it associated: its newest PHY mode (HE, VHT, HT or legacy), and from that mode the most spatial streams it receives, the highest MCS it receives with that many, and its widest channel.
+- what it supports, as it announced it when it associated: its newest PHY mode (HE, VHT, HT or legacy), and from that mode the most spatial streams it receives, the highest MCS it receives with that many (both as it announced them for the width its BSS runs at: an HE client has a set of its own for 160 MHz), and its widest channel.
 
 The identity is the client's own text. Keys hostapd prints before the identity keep their first value and those after keep their last, and which capability lines count goes by the flags printed before it, so an identity holding newlines cannot forge another value or claim a mode its client did not.
 
