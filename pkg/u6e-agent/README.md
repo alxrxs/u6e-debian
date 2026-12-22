@@ -69,7 +69,7 @@ With `--controller`, `--key` and `--controller-key`, the agent streams the acces
 
 | Aspect | Value |
 |---|---|
-| Connect timeout | 5 s |
+| Connect timeout | 5 s for each address |
 | Each read and write | 10 s (the handshake, the controller's version frame, each buffer) |
 | Protocol | A controller of another protocol is not spoken to |
 | Redial | The wait doubles from 1 s to 30 s until a session is useful (the controller said something), so a controller that drops each session is not redialed at once |
@@ -173,7 +173,7 @@ When the controller asks, a thread of its own dials the controller's agent liste
 
 - It takes the download and times it from its first byte to its end, then sends its upload, each direction held to 10 s and 2 GiB whatever is asked.
 - It reports both, with the access point's CPU over each direction (`/proc/stat`, all cores) and the test thread's own (`/proc/thread-self/stat`).
-- The whole test ends 40 s after the command whatever the controller does: every read and write is held to that one deadline, not each system call. A download past its bounds or a controller that stalls ends it sooner.
+- The whole test ends 40 s after the command whatever the controller does: every read and write is held to that one deadline, not each system call. Only looking up the controller's name, when it is given by one, may take as long as the resolver does. A download past its bounds or a controller that stalls ends it sooner.
 
 The access point listens on nothing for it, and outside a test it costs nothing.
 
@@ -229,13 +229,13 @@ hostapd's own `RELOAD` and `RELOAD_CONFIG` are not used: `RELOAD` deauthenticate
 
 | Module | Role |
 |---|---|
-| `main.rs` | Command line, threads |
+| `main.rs`, `passed.rs` | Command line, threads, files the service manager passes |
 | `neighbors.rs`, `netcheck.rs`, `stats.rs` | 802.11k exchange, network check, state line |
 | `collect.rs`, `nl80211.rs`, `stainfo.rs`, `rates.rs`, `regdomain.rs` | Snapshots |
 | `hostapd.rs`, `clientsock.rs` | hostapd's control interface: requests, and the events of a BSS |
 | `events.rs`, `kmsg.rs` | Events |
 | `ecm.rs` | Flows from ECM |
-| `link.rs`, `deadline.rs`, `passed.rs` | The controller link |
+| `link.rs`, `dial.rs`, `deadline.rs` | The controller link |
 | `command.rs`, `steer.rs`, `measure.rs`, `spectrum.rs`, `capture.rs`, `limits.rs`, `guards.rs`, `speedtest.rs` | Commands, radio measurements and helpers' clients |
 | `apply.rs`, `helper.rs`, `wificonf.rs` | Live configuration and the config helper |
 | `examples/record.rs` | Run on an access point: records the collectors' raw inputs (nl80211 replies, hostapd status, part of ECM's dump) as test fixtures, with MACs, addresses, SSIDs and the country replaced by neutral values |

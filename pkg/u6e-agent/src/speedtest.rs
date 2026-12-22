@@ -9,36 +9,34 @@
 //! Each direction is held to what `speedtest::bounds` allows whatever the
 //! command asks, a download past them ends the test, and the whole of it
 //! ends [`TEST_MAX`] after the command whatever the controller does (every
-//! read and write of its socket is held to that one deadline, `deadline`),
-//! so a
-//! test costs at most a thread, a connection and two 64 KiB buffers for
-//! that long. The AP's CPU is read from `/proc/stat` (all cores) and
+//! read and write of its socket is held to that one deadline, `deadline`;
+//! a name that is slow to look up may take longer, as long as the resolver
+//! does), so a test costs at most a thread, a connection and two 64 KiB
+//! buffers for that long. The AP's CPU is read from `/proc/stat` (all cores) and
 //! `/proc/thread-self/stat` (the test's thread) around each direction.
 
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use u6e_proto::frame::{frame_body, write_frame};
 use u6e_proto::msg::{AgentMsg, CommandResult, CpuUse, SpeedTestReport};
 use u6e_proto::speedtest::{self, CHUNK, Chunks};
-use u6e_proto::{PROTOCOL, version};
+use u6e_proto::{PROTOCOL, text, version};
 
 use crate::deadline::Deadline;
+use crate::dial::{dial, same_protocol};
 
 /// Where the CPU's counters are read.
 pub const PROC: &str = "/proc";
 /// The longest a whole test may take from its command: the handshake, both
 /// directions at their longest ([`speedtest::SECS_MAX`] each) and some.
 pub const TEST_MAX: Duration = Duration::from_secs(40);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How far past its time or size a download may run before it is cut off:
 /// what the controller's socket held when its time was up.
 const SLACK: Duration = Duration::from_secs(3);
@@ -108,9 +106,9 @@ impl SpeedTests {
             Ok(_) => answer(
                 true,
                 format!(
-                    "started: {} s and {} MiB each way at most",
+                    "started: {} s and {} each way at most",
                     plan.secs.as_secs(),
-                    plan.bytes >> 20
+                    text::bytes(plan.bytes)
                 ),
             ),
             Err(e) => {
@@ -132,16 +130,8 @@ fn run(
     plan: Plan,
     deadline: Instant,
 ) -> io::Result<SpeedTestReport> {
-    let sock = dial(controller, deadline)?;
-    // The verifier pins the key; the name only has to be well formed.
-    let host = controller.rsplit_once(':').map_or(controller, |(h, _)| h);
-    let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())
-        .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
-    let conn = ClientConnection::new(client, name).map_err(io::Error::other)?;
+    let (conn, sock) = dial(controller, &client, TEST_MAX, Some(deadline))?;
     let mut tls = StreamOwned::new(conn, Deadline::new(&sock, deadline));
-    while tls.conn.is_handshaking() {
-        tls.conn.complete_io(&mut tls.sock)?;
-    }
     let mut open = version::frame(PROTOCOL).to_vec();
     write_frame(&mut open, &AgentMsg::SpeedTestOpen { id })?;
     tls.write_all(&open)?;
@@ -163,23 +153,6 @@ fn run(
     Ok(report)
 }
 
-/// The TCP connection to the first of `controller`'s addresses that
-/// answers by `deadline`.
-fn dial(controller: &str, deadline: Instant) -> io::Result<TcpStream> {
-    let mut err = io::Error::new(ErrorKind::NotFound, "no address");
-    for addr in controller.to_socket_addrs()? {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(io::Error::new(ErrorKind::TimedOut, "past the test's time"));
-        }
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT.min(left)) {
-            Ok(s) => return Ok(s),
-            Err(e) => err = e,
-        }
-    }
-    Err(err)
-}
-
 /// Reads into `buf`; an error when the controller closed.
 fn read(tls: &mut Tls, buf: &mut [u8], what: &str) -> io::Result<usize> {
     match tls.read(buf)? {
@@ -196,11 +169,7 @@ fn versions(tls: &mut Tls, buf: &mut [u8]) -> io::Result<Vec<u8>> {
     let mut got = Vec::new();
     loop {
         if let Some((body, n)) = frame_body(&got)? {
-            let theirs = version::decode(body);
-            if theirs != PROTOCOL {
-                let e = format!("the controller speaks protocol {theirs}, this agent {PROTOCOL}");
-                return Err(io::Error::new(ErrorKind::InvalidData, e));
-            }
+            same_protocol(version::decode(body))?;
             return Ok(got.split_off(n));
         }
         // A version frame is 10 bytes: more is the download's.
@@ -306,13 +275,12 @@ impl Cpu {
 
     /// The use from this reading to `later`, `us` microseconds after.
     fn until(&self, later: &Cpu, us: u64) -> CpuUse {
-        let permille = |part: u64, whole: u64| {
-            u16::try_from(part.saturating_mul(1000) / whole.max(1)).unwrap_or(u16::MAX)
-        };
+        // No more than all: a tick is counted whole, however little of it lay
+        // in a short time.
+        let permille =
+            |part: u64, whole: u64| (part.saturating_mul(1000) / whole.max(1)).min(1000) as u16;
         let busy = match (self.all, later.all) {
-            (Some((b0, t0)), Some((b1, t1))) if t1 > t0 => {
-                permille(b1.saturating_sub(b0), t1 - t0).min(1000)
-            }
+            (Some((b0, t0)), Some((b1, t1))) if t1 > t0 => permille(b1.saturating_sub(b0), t1 - t0),
             _ => 0,
         };
         // A tick is 10 ms: ticks × 10 000 µs over the time, in thousandths.
@@ -360,7 +328,7 @@ fn thread_ticks(stat: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::sync::RwLock;
 
     use rustls::{ServerConfig, ServerConnection};
@@ -725,7 +693,7 @@ mod tests {
         let tests = SpeedTests::new(addr, client(), "/proc".into());
         let first = tests.start(1, 1, 1);
         assert!(first.ok, "{}", first.detail);
-        assert_eq!(first.detail, "started: 1 s and 0 MiB each way at most");
+        assert_eq!(first.detail, "started: 1 s and 66 kB each way at most");
         let second = tests.start(2, 1, 1);
         assert_eq!((second.id, second.ok), (2, false));
         assert_eq!(second.detail, "a speed test runs already");
@@ -774,6 +742,16 @@ mod tests {
                 thread_permille: 500
             }
         );
+    }
+
+    /// One tick, 10 ms, over a direction of 2 ms.
+    #[test]
+    fn a_thread_uses_no_more_than_a_core() {
+        let at = |ticks| Cpu {
+            all: None,
+            thread: Some(ticks),
+        };
+        assert_eq!(at(3).until(&at(4), 2_000).thread_permille, 1000);
     }
 
     #[test]

@@ -33,7 +33,7 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::ops::RangeInclusive;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -43,7 +43,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{fs, mem, thread};
 
-use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
 use u6e_proto::frame::{decode_frame, frame_body, write_frame, zeroize};
 use u6e_proto::local::{poll, pollfd};
@@ -57,13 +56,13 @@ use u6e_proto::{PROTOCOL, delta, version};
 
 use crate::capture::Captures;
 use crate::deadline::Deadline;
+use crate::dial::{dial, same_protocol};
 use crate::events::Happened;
 use crate::guards::Guards;
 use crate::limits::{self, Limits};
 use crate::spectrum::{self, Spectrum};
 use crate::speedtest::{self, SpeedTests};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest the handshake, the controller's version frame or the sending of
 /// one buffer may take, the whole of it rather than each system call
 /// (`deadline`), so a controller that trickles cannot hold the link.
@@ -345,34 +344,10 @@ impl Ring {
     }
 }
 
-/// Opens the TCP connection, completes the TLS handshake and agrees on the
-/// protocol.
+/// Dials the controller and agrees on the protocol.
 fn connect(cfg: &Config, client: &Arc<ClientConfig>) -> io::Result<Session> {
-    let controller = cfg.controller.as_str();
-    let mut err = io::Error::new(ErrorKind::NotFound, "no address");
-    let mut found = None;
-    for addr in controller.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-            Ok(s) => {
-                found = Some(s);
-                break;
-            }
-            Err(e) => err = e,
-        }
-    }
-    let sock = found.ok_or(err)?;
+    let (conn, sock) = dial(&cfg.controller, client, cfg.io, None)?;
     sock.set_nodelay(true)?;
-    sock.set_read_timeout(Some(cfg.io))?;
-    sock.set_write_timeout(Some(cfg.io))?;
-    // The verifier pins the key; the name only has to be well formed.
-    let host = controller.rsplit_once(':').map_or(controller, |(h, _)| h);
-    let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())
-        .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
-    let mut conn = ClientConnection::new(Arc::clone(client), name).map_err(io::Error::other)?;
-    let mut by = Deadline::new(&sock, Instant::now() + cfg.io);
-    while conn.is_handshaking() {
-        conn.complete_io(&mut by)?;
-    }
     let spectrum = Spectrum::new(&cfg.spectrum, cfg.spectrum_limit);
     let mut s = Session::new(conn, sock, cfg.io, spectrum, Captures::new(&cfg.capture));
     s.agree()?;
@@ -489,11 +464,7 @@ impl Session {
         let theirs = self.version().map_err(|e| {
             io::Error::new(e.kind(), format!("no protocol from the controller: {e}"))
         })?;
-        if theirs != PROTOCOL {
-            let e = format!("the controller speaks protocol {theirs}, this agent {PROTOCOL}");
-            return Err(io::Error::new(ErrorKind::InvalidData, e));
-        }
-        Ok(())
+        same_protocol(theirs)
     }
 
     /// The protocol the controller's first frame states, within the time
@@ -1617,7 +1588,7 @@ mod tests {
         let started = CommandResult {
             id: 11,
             ok: true,
-            detail: "started: 10 s and 2048 MiB each way at most".into(),
+            detail: "started: 10 s and 2.1 GB each way at most".into(),
         };
         assert_eq!(p.recv(), AgentMsg::Result(started));
         let (mut test, _) = fake.accept_tls();

@@ -34,6 +34,7 @@ mod clientsock;
 mod collect;
 mod command;
 mod deadline;
+mod dial;
 mod ecm;
 mod events;
 mod guards;
