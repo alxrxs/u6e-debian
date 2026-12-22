@@ -140,7 +140,7 @@ A site whose controller rolls images out builds with `BOOT=0` and hands each ima
 
 ## Images
 
-Every image is kept in `images/<time>-<kernel>-<backports>-<ap>/` (about 85 MB) with a `MANIFEST` of versions and checksums, so an earlier build can be booted again without rebuilding. An image holds four files: `shim.bin`, `Image`, `u6e.dtb` and `u6e.initrd`.
+Every image is kept in `images/<time>-<kernel>-<backports>-<ap>/` (the build time in UTC; about 85 MB) with a `MANIFEST` of versions and checksums, so an earlier build can be booted again without rebuilding. An image holds four files: `shim.bin`, `Image`, `u6e.dtb` and `u6e.initrd`.
 
 The image itself carries its name, its build time (`built_ms:`, milliseconds since the epoch) and the same versions in `/etc/u6e-image`. Retention and pruning are described in [Operations](operations.md#image-retention-and-pruning).
 
