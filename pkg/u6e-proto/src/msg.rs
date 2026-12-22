@@ -282,8 +282,9 @@ impl StationAuth {
 }
 
 /// What a client said it supports when it associated, on the band of its
-/// BSS: its newest PHY mode, the spatial streams and the highest MCS it
-/// receives (what the AP may send it), and its widest channel.
+/// BSS: its newest PHY mode, the most spatial streams it receives and the
+/// highest MCS it receives with that many (what the AP may send it), and its
+/// widest channel.
 ///
 /// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

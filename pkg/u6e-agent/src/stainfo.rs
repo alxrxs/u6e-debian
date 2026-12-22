@@ -2,11 +2,11 @@
 //! AKM suite, the authentication algorithm of its association (FT or not),
 //! whether hostapd authorized it, and, over 802.1X, the identity it gave EAP,
 //! the EAP method it used and the reauthentication period RADIUS set; and
-//! what it said it supports when it associated (its newest PHY mode, its
-//! streams, highest MCS and widest channel); and the VLAN hostapd put it in,
-//! which is the only record of it once the driver offloads VLANs and keeps
-//! every station on its BSS's interface. The collector asks once per
-//! association (see `collect`).
+//! what it said it supports when it associated (its newest PHY mode, its most
+//! streams, the highest MCS with them and its widest channel); and the VLAN
+//! hostapd put it in, which is the only record of it once the driver offloads
+//! VLANs and keeps every station on its BSS's interface. The collector asks
+//! once per association (see `collect`).
 //!
 //! The identity is the client's own text, and hostapd prints it as it came,
 //! so an identity holding a newline could forge the lines after it. A key
@@ -142,14 +142,16 @@ fn caps<'a>(get: impl Fn(&str) -> Option<&'a str>, band: Band) -> Option<Station
         .or((!modern).then_some(legacy))
 }
 
-/// The streams a VHT or HE MCS map supports (2 bits each, from the first, 3
-/// for none) and the highest of their codes (0 to 2); `None` for none.
+/// The most streams a VHT or HE MCS map supports and the code (0 to 2) of
+/// the highest MCS at that many; `None` for none. The map holds 2 bits per
+/// number of streams, from 1 to 8, 3 for not supported (IEEE Std
+/// 802.11-2024, 9.4.2.156.3 and 9.4.2.247.4): a number may be left out below
+/// one that is supported, and a lower one may have a higher MCS.
 fn streams(map: u16) -> Option<(u8, u8)> {
-    let codes = (0..8).map(|i| (map >> (2 * i) & 3) as u8);
-    let (n, top) = codes
-        .take_while(|&c| c != 3)
-        .fold((0, 0), |(n, top), c| (n + 1, top.max(c)));
-    (n > 0).then_some((n, top))
+    (1..=8)
+        .rev()
+        .map(|n| (n, (map >> (2 * (n - 1)) & 3) as u8))
+        .find(|&(_, code)| code != 3)
 }
 
 /// `s` as hex bytes, at most [`HEX_MAX`] digits.
@@ -366,6 +368,32 @@ mod tests {
         assert_eq!(caps(&old, 0x21, Band::B24), sc(Legacy, 1, 0, 20));
         // Without a band, nothing is said.
         assert_eq!(parse(HE, [2, 0, 0, 0, 0, 0x23], None).unwrap().1, None);
+    }
+
+    /// A map's answer is the largest number of streams it supports, with
+    /// that number's own MCS.
+    #[test]
+    fn an_mcs_map_gives_its_most_streams_and_their_own_mcs() {
+        for (map, expected) in [
+            (0xffff, None),
+            (0xfffe, Some((1, 2))),
+            (0xfffa, Some((2, 2))),
+            // MCS code 2 for one stream, 0 for two.
+            (0xfff2, Some((2, 0))),
+            // Two streams without one.
+            (0xfffb, Some((2, 2))),
+            // Four streams without three.
+            (0xff7a, Some((4, 1))),
+            (0x3fff, Some((8, 0))),
+            (0x0000, Some((8, 0))),
+        ] {
+            assert_eq!(streams(map), expected, "{map:04x}");
+        }
+        use RateMode::{He, Vht};
+        let mixed = VHT.replace("rx_vht_mcs_map=fffe", "rx_vht_mcs_map=fff2");
+        assert_eq!(caps(&mixed, 0x24, Band::B5), sc(Vht, 2, 7, 80));
+        let mixed = HE.replace("047e00faff", "047e00f2ff");
+        assert_eq!(caps(&mixed, 0x23, Band::B24), sc(He, 2, 7, 20));
     }
 
     /// The client writes its capabilities, and hostapd prints them as hex:

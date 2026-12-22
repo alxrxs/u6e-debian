@@ -438,7 +438,7 @@ How well the Wi-Fi serves a client now, from 0 to 100, worked out at each read f
 | Rate | 20 | The access point's last rate to it, over the best its capabilities allow on its radio, × 100 / 0.75; needs at least 20 frames sent and a best rate the tables hold |
 | Roaming | 15 | 100 − 100 × its sticky share of the last hour − 25 × its failed roams in the last hour |
 
-- The best rate uses the client's mode, streams and highest MCS on the narrower of its and the radio's widths, with the short guard interval (54 Mbit/s for legacy clients).
+- The best rate uses the client's mode, its most streams and their highest MCS on the narrower of its and the radio's widths, with the short guard interval (54 Mbit/s for legacy clients).
 - Each part is clamped to 0–100 and rounded. A part without its figure (an idle client sends no frames) is left out, not counted as 0.
 - The score is the weighted mean of the parts it has, never more than 40 above its worst part, rounded.
 - Under the NSS offload an access point's retry counter seldom moves, so the retries part is mostly 100: it says what the counter says.
