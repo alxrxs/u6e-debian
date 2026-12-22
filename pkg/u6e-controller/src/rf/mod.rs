@@ -46,7 +46,7 @@ use u6e_proto::msg::{Band, RADIOS};
 
 use crate::actions::{self, Via, Web};
 use crate::http::{error, json_response};
-use crate::state::{Action, Shared, State};
+use crate::state::{Shared, State};
 use crate::time::{now_ms, unix_ms};
 use crate::view;
 
@@ -660,15 +660,13 @@ fn record(state: &Shared, user: &Option<String>, aps: &[String], ok: bool, detai
     }
     let mut state = state.write();
     for ap in aps {
-        state.record(Action {
-            at: SystemTime::now(),
-            user: user.clone(),
-            action: "rf-plan",
-            mac: None,
-            ap,
+        state.record_on(
+            "rf-plan",
+            ap.as_deref(),
+            user.clone(),
             ok,
-            detail: detail.to_owned(),
-        });
+            detail.to_owned(),
+        );
     }
 }
 

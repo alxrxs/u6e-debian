@@ -260,15 +260,9 @@ pub async fn upgrade(
     match started {
         Ok(id) => (StatusCode::ACCEPTED, json_response(&json!({ "id": id }))).into_response(),
         Err(why) => {
-            web.state.write().record(Action {
-                at: SystemTime::now(),
-                user,
-                action: "upgrade",
-                mac: None,
-                ap: Some(ap),
-                ok: false,
-                detail: format!("{}: {why}", b.image_id),
-            });
+            let detail = format!("{}: {why}", b.image_id);
+            let mut state = web.state.write();
+            state.record_on("upgrade", Some(&ap), user, false, detail);
             error(StatusCode::CONFLICT, &why)
         }
     }

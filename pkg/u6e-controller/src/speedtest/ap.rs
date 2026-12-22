@@ -163,7 +163,7 @@ fn end(state: &Shared, id: u64, result: Result<ApResult, String>) {
         None => t.detail.clone(),
     };
     let ok = t.status == Status::Done;
-    state.record_deploy("speedtest", Some(&t.ap), t.user, ok, detail);
+    state.record_on("speedtest", Some(&t.ap), t.user, ok, detail);
     state.notify(Change::SpeedTests);
 }
 
@@ -199,7 +199,7 @@ pub async fn start(Ext(web): Ext<Web>, Path(ap): Path<String>, req: HeaderMap) -
             }
             Err((why, status)) => {
                 state.speedtests.count("ap", "refused");
-                state.record_deploy("speedtest", Some(&ap), who, false, why.clone());
+                state.record_on("speedtest", Some(&ap), who, false, why.clone());
                 return error(status, &why);
             }
         }

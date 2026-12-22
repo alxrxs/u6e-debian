@@ -1463,9 +1463,9 @@ impl State {
         self.notify(Change::Action(action));
     }
 
-    /// Records one of the controller's own actions (or an admin's request
-    /// of one) on `ap`, or on none.
-    pub(crate) fn record_deploy(
+    /// Records an action that is on no client: one of the controller's own, or
+    /// an admin's request of one, on `ap` or on none.
+    pub(crate) fn record_on(
         &mut self,
         action: &'static str,
         ap: Option<&str>,
@@ -1618,7 +1618,7 @@ impl State {
             let _ = tx.send(c);
         }
         *self.apply_counts.entry(result).or_default() += 1;
-        self.record_deploy("apply", Some(ap), None, ok, detail);
+        self.record_on("apply", Some(ap), None, ok, detail);
         self.notify(Change::Deploy);
     }
 
@@ -1665,7 +1665,7 @@ impl State {
             let _ = tx.send(not_applied(relay.config.sha256, why.clone()));
         }
         *self.apply_counts.entry(result).or_default() += 1;
-        self.record_deploy("apply", Some(ap), None, false, why);
+        self.record_on("apply", Some(ap), None, false, why);
     }
 
     /// At the first key frame of session `id`, when its clock comes, and
@@ -1690,7 +1690,7 @@ impl State {
                 Err(why) => format!("not signed again: {why}"),
             }
         );
-        self.record_deploy("repush", Some(ap), None, sent.is_ok(), detail);
+        self.record_on("repush", Some(ap), None, sent.is_ok(), detail);
     }
 
     /// Records the state files the signer set aside, unreadable, with why.
@@ -1699,7 +1699,7 @@ impl State {
             let detail = format!(
                 "its configuration file {file} could not be read ({why}) and was set aside"
             );
-            self.record_deploy("configs", None, None, false, detail);
+            self.record_on("configs", None, None, false, detail);
         }
     }
 
@@ -1779,7 +1779,7 @@ impl State {
         });
         self.policy_dirty = true;
         let detail = format!("{image_id} asked");
-        self.record_deploy("upgrade", Some(ap), Some(user.to_owned()), true, detail);
+        self.record_on("upgrade", Some(ap), Some(user.to_owned()), true, detail);
         self.notify(Change::Deploy);
         Ok(id)
     }
@@ -1858,7 +1858,7 @@ impl State {
         *self.rollout_counts.entry(name).or_default() += 1;
         let ok = outcome == Outcome::Done;
         let detail = format!("{image}: {}: {detail}", name.replace('_', " "));
-        self.record_deploy("rollout", Some(&ap), Some(user), ok, detail);
+        self.record_on("rollout", Some(&ap), Some(user), ok, detail);
         self.notify(Change::Deploy);
         self.held_off(&ap);
     }
@@ -1893,7 +1893,7 @@ impl State {
         self.holds.insert(ap.to_owned(), hold);
         self.policy_dirty = true;
         let detail = format!("{ap} held for {} min: {reason}", HOLD_TTL.as_secs() / 60);
-        self.record_deploy("hold", Some(ap), Some("root".into()), true, detail.clone());
+        self.record_on("hold", Some(ap), Some("root".into()), true, detail.clone());
         Ok(detail)
     }
 
@@ -1905,7 +1905,7 @@ impl State {
             None => format!("{ap} was not held"),
         };
         self.policy_dirty = true;
-        self.record_deploy("hold", Some(ap), Some("root".into()), true, detail.clone());
+        self.record_on("hold", Some(ap), Some("root".into()), true, detail.clone());
         self.held_off(ap);
         Ok(detail)
     }
@@ -1920,7 +1920,7 @@ impl State {
         for (ap, h) in ended {
             self.policy_dirty = true;
             let detail = format!("{ap}'s hold ended, its time up ({})", h.reason);
-            self.record_deploy("hold", Some(&ap), None, true, detail);
+            self.record_on("hold", Some(&ap), None, true, detail);
             self.held_off(&ap);
         }
     }

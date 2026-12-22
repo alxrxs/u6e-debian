@@ -27,7 +27,7 @@ use u6e_proto::msg::CommandKind;
 use super::plan::{POWER_SLACK, Proposal};
 use super::{Planner, RADAR, channels, planned};
 use crate::agents::Timing;
-use crate::state::{Action, NotAsPlanned, Shared, Waiter};
+use crate::state::{NotAsPlanned, Shared, Waiter};
 use crate::time::unix_ms;
 
 /// The least time between two asks of one radio: each switch moves its
@@ -75,15 +75,8 @@ pub async fn supervise(state: Shared, planner: Arc<Planner>, timing: Timing) {
 
 /// Records what keeping the radios as planned did, on `ap` when it is of one.
 fn record(state: &Shared, ap: Option<String>, ok: bool, detail: String) {
-    state.write().record(Action {
-        at: SystemTime::now(),
-        user: None,
-        action: "reconcile",
-        mac: None,
-        ap,
-        ok,
-        detail,
-    });
+    let mut state = state.write();
+    state.record_on("reconcile", ap.as_deref(), None, ok, detail);
 }
 
 /// The commands that bring `p`'s radio to what the site file plans.

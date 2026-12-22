@@ -438,7 +438,7 @@ impl Engine {
         self.0
             .state
             .write()
-            .record_deploy("image", Some(&ap), None, true, detail.clone());
+            .record_on("image", Some(&ap), None, true, detail.clone());
         self.prune().await;
         Ok(detail)
     }
@@ -454,7 +454,7 @@ impl Engine {
         };
         let mut state = self.0.state.write();
         for id in removed {
-            state.record_deploy("image", None, None, true, format!("{id} pruned"));
+            state.record_on("image", None, None, true, format!("{id} pruned"));
         }
         match index {
             Ok(index) => state.set_kept(index),
