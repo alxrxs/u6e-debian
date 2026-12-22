@@ -885,9 +885,7 @@ fn golden_matches_the_wire_format() {
         return;
     }
     let Some(golden) = golden else {
-        panic!(
-            "no golden for protocol {PROTOCOL}: write it with U6E_GOLDEN=write cargo test -p u6e-proto golden"
-        );
+        panic!("no golden for protocol {PROTOCOL}: {HOW}");
     };
     let changed: Vec<&str> = now
         .lines()

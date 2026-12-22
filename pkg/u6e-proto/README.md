@@ -127,7 +127,7 @@ The spectrum helper speaks a line-based request and answers with `AgentMsg` fram
 
 ## Changing the protocol
 
-Every change to the messages' layout (a field, a variant, an order, a delta bit) bumps `PROTOCOL`. A golden test pins the wire format: an instance of every message and variant, encoded and compared with `golden/protocol-<PROTOCOL>.txt`, together with the hash of a sample configuration and the bytes the controller signs for it.
+Every change to the messages' layout (a field, a variant, an order, a delta bit) bumps `PROTOCOL`. A golden test pins the wire format: an instance of every message and variant, encoded and compared with `golden/protocol-<PROTOCOL>.txt`, together with the hash of a sample configuration and the bytes the controller signs for it. Which bit of a delta stands for which field is pinned by a test of `delta` (`every_field_has_its_bit`).
 
 - Bytes that differ while `PROTOCOL` did not change fail the test, as does a variant with no instance.
 - After a change, bump `PROTOCOL` and write the new golden file:

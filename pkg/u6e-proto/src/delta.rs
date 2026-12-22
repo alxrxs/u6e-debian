@@ -112,7 +112,7 @@ pub fn diff(prev: &Snapshot, next: &Snapshot) -> Option<SnapshotDelta> {
         .collect();
 
     let next_by_mac: HashMap<_, _> = next.stations.iter().map(|s| (s.mac, s)).collect();
-    let prev_macs: HashMap<_, _> = prev.stations.iter().map(|s| (s.mac, ())).collect();
+    let prev_macs: HashSet<_> = prev.stations.iter().map(|s| s.mac).collect();
     let stations = prev
         .stations
         .iter()
@@ -134,7 +134,7 @@ pub fn diff(prev: &Snapshot, next: &Snapshot) -> Option<SnapshotDelta> {
     let added = next
         .stations
         .iter()
-        .filter(|s| !prev_macs.contains_key(&s.mac))
+        .filter(|s| !prev_macs.contains(&s.mac))
         .cloned()
         .collect();
 
@@ -768,9 +768,111 @@ mod tests {
         Station {
             mac: [0x02, 0, 0, 0, 0, last],
             bss,
+            signal: -54,
+            signal_avg: -57,
             rx_bytes,
-            ..fixture().0.stations[0].clone()
+            tx_bytes: 20_000,
+            rx_packets: 30,
+            tx_packets: 40,
+            tx_retries: 5,
+            tx_failed: 1,
+            tx_rate_kbps: 864_700,
+            rx_rate_kbps: 72_200,
+            tx_mcs: 9,
+            rx_mcs: 7,
+            tx_mode: RateMode::Legacy,
+            rx_mode: RateMode::Legacy,
+            tx_nss: 2,
+            rx_nss: 1,
+            tx_airtime_us: 6_000,
+            rx_airtime_us: 7_000,
+            inactive_ms: 80,
+            connected_s: 90,
+            vlan: 10,
         }
+    }
+
+    /// Which bit stands for which field, and which number for which variant,
+    /// is wire format: whoever has to change this test bumps
+    /// [`crate::PROTOCOL`]. Every field moves by its place among the bits,
+    /// but the enums, which move to their last variant.
+    #[test]
+    fn every_field_has_its_bit() {
+        let a = snap(1, vec![sta(1, 0, 100)]);
+        let (r, s) = (&a.radios[0], &a.stations[0]);
+        let radio = Radio {
+            phy: r.phy.clone(),
+            band: Band::B6,
+            channel: r.channel + 1,
+            width_mhz: r.width_mhz + 2,
+            txpower_mbm: r.txpower_mbm + 3,
+            noise_dbm: r.noise_dbm + 4,
+            active_ms: r.active_ms + 5,
+            busy_ms: r.busy_ms + 6,
+            rx_ms: r.rx_ms + 7,
+            tx_ms: r.tx_ms + 8,
+            up: !r.up,
+            max_txpower_dbm: r.max_txpower_dbm + 10,
+        };
+        let station = Station {
+            mac: s.mac,
+            bss: s.bss + 1,
+            signal: s.signal + 1,
+            signal_avg: s.signal_avg + 2,
+            rx_bytes: s.rx_bytes + 3,
+            tx_bytes: s.tx_bytes + 4,
+            rx_packets: s.rx_packets + 5,
+            tx_packets: s.tx_packets + 6,
+            tx_retries: s.tx_retries + 7,
+            tx_failed: s.tx_failed + 8,
+            tx_rate_kbps: s.tx_rate_kbps + 9,
+            rx_rate_kbps: s.rx_rate_kbps + 10,
+            tx_mcs: s.tx_mcs + 11,
+            rx_mcs: s.rx_mcs + 12,
+            tx_mode: RateMode::He,
+            rx_mode: RateMode::He,
+            tx_nss: s.tx_nss + 15,
+            rx_nss: s.rx_nss + 16,
+            tx_airtime_us: s.tx_airtime_us + 17,
+            rx_airtime_us: s.rx_airtime_us + 18,
+            inactive_ms: s.inactive_ms + 19,
+            connected_s: s.connected_s + 20,
+            vlan: s.vlan + 21,
+        };
+        let mut b = Snapshot {
+            radios: vec![radio],
+            stations: vec![station],
+            uptime_s: a.uptime_s + 1,
+            load_milli: a.load_milli + 2,
+            mem_avail_kb: a.mem_avail_kb + 3,
+            nss_load_pct: a.nss_load_pct + 4,
+            ..successor(&a)
+        };
+        for (t, by) in b.temps.iter_mut().zip(5..) {
+            t.milli_c += by;
+        }
+        let d = diff(&a, &b).unwrap();
+        assert_eq!(
+            (d.scalars.mask, &d.scalars.vals[..]),
+            (0x7f, &[1, 2, 3, 4, 5, 6, 7][..])
+        );
+        let rec = |mask, vals: &[i64]| RecDelta {
+            idx: 0,
+            mask,
+            vals: vals.to_vec(),
+        };
+        // `up` goes from 1 to 0.
+        assert_eq!(d.radios, [rec(0x7ff, &[2, 1, 2, 3, 4, 5, 6, 7, 8, -1, 10])]);
+        assert_eq!(
+            d.stations,
+            [rec(
+                0x3f_ffff,
+                &[
+                    1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 3, 3, 15, 16, 17, 18, 19, 20, 21
+                ]
+            )]
+        );
+        roundtrips(&a, &b);
     }
 
     /// One radio, two BSSs and the given stations.
@@ -1061,8 +1163,7 @@ mod tests {
 
     /// The 20 stations alone keep to the measured prototype's budget (1125 B
     /// full, 426 B delta); the BSS list, radios, temperatures and each
-    /// station's VLAN and rate modes come on top, and the whole frames stay
-    /// within what this fixture measures. The modes cost a key frame 4 B per
+    /// station's VLAN and rate modes come on top. The modes cost a key frame 4 B per
     /// station and a delta nothing while they hold; so do the
     /// authentications, about 24 B each in a key frame, and the
     /// capabilities, 11 B each.
@@ -1070,17 +1171,6 @@ mod tests {
     fn delta_is_small() {
         let (a, b) = fixture();
         let d = diff(&a, &b).unwrap();
-        println!(
-            "full {} B (stations {}, bsss {}, radios {}), delta {} B (stations {}, radios {}, scalars {})",
-            wire_len(&a),
-            wire_len(&a.stations),
-            wire_len(&a.bsss),
-            wire_len(&a.radios),
-            wire_len(&d),
-            wire_len(&d.stations),
-            wire_len(&d.radios),
-            wire_len(&d.scalars),
-        );
         assert!(
             wire_len(&d.stations) <= 450,
             "station deltas {} B",
