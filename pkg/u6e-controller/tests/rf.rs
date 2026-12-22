@@ -551,7 +551,8 @@ fn converge(r: &Running) -> Vec<(String, Result<String, String>)> {
     let planner = r.c.access.rf.clone().unwrap();
     let wait = Duration::from_secs(5);
     r._rt
-        .block_on(live::converge(&r.c.state, &planner, None, false, wait))
+        .block_on(live::converge(&r.c.state, &planner, None, wait))
+        .unwrap()
 }
 
 fn http(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &str) -> (u16, Value) {
@@ -976,7 +977,64 @@ fn a_stale_clone_moves_nothing() {
     r._rt.block_on(planner.refresh());
     assert!(converge(&r).is_empty());
     assert!(sent(&mut ap2).is_empty());
-    assert!(r.c.state.read().not_as_planned.contains_key("ap2/radio24"));
+    assert_eq!(
+        not_as_planned(&r),
+        "runs ch 11 at 20 MHz, site file says ch 6 at 20 MHz · \
+         the site file could not be fetched lately"
+    );
+}
+
+/// Why ap2's 2.4 GHz radio is not as planned.
+fn not_as_planned(r: &Running) -> String {
+    let state = r.c.state.read();
+    state.not_as_planned["ap2/radio24"].detail.clone()
+}
+
+/// A radio of a held AP is not moved, and both the one who applied its plan
+/// and the plan are told so; a site file that does not read is an error.
+#[test]
+fn what_keeps_a_radio_from_its_plan_is_said() {
+    let s = Scratch::new();
+    let r = controller(s.dir.path(), Some(&s));
+    let [_ap1, mut ap2] = feed_both(&r);
+    let p = plan(&r);
+    r.c.state.write().hold("ap2", "a new power supply").unwrap();
+    let body = confirm(&p, &["ap2/radio24"]);
+    let (status, v) = apply(&r, &format!("{SAME_SITE}{ADMIN}"), &body);
+    assert_eq!(status, 200, "{v}");
+    let live = &v["live"][0];
+    let detail = live["detail"].as_str().unwrap();
+    assert_eq!(live["ok"], false);
+    assert!(
+        detail.starts_with("not moved yet · runs ch 6 at 20 MHz")
+            && detail.ends_with("ap2 is held: a new power supply"),
+        "{detail}"
+    );
+    assert!(not_as_planned(&r).ends_with("ap2 is held: a new power supply"));
+    assert!(sent(&mut ap2).is_empty());
+    s.push_other(FILE, "wifi: {}\n");
+    let planner = r.c.access.rf.clone().unwrap();
+    r._rt.block_on(planner.refresh());
+    let wait = Duration::from_secs(5);
+    let e = (r._rt).block_on(live::converge(&r.c.state, &planner, None, wait));
+    assert_eq!(e.unwrap_err(), "wifi/site.yml: there is no u6e.aps in it");
+}
+
+/// However many APs leave their radio's command unanswered, they are waited
+/// for once.
+#[test]
+fn answers_that_never_come_are_waited_for_once() {
+    let s = Scratch::new();
+    let r = controller(s.dir.path(), Some(&s));
+    let _ap1 = feed(&r, "ap1", [(11, 20), (36, 80), (37, 160)], true);
+    let _ap2 = feed(&r, "ap2", [(11, 20), (149, 80), (69, 160)], false);
+    let planner = r.c.access.rf.clone().unwrap();
+    let wait = Duration::from_secs(2);
+    let start = std::time::Instant::now();
+    let asked = (r._rt).block_on(live::converge(&r.c.state, &planner, None, wait));
+    let took = start.elapsed();
+    assert_eq!(asked.unwrap().len(), 2);
+    assert!(took >= wait && took < 2 * wait, "{took:?}");
 }
 
 /// The plan's hash is of what the planner reads of the site file: a commit

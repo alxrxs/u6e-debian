@@ -586,9 +586,9 @@ An admin's `POST /api/rf/apply` (`{"plan": "<hash>", "radios": [{"key", "channel
 
 ### Keeping radios as planned
 
-Every 30 s the controller compares each radio with where its clone of the site file plans it (the clone is fetched every 5 minutes and after each push). A radio that runs otherwise (back on its image's channel after a reboot, say) is moved there live with the agent's channel switch and power commands, asked at most once in 5 minutes, and shown "not as planned" in the plan, the events and `wifi_radio_not_as_planned_since_timestamp_seconds` until it runs so.
+Every 30 s the controller compares each radio with where its clone of the site file plans it (the clone is fetched every 5 minutes and after each push). A radio that runs otherwise (back on its image's channel after a reboot, say) is moved there live with the agent's channel switch and power commands, asked at most once in 5 minutes, and shown "not as planned" in the plan, the events and `wifi_radio_not_as_planned_since_timestamp_seconds` until it runs so, with what its access point answered or why it was not asked.
 
-Nothing is asked while the clone's last fetch failed or is older than 10 minutes, of an access point signed a configuration since the clone was fetched, or under a rollout. A planned block that needs a radar check (DFS) is only shown; the next configuration push takes it there.
+Nothing is asked while the clone's last fetch failed or is older than 10 minutes, of an access point signed a configuration since the clone was fetched, or under a rollout. A way onto a block that needs a radar check (DFS) is only shown; the next configuration push takes the radio there. A site file that cannot be read or planned is an event.
 
 ## Presence
 

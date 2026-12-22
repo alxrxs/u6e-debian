@@ -54,9 +54,9 @@ use self::config::Settings;
 use self::plan::{Inputs, Plan, Proposal};
 use self::site::{Change, Setting, Site};
 
-/// How long the site file read from the clone is taken as current.
+/// How long the site file read from the clone is taken as current: the UI
+/// asks for the plan as often.
 const FETCH_EVERY: Duration = Duration::from_secs(60);
-
 /// Why a radio is not moved live onto a DFS block.
 const RADAR: &str = "DFS radar check (CAC) · applies at next config push";
 
@@ -551,9 +551,9 @@ pub async fn apply(Ext(web): Ext<Web>, req: HeaderMap, body: Bytes) -> Response 
     let moved = match &outcome {
         Ok((chosen, _)) => {
             let keys: Vec<String> = chosen.iter().map(Proposal::key).collect();
-            live::converge(&web.state, planner, Some(&keys), true, web.access.timeout).await
+            live::converge(&web.state, planner, Some(&keys), web.access.timeout).await
         }
-        Err(_) => Vec::new(),
+        Err(_) => Ok(Vec::new()),
     };
     let (status, body, last) = match outcome {
         Ok((chosen, landed)) => {
@@ -562,31 +562,7 @@ pub async fn apply(Ext(web): Ext<Web>, req: HeaderMap, body: Bytes) -> Response 
                 .iter()
                 .map(|p| {
                     let key = p.key();
-                    let rs: Vec<&Result<String, String>> = moved
-                        .iter()
-                        .filter(|(k, _)| *k == key)
-                        .map(|(_, r)| r)
-                        .collect();
-                    let (ok, detail) = if rs.is_empty() && p.radar {
-                        (
-                            false,
-                            "committed · DFS radar check, applies at next config push".to_owned(),
-                        )
-                    } else if rs.is_empty() {
-                        (
-                            false,
-                            "not moved yet · moves once its AP answers".to_owned(),
-                        )
-                    } else {
-                        let ok = rs.iter().all(|r| r.is_ok());
-                        let said: Vec<&str> = rs
-                            .iter()
-                            .map(|r| match r {
-                                Ok(d) | Err(d) => d.as_str(),
-                            })
-                            .collect();
-                        (ok, said.join("; "))
-                    };
+                    let (ok, detail) = came_to(&web.state, &key, &moved);
                     json!({ "key": key, "ok": ok, "detail": detail })
                 })
                 .collect();
@@ -649,6 +625,32 @@ pub async fn apply(Ext(web): Ext<Web>, req: HeaderMap, body: Bytes) -> Response 
     };
     *planner.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(last);
     (status, json_response(&body)).into_response()
+}
+
+/// What the live move of the radio `key` came to, of what `moved` says: what
+/// its AP answered, else why it was not asked.
+fn came_to(state: &Shared, key: &str, moved: &Result<live::Asked, String>) -> (bool, String) {
+    let asked = match moved {
+        Ok(asked) => asked.iter().filter(|(k, _)| k == key),
+        Err(why) => return (false, format!("not moved yet · {why}")),
+    };
+    let answers: Vec<_> = asked.map(|(_, r)| r).collect();
+    if !answers.is_empty() {
+        let said: Vec<&str> = answers
+            .iter()
+            .map(|r| r.as_deref().unwrap_or_else(|e| e))
+            .collect();
+        return (answers.iter().all(|r| r.is_ok()), said.join("; "));
+    }
+    let state = state.read();
+    let why = state.not_as_planned.get(key).map(|n| n.detail.as_str());
+    (
+        false,
+        format!(
+            "not moved yet · {}",
+            why.unwrap_or("nothing is known of it")
+        ),
+    )
 }
 
 /// Records an apply on `aps` (each once; on none when it named none of

@@ -8,33 +8,40 @@
 //!
 //! A radio is asked at most once per [`RETRY`], so one whose AP refuses
 //! does not loop, and stays "not as planned" (the UI, the events and
-//! `wifi_radio_not_as_planned_since_timestamp_seconds`, whose alert waits
-//! 30 minutes) until it runs as planned. Nothing is asked of an AP being
-//! rolled out to or sent a configuration, nor while the clone's last fetch
-//! failed or is old, nor of an AP signed a configuration after the clone
-//! was fetched (that configuration may state a newer plan than the clone);
-//! a planned block that needs a radar check (DFS) is only reported, since a
-//! live switch cannot run one: the next configuration push takes it there.
+//! `wifi_radio_not_as_planned_since_timestamp_seconds`), saying what its AP
+//! answered or why it was not asked, until it runs as planned. Nothing is
+//! asked of an AP being rolled out to or sent a configuration, nor while the
+//! clone's last fetch failed or is old, nor of an AP signed a configuration
+//! after the clone was fetched (that configuration may state a newer plan
+//! than the clone); a way onto a DFS block is only reported, since a live
+//! switch cannot run the radar check it needs: the next configuration push
+//! takes the radio there.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::oneshot;
-use tokio::time::{interval_at, timeout};
+use tokio::time::{interval_at, timeout_at};
 use u6e_proto::msg::CommandKind;
 
 use super::plan::{POWER_SLACK, Proposal};
-use super::{Planner, channels, planned};
+use super::{Planner, RADAR, channels, planned};
 use crate::agents::Timing;
 use crate::state::{Action, NotAsPlanned, Shared, Waiter};
 use crate::time::unix_ms;
 
-/// The least time between two asks of one radio.
+/// The least time between two asks of one radio: each switch moves its
+/// clients.
 pub const RETRY: Duration = Duration::from_secs(5 * 60);
-/// How often the clone is fetched for this, whatever else fetched it.
+/// How often the clone is fetched for this, whatever else fetched it: a
+/// commit by hand is followed within that, at a fetch's cost to the server.
 const REFRESH: Duration = Duration::from_secs(5 * 60);
-/// The oldest the clone's last fetch may be to be acted on.
+/// The oldest the clone's last fetch may be to be acted on: one may fail
+/// between.
 const FRESH: Duration = Duration::from_secs(10 * 60);
+
+/// What each radio asked came to, by its key.
+pub type Asked = Vec<(String, Result<String, String>)>;
 
 /// Keeps the radios as planned for the life of the process, looking every
 /// `Timing::reconcile` and fetching every [`REFRESH`], each command's
@@ -45,14 +52,38 @@ pub async fn supervise(state: Shared, planner: Arc<Planner>, timing: Timing) {
         timing.reconcile,
     );
     let mut refreshed: Option<Instant> = None;
+    let mut failing = None;
     loop {
         every.tick().await;
         if refreshed.is_none_or(|t| t.elapsed() >= REFRESH) {
             planner.refresh().await;
             refreshed = Some(Instant::now());
         }
-        converge(&state, &planner, None, false, timing.command).await;
+        // A site file that cannot be read or planned is told of once.
+        let failed = converge(&state, &planner, None, timing.command).await.err();
+        if let Some(why) = failed.as_ref().filter(|_| failing != failed) {
+            record(
+                &state,
+                None,
+                false,
+                format!("nothing is kept as planned: {why}"),
+            );
+        }
+        failing = failed;
     }
+}
+
+/// Records what keeping the radios as planned did, on `ap` when it is of one.
+fn record(state: &Shared, ap: Option<String>, ok: bool, detail: String) {
+    state.write().record(Action {
+        at: SystemTime::now(),
+        user: None,
+        action: "reconcile",
+        mac: None,
+        ap,
+        ok,
+        detail,
+    });
 }
 
 /// The commands that bring `p`'s radio to what the site file plans.
@@ -82,30 +113,25 @@ fn commands(p: &Proposal) -> Vec<CommandKind> {
     out
 }
 
-/// Brings the radios not as planned there (those of `only`, when given),
-/// each at most once per [`RETRY`] unless `force`; what each asked radio
-/// came to, by its key.
+/// Brings the radios not as planned there, each at most once per [`RETRY`]:
+/// those of `only` alone, when given, however lately they were asked. What
+/// each asked radio came to, all within `wait`, and of `only` what each came
+/// to that is not off its plan; why another is not asked is in the state's
+/// `not_as_planned`. An error when the site file cannot be read or planned.
 pub async fn converge(
     state: &Shared,
     planner: &Planner,
     only: Option<&[String]>,
-    force: bool,
     wait: Duration,
-) -> Vec<(String, Result<String, String>)> {
+) -> Result<Asked, String> {
     let read = {
         let mut clone = planner.clone.lock().await;
-        planner.read(&mut clone, false).await
-    };
-    let Ok(read) = read else {
-        return Vec::new();
+        planner.read(&mut clone, false).await?
     };
     let fetched = read
         .fetched
         .filter(|t| read.error.is_none() && t.elapsed().is_ok_and(|e| e < FRESH));
-    let Ok((plan, _)) = planned(&planner.settings, &state.read(), &read.text) else {
-        return Vec::new();
-    };
-    let now = SystemTime::now();
+    let (plan, _) = planned(&planner.settings, &state.read(), &read.text)?;
     let mut asked = Vec::new();
     {
         let mut s = state.write();
@@ -114,46 +140,71 @@ pub async fn converge(
             .retain(|k, _| off.iter().any(|p| p.key() == *k));
         for p in off {
             let key = p.key();
-            let detail = p.kept.clone().unwrap_or_default();
-            let latest = s.ap(&p.ap).and_then(|a| a.latest);
-            let free = s.sendable(&p.ap).is_ok();
+            let kept = p.kept.clone().unwrap_or_default();
+            let kinds = commands(p);
+            let newer = |t: &SystemTime| {
+                let latest = s.ap(&p.ap).and_then(|a| a.latest);
+                latest.is_some_and(|l| l.signed_ms > unix_ms(*t))
+            };
+            let hold = if p.radar {
+                Some(RADAR.to_owned())
+            } else if fetched.is_none() {
+                Some("the site file could not be fetched lately".into())
+            } else if fetched.as_ref().is_some_and(newer) {
+                Some("it was sent a configuration since the site file was fetched".into())
+            } else if kinds.is_empty() {
+                Some("no channel switch or power takes it there".into())
+            } else {
+                s.sendable(&p.ap).err()
+            };
             let entry = s.not_as_planned.entry(key.clone()).or_insert(NotAsPlanned {
-                since: now,
-                detail: detail.clone(),
+                since: SystemTime::now(),
+                detail: String::new(),
                 tried: None,
             });
-            if entry.tried.is_none() {
-                entry.detail = detail;
-            }
-            if only.is_some_and(|o| !o.contains(&key)) {
-                continue;
-            }
-            if p.radar {
-                entry.detail = format!(
-                    "{} · DFS radar check, applies at next config push",
-                    p.kept.clone().unwrap_or_default()
-                );
-                continue;
-            }
-            let Some(fetched) = fetched else { continue };
-            let newer = latest.is_some_and(|l| l.signed_ms > unix_ms(fetched));
+            let chosen = only.is_none_or(|o| o.contains(&key));
             let recent = entry.tried.is_some_and(|t| t.elapsed() < RETRY);
-            let kinds = commands(p);
-            if newer || (recent && !force) || !free || kinds.is_empty() {
+            if recent && !(only.is_some() && chosen) {
+                // It says what its AP answered.
+                continue;
+            }
+            entry.detail = match &hold {
+                Some(why) => format!("{kept} · {why}"),
+                None => kept,
+            };
+            if hold.is_some() || !chosen {
                 continue;
             }
             entry.tried = Some(Instant::now());
             for kind in kinds {
                 let (tx, rx) = oneshot::channel();
-                if let Ok(id) = s.command(&p.ap, kind, Waiter::Reply(tx)) {
-                    asked.push((p.ap.clone(), key.clone(), id, rx));
+                match s.command(&p.ap, kind, Waiter::Reply(tx)) {
+                    Ok(id) => asked.push((p.ap.clone(), key.clone(), id, rx)),
+                    Err(why) => {
+                        let entry = s.not_as_planned.get_mut(&key);
+                        let why = why.why();
+                        entry.expect("just made").detail = format!("not moved as planned: {why}");
+                    }
                 }
             }
         }
     }
-    let mut out = Vec::new();
+    let deadline = tokio::time::Instant::now() + wait;
+    let as_planned = |p: &&Proposal| !p.pending && only.is_some_and(|o| o.contains(&p.key()));
+    let mut out: Asked = (plan.radios.iter().filter(as_planned))
+        .map(|p| {
+            let runs = p.runs.map(|r| (r.channel, r.width));
+            let there = runs == Some((p.current.channel, p.current.width));
+            let r = if there {
+                Ok("runs so already".into())
+            } else {
+                Err(p.kept.clone().unwrap_or_default())
+            };
+            (p.key(), r)
+        })
+        .collect();
     for (ap, key, id, rx) in asked {
-        let r = match timeout(wait, rx).await {
+        let r = match timeout_at(deadline, rx).await {
             Ok(Ok(r)) if r.ok => Ok(r.detail),
             Ok(Ok(r)) => Err(r.detail),
             _ => {
@@ -161,24 +212,15 @@ pub async fn converge(
                 Err(format!("no answer from {ap} in {wait:?}"))
             }
         };
-        let mut s = state.write();
-        if let (Err(why), Some(e)) = (&r, s.not_as_planned.get_mut(&key)) {
+        if let (Err(why), Some(e)) = (&r, state.write().not_as_planned.get_mut(&key)) {
             e.detail = format!("not moved as planned: {why}");
         }
         let (ok, detail) = match &r {
             Ok(d) => (true, format!("{key}: {d}")),
             Err(d) => (false, format!("{key}: {d}")),
         };
-        s.record(Action {
-            at: SystemTime::now(),
-            user: None,
-            action: "reconcile",
-            mac: None,
-            ap: Some(ap),
-            ok,
-            detail,
-        });
+        record(state, Some(ap), ok, detail);
         out.push((key, r));
     }
-    out
+    Ok(out)
 }
