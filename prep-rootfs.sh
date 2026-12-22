@@ -566,7 +566,7 @@ StandardInput=socket
 StandardOutput=socket
 StandardError=journal
 # A restart and the one putting the previous configuration back, each with its
-# radar check (ANSWER_WAIT in pkg/u6e-agent/src/helper.rs, and some).
+# radar check (INSTALL_MAX in pkg/u6e-proto/src/config.rs, and some).
 RuntimeMaxSec=35min
 CapabilityBoundingSet=CAP_NET_ADMIN
 AmbientCapabilities=

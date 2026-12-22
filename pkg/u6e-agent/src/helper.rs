@@ -43,16 +43,6 @@ pub const SOCKET: &str = "/run/u6e-wifi-helper/sock";
 const UP_WAIT: Duration = Duration::from_secs(30);
 /// How often they are looked for: a radio takes seconds.
 const UP_POLL: Duration = Duration::from_millis(500);
-/// How long a radio may check its channel for radar (CAC) before it does: ten
-/// minutes on the weather radar channels, a minute elsewhere.
-const CAC_WAIT: Duration = Duration::from_secs(11 * 60);
-/// How long `systemctl` may take to restart u6e-wifi: systemd's own limit on
-/// its stop, and its unit's on its start (prep-rootfs.sh).
-const RESTART_MAX: Duration = Duration::from_secs(90 + 180);
-/// How long the agent waits for an answer: a restart, and one more to put
-/// the previous configuration back. The helper's unit (its RuntimeMaxSec)
-/// gives it longer.
-const ANSWER_WAIT: Duration = RESTART_MAX.saturating_add(CAC_WAIT).saturating_mul(2);
 /// The most power a radio may be set to: no regulatory domain allows more.
 const DBM_MAX: i8 = 36;
 /// Where the configuration an install replaced is kept, in the
@@ -101,7 +91,7 @@ impl Client {
     pub fn new() -> Self {
         Client {
             socket: SOCKET.into(),
-            wait: ANSWER_WAIT,
+            wait: config::INSTALL_MAX,
         }
     }
 
@@ -157,7 +147,7 @@ impl Server {
                 .to_vec(),
             iw: "iw".into(),
             up_wait: UP_WAIT,
-            cac_wait: CAC_WAIT,
+            cac_wait: config::CAC_MAX,
             signer,
             ap,
             floor,

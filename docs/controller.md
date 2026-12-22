@@ -158,7 +158,7 @@ With `[configs]` set, and `CONFIG_KEY` in the access points' images, root on the
    u6e-controller apply ap1 < ap1-wifi.sh
    ```
 
-The controller signs the radios' configuration, sends it, waits up to 5 minutes for the access point's answer, and prints how each radio took it. The command exits 0 only when the access point applied exactly that configuration. [Operations](operations.md#live-wi-fi-configuration) explains how each radio takes a change.
+The controller signs the radios' configuration, sends it, waits for the access point's answer (seconds, a minute or so for a Wi-Fi restart, up to 33 minutes when a restart needs a radar check and fails), and prints how each radio took it. The command exits 0 only when the access point applied exactly that configuration. [Operations](operations.md#live-wi-fi-configuration) explains how each radio takes a change.
 
 The controller keeps the latest configuration it signed for each access point, and signs it again under a new sequence number when the access point runs another (after a reboot back onto its image's, say), when it reports its clock synchronized, and when a rollout of it ends. The UI's Config page shows each access point's installed, acknowledged, latest and last-sent configuration by hash.
 

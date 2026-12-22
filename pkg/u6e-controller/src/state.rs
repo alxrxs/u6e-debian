@@ -1132,7 +1132,11 @@ impl State {
                 // configuration; now it can take the latest.
                 let clock_came =
                     s.clock_synced && entry.snapshot.as_ref().is_some_and(|p| !p.clock_synced);
+                let uptime = Duration::from_secs(s.uptime_s.into());
                 entry.advance(s, now);
+                if fresh {
+                    self.answer_lost(ap, uptime);
+                }
                 self.gate(ap);
                 if clock_came {
                     self.check_installed(ap, id);
@@ -1673,27 +1677,50 @@ impl State {
         self.notify(Change::Deploy);
     }
 
-    /// Gives up on the configurations sent `wait` or longer ago: their
-    /// waiters hear no answer came. The AP may still apply one; its hash then
-    /// says so.
+    /// Gives up on the configurations sent `wait` or longer ago. The AP may
+    /// still apply one; its hash then says so.
     pub fn expire_relays(&mut self, now: Instant, wait: Duration) {
-        let mut expired = Vec::new();
-        for (name, a) in &mut self.aps {
-            if let Some(r) = a
-                .relay
-                .take_if(|r| now.saturating_duration_since(r.since) >= wait)
-            {
-                expired.push((name.clone(), r));
-            }
+        let names: Vec<String> = self.aps.keys().cloned().collect();
+        for ap in names {
+            let late = |r: &Relay| now.saturating_duration_since(r.since) >= wait;
+            let why = format!("no answer from {ap} in {wait:?}");
+            self.give_up(&ap, "timeout", why, late);
         }
-        for (name, r) in expired {
-            let why = format!("no answer from {name} in {wait:?}");
-            if let ApplyWaiter::Local(tx) = r.waiter {
-                let _ = tx.send(not_applied(r.config.sha256, why.clone()));
-            }
-            *self.apply_counts.entry("timeout").or_default() += 1;
-            self.record_deploy("apply", Some(&name), None, false, why);
+    }
+
+    /// Gives up on a configuration sent to `ap` before it booted, `uptime`
+    /// ago: its answer went with the boot, and waiting on would hold off the
+    /// latest configuration, which the AP needs again.
+    fn answer_lost(&mut self, ap: &str, uptime: Duration) {
+        // Whole seconds on both sides: only a boot that is surely later.
+        let before = |r: &Relay| uptime.as_secs() < r.since.elapsed().as_secs();
+        self.give_up(
+            ap,
+            "failed",
+            format!("{ap} restarted before it answered"),
+            before,
+        );
+    }
+
+    /// Ends the wait for the answer of `ap` to a configuration, if `over`
+    /// says it is over, counted as `result`: its waiter hears `why`.
+    fn give_up(
+        &mut self,
+        ap: &str,
+        result: &'static str,
+        why: String,
+        over: impl FnOnce(&Relay) -> bool,
+    ) {
+        let relay = self
+            .aps
+            .get_mut(ap)
+            .and_then(|a| a.relay.take_if(|r| over(r)));
+        let Some(relay) = relay else { return };
+        if let ApplyWaiter::Local(tx) = relay.waiter {
+            let _ = tx.send(not_applied(relay.config.sha256, why.clone()));
         }
+        *self.apply_counts.entry(result).or_default() += 1;
+        self.record_deploy("apply", Some(ap), None, false, why);
     }
 
     /// At the first key frame of session `id`, when its clock comes, and
@@ -2363,6 +2390,40 @@ mod tests {
         assert_eq!(s.ap("ap1").unwrap().snapshot.as_ref().unwrap().seq, 1);
         s.apply("ap1", id, AgentMsg::Delta(delta(2, 1))).unwrap();
         assert_eq!(s.ap("ap1").unwrap().snapshot.as_ref().unwrap().seq, 2);
+    }
+
+    /// A link that went is not the end of an answer, which the agent keeps
+    /// for the next one; a restart of the AP is.
+    #[test]
+    fn an_answer_is_awaited_until_the_ap_restarted() {
+        let mut s = state(&["ap1"]);
+        let (tx, mut rx) = oneshot::channel();
+        s.aps.get_mut("ap1").unwrap().relay = Some(Relay {
+            waiter: ApplyWaiter::Local(tx),
+            config: ConfigId {
+                sha256: [1; 32],
+                seq: 1,
+                signed_ms: 1,
+            },
+            since: Instant::now() - Duration::from_secs(60),
+        });
+        let mut back = |uptime_s| {
+            let id = s.connect("ap1", hello("ap1")).unwrap().id;
+            let key = Snapshot {
+                uptime_s,
+                ..snap(1, Vec::new())
+            };
+            s.apply("ap1", id, AgentMsg::Key(key)).unwrap();
+            s.sendable("ap1")
+        };
+        let on_its_way = Err("a configuration for ap1 is on its way already".to_owned());
+        assert_eq!(back(3600), on_its_way);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(back(20), Ok(()));
+        let answer = rx.try_recv().unwrap();
+        let why = "ap1 restarted before it answered";
+        assert_eq!((answer.ok, answer.detail.as_str()), (false, why));
+        assert_eq!(s.apply_counts["failed"], 1);
     }
 
     #[test]

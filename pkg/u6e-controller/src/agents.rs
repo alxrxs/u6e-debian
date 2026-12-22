@@ -38,6 +38,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, interval_at, sleep, sleep_until, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
+use u6e_proto::config::INSTALL_MAX;
 use u6e_proto::frame::{decode_frame, frame_body, write_frame, zeroize};
 use u6e_proto::msg::{AgentMsg, CtlMsg, Hello, PING_EVERY, SILENCE};
 use u6e_proto::tls::{self, AllowedKeys};
@@ -64,8 +65,9 @@ pub struct Timing {
     pub ping: Duration,
     pub silence: Duration,
     pub command: Duration,
-    /// An apply that ends in a restart takes the better part of a minute,
-    /// and its undo as long again.
+    /// Longer than the longest install ([`INSTALL_MAX`]), so that the AP's
+    /// own answer comes first: the clients are steered before it, and a link
+    /// that went meanwhile is dialed again after it.
     pub apply: Duration,
     pub spectrum: Limits,
     /// Past the agent's longest redial (`msg::REDIAL_MAX`) and a boot's
@@ -91,7 +93,7 @@ impl Default for Timing {
             ping: PING_EVERY,
             silence: SILENCE,
             command: Duration::from_secs(5),
-            apply: Duration::from_secs(300),
+            apply: INSTALL_MAX + Duration::from_secs(120),
             spectrum: Limits::default(),
             resume: Duration::from_secs(120),
             reconcile: Duration::from_secs(30),

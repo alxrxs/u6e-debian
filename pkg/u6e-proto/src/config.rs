@@ -7,6 +7,8 @@
 //! `not_after`, [`VALIDITY_MS`] later ([`expired`]), while its clock is
 //! synchronized.
 
+use std::time::Duration;
+
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
 
@@ -25,6 +27,18 @@ const ENCODES: &str = "a configuration encodes";
 /// is sent at once (a live apply or a re-push), so one held back longer is a
 /// replay.
 pub const VALIDITY_MS: u64 = 10 * 60 * 1000;
+
+/// How long a radio may check its channel for radar (CAC) before it comes
+/// up: ten minutes on the weather radar channels, a minute elsewhere.
+pub const CAC_MAX: Duration = Duration::from_secs(11 * 60);
+/// How long `systemctl` may take to restart u6e-wifi: systemd's own limit on
+/// its stop, and its unit's on its start (prep-rootfs.sh).
+const RESTART_MAX: Duration = Duration::from_secs(90 + 180);
+/// How long an install may take: a restart, and one more to put the
+/// previous configuration back. The AP's agent waits this long for its
+/// helper, whose unit (RuntimeMaxSec) gives it longer, and the controller
+/// longer still for the agent.
+pub const INSTALL_MAX: Duration = RESTART_MAX.saturating_add(CAC_MAX).saturating_mul(2);
 
 /// The hash a configuration is known by: SHA-256 of the postcard encoding of
 /// its radios, in order.

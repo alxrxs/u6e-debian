@@ -63,6 +63,11 @@ pub enum Reply {
 const CHUNK_MAX: usize = 512 * 1024;
 /// How long a caller may take to send each frame of its request.
 const REQUEST_WAIT: Duration = Duration::from_secs(60);
+/// How long an apply waits out the channel and power commands on their way to
+/// the AP, each given up on after `Timing::command`: two to each radio.
+const RADIO_WAIT: Duration = Duration::from_secs(60);
+/// How often it looks whether they are over.
+const RADIO_POLL: Duration = Duration::from_millis(50);
 
 /// Whether a peer of `uid` may ask: root, or the controller's own user.
 fn allowed(uid: u32, ours: u32) -> bool {
@@ -76,8 +81,8 @@ pub struct Local {
     /// Where a hold is kept.
     pub policy: Store,
     pub rollouts: Option<Engine>,
-    /// How long an apply waits for the AP: past the controller's own wait
-    /// (`Timing::apply`), whose answer then comes first.
+    /// How long an apply waits for the AP's answer: past the controller's own
+    /// wait (`Timing::apply`), which then answers first.
     pub apply_wait: Duration,
 }
 
@@ -122,9 +127,9 @@ async fn caller(local: Local, mut conn: UnixStream, ours: u32) {
     let reply = match req {
         Request::Apply { ap, radios } => {
             // A channel switch or power change under way is waited out.
-            let until = Instant::now() + local.apply_wait;
+            let until = Instant::now() + RADIO_WAIT;
             while local.state.read().radio_pending(&ap) && Instant::now() < until {
-                sleep(Duration::from_millis(50)).await;
+                sleep(RADIO_POLL).await;
             }
             let asked = local.state.write().apply_config(&ap, radios);
             match asked {

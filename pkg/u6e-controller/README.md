@@ -502,7 +502,7 @@ Each test's end is an action `speedtest` on its access point or client. Tests ar
 With `[configs]`, root's `u6e-controller apply <ap>` signs a configuration and sends it:
 
 - **Signing**: with the configuration key, under its signing time in milliseconds as the sequence number (newer than every image built before it, and one past the last if the clock has not moved), valid for ten minutes.
-- **Sending**: one at a time per access point, none to one under a rollout, a hold or a speed test; refused before anything is signed when it cannot go. The access point's answer is awaited 5 minutes.
+- **Sending**: one at a time per access point, none to one under a rollout, a hold or a speed test; refused before anything is signed when it cannot go. The access point's answer is awaited 33 minutes: the longest it takes (31, see u6e-agent's README) and some. An access point that restarted meanwhile has lost it: the wait ends as it comes back, and the latest configuration goes to it again.
 - **Keeping**: the latest one signed for each access point is kept in `state` (each file 0600); elsewhere only its hash and sequence number are kept. A file it cannot read is set aside, recorded and counted (`wifi_config_state_discarded_files`).
 - **Re-signing**: when an access point runs another configuration than the latest (unless its image was built after its radios were first signed), it is signed again under a new sequence number, never an older one: when it comes back, when it reports its clock synchronized, and when a rollout of it ends.
 
