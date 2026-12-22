@@ -36,6 +36,14 @@ pub fn acceptor(cert: &str) -> io::Result<TlsAcceptor> {
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
+/// What the header `name` of a request's `head` says, however either is
+/// spelled.
+pub fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    let mut lines = head.lines().filter_map(|l| l.split_once(':'));
+    let (_, value) = lines.find(|(n, _)| n.eq_ignore_ascii_case(name))?;
+    Some(value.trim())
+}
+
 /// A request's head and body, once its body of the length it says has come;
 /// none when the connection ends first, or it is over [`REQUEST_MAX`].
 pub async fn request(tls: &mut (impl AsyncRead + Unpin)) -> Option<(String, String)> {
@@ -51,11 +59,8 @@ pub async fn request(tls: &mut (impl AsyncRead + Unpin)) -> Option<(String, Stri
         let Some((head, body)) = text.split_once("\r\n\r\n") else {
             continue;
         };
-        let len = head
-            .lines()
-            .find_map(|l| l.strip_prefix("Content-Length: "))
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let len = header(head, "content-length").and_then(|v| v.parse().ok());
+        let len = len.unwrap_or(0);
         if body.len() >= len {
             return Some((head.to_owned(), body.to_owned()));
         }

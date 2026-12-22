@@ -54,9 +54,12 @@ mod bao;
 mod https;
 #[path = "common/keys.rs"]
 mod keys;
+#[path = "common/plain.rs"]
+mod plain;
 
 use u6e_proto::testing::{HELLO_V0, TestDir};
 
+use https::header;
 use keys::{KEY_AP1, KEY_AP2, KEY_CONTROLLER, KEY_SIGNING};
 
 // Throwaway, like the keys of `keys`: an AP that is not enrolled.
@@ -1116,12 +1119,6 @@ fn http_request(addr: SocketAddr, path: &str, headers: &str) -> (String, String)
 
 fn json_get(addr: SocketAddr, path: &str) -> Value {
     serde_json::from_str(&http_get(addr, path)).unwrap()
-}
-
-fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
-    head.lines()
-        .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
-        .map(str::trim)
 }
 
 #[test]
@@ -4614,21 +4611,9 @@ fn ctl_of(body: &[u8]) -> Option<CtlMsg> {
     decode_frame::<CtlMsg>(&frame).ok()?.map(|(m, _)| m)
 }
 
-/// A node exporter on loopback that answers every scrape with `text`.
+/// A node exporter that answers every scrape with `text`.
 fn exporter(text: &'static str) -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    thread::spawn(move || {
-        for mut s in listener.incoming().flatten() {
-            let mut ask = [0; 1024];
-            let _ = s.read(&mut ask);
-            let _ = write!(
-                s,
-                "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n{text}"
-            );
-        }
-    });
-    addr
+    plain::serve("text/plain", |_| text.to_owned()).unwrap()
 }
 
 /// A client is named by the DHCP server's device for it before its lease's
@@ -5016,21 +5001,12 @@ fn a_sleep_proxys_report_is_no_violation() {
 
 /// A stand-in for the Loki RADIUS's log is shipped to: every request gets
 /// the lines `answer` holds now, which are counted.
-fn fake_loki(answer: Arc<Mutex<String>>, asked: Arc<Mutex<u32>>) -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = l.local_addr().unwrap().to_string();
-    thread::spawn(move || {
-        for s in l.incoming() {
-            let Ok(mut s) = s else { continue };
-            let mut buf = [0; 8192];
-            let _ = s.read(&mut buf);
-            *asked.lock().unwrap() += 1;
-            let body = answer.lock().unwrap().clone();
-            let head = "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n";
-            let _ = s.write_all(format!("{head}{body}").as_bytes());
-        }
-    });
-    addr
+fn fake_loki(answer: Arc<Mutex<String>>, asked: Arc<Mutex<u32>>) -> SocketAddr {
+    let lines = move |_: &str| {
+        *asked.lock().unwrap() += 1;
+        answer.lock().unwrap().clone()
+    };
+    plain::serve("application/json", lines).unwrap()
 }
 
 /// Loki's answer of `lines`, each (milliseconds, text), from one node.

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
-use crate::https::{acceptor, request};
+use crate::https::{acceptor, header, request};
 
 /// One secret: its versions' data, the newest last.
 #[derive(Debug, Default)]
@@ -75,15 +75,17 @@ pub async fn serve(store: Arc<Mutex<Store>>) -> io::Result<SocketAddr> {
 fn answer(store: &mut Store, head: &str, body: &str) -> Option<(u16, Value)> {
     let mut words = head.split_whitespace();
     let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    let json: Option<Value> = serde_json::from_str(body).ok();
     store
         .requests
-        .push((format!("{method} {path}"), serde_json::from_str(body).ok()));
+        .push((format!("{method} {path}"), json.clone()));
     let post = method == "POST";
     if post && store.lost_writes > 0 {
         store.lost_writes -= 1;
         return None;
     }
-    let mut answer = kv(store, head, body);
+    let token = header(head, "x-vault-token");
+    let mut answer = kv(store, token, method, path, json);
     if post && store.mute_answers > 0 {
         store.mute_answers -= 1;
         answer.1 = json!({});
@@ -96,15 +98,17 @@ fn answer(store: &mut Store, head: &str, body: &str) -> Option<(u16, Value)> {
 }
 
 /// KV-v2's answer to one request, taken.
-fn kv(store: &mut Store, head: &str, body: &str) -> (u16, Value) {
-    let mut words = head.split_whitespace();
-    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
-    let json: Option<Value> = serde_json::from_str(body).ok();
+fn kv(
+    store: &mut Store,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    json: Option<Value>,
+) -> (u16, Value) {
     let errors = |e: &str| json!({ "errors": [e] });
     if store.down {
         return (503, errors("Vault is sealed"));
     }
-    let token = head.lines().find_map(|l| l.strip_prefix("X-Vault-Token: "));
     if token != Some(store.token.as_str()) {
         return (403, errors("permission denied"));
     }
