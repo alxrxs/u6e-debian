@@ -342,17 +342,17 @@ async fn api_history(
     req: HeaderMap,
 ) -> Response {
     let admin = actions::is_admin(&req, &access.admin_group);
-    match mac::parse(&m) {
+    match mac::parse_station(&m) {
         Some(m) => json_response(&view::history(&state.read(), &m, admin)),
-        None => error(StatusCode::BAD_REQUEST, "not a MAC"),
+        None => error(StatusCode::BAD_REQUEST, NOT_A_STATION),
     }
 }
 
 /// A client's traffic, its destinations an admin's alone; those shown that
 /// have no name yet are looked up, for the page's next read.
 async fn api_traffic(Ext(web): Ext<Web>, Path(m): Path<String>, req: HeaderMap) -> Response {
-    let Some(m) = mac::parse(&m) else {
-        return error(StatusCode::BAD_REQUEST, "not a MAC");
+    let Some(m) = mac::parse_station(&m) else {
+        return error(StatusCode::BAD_REQUEST, NOT_A_STATION);
     };
     let admin = actions::is_admin(&req, &web.access.admin_group);
     let (view, due) = {
@@ -382,10 +382,9 @@ struct ServicesQuery {
 }
 
 async fn api_services(Ext(state): Ext<Shared>, Query(q): Query<ServicesQuery>) -> Response {
-    let device = match q.device.as_deref().map(mac::parse) {
-        None => None,
-        Some(Some(m)) => Some(m),
-        Some(None) => return error(StatusCode::BAD_REQUEST, "not a MAC"),
+    let device = match asked(q.device.as_deref()) {
+        Ok(m) => m,
+        Err(why) => return error(StatusCode::BAD_REQUEST, why),
     };
     let now = sessions::unix_ms(std::time::SystemTime::now());
     let s = state.read();
@@ -404,10 +403,9 @@ struct RoamingQuery {
 }
 
 async fn api_roaming(Ext(state): Ext<Shared>, Query(q): Query<RoamingQuery>) -> Response {
-    let client = match q.client.as_deref().map(mac::parse) {
-        None => None,
-        Some(Some(m)) => Some(m),
-        Some(None) => return error(StatusCode::BAD_REQUEST, "not a MAC"),
+    let client = match asked(q.client.as_deref()) {
+        Ok(m) => m,
+        Err(why) => return error(StatusCode::BAD_REQUEST, why),
     };
     let now = sessions::unix_ms(std::time::SystemTime::now());
     let s = state.read();
@@ -422,8 +420,8 @@ struct SeeQuery {
 }
 
 async fn api_services_see(Ext(state): Ext<Shared>, Query(q): Query<SeeQuery>) -> Response {
-    let (Some(from), Some(to)) = (mac::parse(&q.from), mac::parse(&q.to)) else {
-        return error(StatusCode::BAD_REQUEST, "not a MAC");
+    let (Some(from), Some(to)) = (mac::parse_station(&q.from), mac::parse_station(&q.to)) else {
+        return error(StatusCode::BAD_REQUEST, NOT_A_STATION);
     };
     let now = sessions::unix_ms(std::time::SystemTime::now());
     json_response(&services::see_view(&state.read().services, from, to, now))
@@ -451,6 +449,15 @@ struct FlowsQuery {
     client: Option<String>,
 }
 
+/// Why a request that names a client by no client's address is refused.
+pub(crate) const NOT_A_STATION: &str = "not a station's MAC";
+
+/// The client a query names, if it names one.
+fn asked(m: Option<&str>) -> Result<Option<[u8; 6]>, &'static str> {
+    m.map(|m| mac::parse_station(m).ok_or(NOT_A_STATION))
+        .transpose()
+}
+
 /// An API error: `{"error": why}`.
 pub(crate) fn error(status: StatusCode, why: &str) -> Response {
     (status, json_response(&json!({ "error": why }))).into_response()
@@ -469,10 +476,9 @@ pub(crate) fn unsent_status(why: Unsent) -> StatusCode {
 }
 
 async fn api_flows(Ext(state): Ext<Shared>, Query(q): Query<FlowsQuery>) -> Response {
-    let client = match q.client.as_deref().map(mac::parse) {
-        None => None,
-        Some(Some(m)) => Some(m),
-        Some(None) => return error(StatusCode::BAD_REQUEST, "not a MAC"),
+    let client = match asked(q.client.as_deref()) {
+        Ok(m) => m,
+        Err(why) => return error(StatusCode::BAD_REQUEST, why),
     };
     let wanted = |ap: &str| q.ap.as_deref().is_none_or(|a| a == ap);
     json_response(&view::flows(&state.read(), wanted, client))

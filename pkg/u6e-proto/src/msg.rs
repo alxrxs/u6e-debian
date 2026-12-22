@@ -946,6 +946,8 @@ impl CommandResult {
     }
 }
 
+/// The most blocks an AP is given: it makes each a request to every BSS.
+pub const BLOCKS_MAX: usize = 1024;
 /// The slowest a limit may be, in kbit/s: five full packets a second.
 pub const RATE_MIN_KBIT: u32 = 64;
 /// The fastest, in kbit/s: below the 2.4 Gbit/s of the shaper's line-rate

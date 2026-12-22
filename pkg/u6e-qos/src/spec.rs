@@ -247,9 +247,7 @@ fn bss_name(s: &str) -> Result<String, String> {
 }
 
 fn station(s: &str) -> Result<[u8; 6], String> {
-    mac::parse(s)
-        .filter(|m| mac::is_station(*m))
-        .ok_or_else(|| format!("{s:?} is no station"))
+    mac::parse_station(s).ok_or_else(|| format!("{s:?} is no station"))
 }
 
 /// A decimal number in `lo..=hi`, digits only.

@@ -49,7 +49,7 @@ use u6e_proto::{mac, text};
 
 use crate::actions::{self, Ctx, Via, Web};
 use crate::fetch;
-use crate::http::{error, json_response};
+use crate::http::{NOT_A_STATION, error, json_response};
 use crate::sessions::unix_ms;
 use crate::state::{Action, Change, Shared, State};
 
@@ -610,8 +610,8 @@ pub async fn change(
         count(&web.state, "refused");
         error(StatusCode::BAD_REQUEST, why)
     };
-    let Some(m) = mac::parse(&m).filter(|m| mac::is_station(*m)) else {
-        return refuse("not a station's MAC");
+    let Some(m) = mac::parse_station(&m) else {
+        return refuse(NOT_A_STATION);
     };
     let a = match ask(&body) {
         Ok(a) => a,

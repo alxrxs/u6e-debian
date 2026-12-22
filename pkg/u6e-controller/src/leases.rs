@@ -74,7 +74,7 @@ fn lease(line: &str) -> Option<Lease> {
     let hostname = get("hostname").and_then(names::clean);
     let device = get("device").map(tidy).filter(|d| !d.is_empty());
     Some(Lease {
-        mac: mac::parse(get("mac")?)?,
+        mac: mac::parse_station(get("mac")?)?,
         ip: get("ip")?.parse().ok()?,
         hostname,
         device,

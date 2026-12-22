@@ -37,7 +37,7 @@ use u6e_proto::PROTOCOL;
 use u6e_proto::config::{self, config_sha256};
 use u6e_proto::frame::{decode_frame, frame_body, write_frame};
 use u6e_proto::msg::{
-    AgentMsg, Band, BeaconMode, BeaconReport, Binding, Bss, ClientFlows, CommandKind,
+    AgentMsg, BLOCKS_MAX, Band, BeaconMode, BeaconReport, Binding, Bss, ClientFlows, CommandKind,
     CommandResult, ConfigApplied, CtlMsg, Event, EventKind, FieldDelta, Flow, Flows, Guard,
     GuardConfig, HeardBss, Hello, MdnsAddr, MdnsDevice, MdnsOffer, MdnsQuery, Measure,
     MeasureReport, Measurement, Mechanism, Radio, RadioApplied, RadioConfig, RateMode, Services,
@@ -2306,6 +2306,33 @@ fn block_resent_on_reconnect() {
     let _a = ap_with_client(&r, KEY_AP1, "ap1", &[MAC]);
     // ap2 dials in for the first time: the same.
     let _b = ap_with_client(&r, KEY_AP2, "ap2", &[MAC]);
+}
+
+/// An AP takes the blocks as one list, and refuses it whole for an address
+/// that is no station's or for one too many: neither is blocked.
+#[test]
+fn a_block_that_would_cost_an_ap_all_of_them_is_refused() {
+    let r = controller(Timing::default());
+    let admin = format!("{SAME_SITE}{ADMIN}");
+    let block = |mac: &str| post(r.c.http, &format!("/api/clients/{mac}/block"), &admin, "");
+    for bad in ["ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00"] {
+        assert_eq!(
+            block(bad),
+            (400, json!({"error": "not a station's MAC"})),
+            "{bad}"
+        );
+    }
+    assert!(r.c.state.read().blocked.is_empty());
+    let many = (0..BLOCKS_MAX as u16).map(|i| {
+        let [hi, lo] = i.to_be_bytes();
+        [2, 0, 0, 1, hi, lo]
+    });
+    r.c.state.write().blocked = many.collect();
+    let (status, body) = block("02:00:00:00:00:01");
+    assert_eq!(status, 409, "{body}");
+    // One blocked already is no more than there were.
+    assert_eq!(block("02:00:00:01:00:00").0, 200);
+    assert_eq!(r.c.state.read().blocked.len(), BLOCKS_MAX);
 }
 
 /// The policy is saved before an AP hears of it, and is what the next

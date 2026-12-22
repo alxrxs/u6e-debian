@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use u6e_proto::log::Failures;
 use u6e_proto::mac;
-use u6e_proto::msg::{Band, Command, CommandKind, CommandResult, Measure, Snapshot};
+use u6e_proto::msg::{BLOCKS_MAX, Band, Command, CommandKind, CommandResult, Measure, Snapshot};
 
 use crate::apply::Radios;
 use crate::events::{self, Happened};
@@ -49,8 +49,6 @@ const BTM_WAIT: Duration = Duration::from_secs(3);
 /// "Deauthenticated because sending STA is leaving": the client may come back.
 const KICK_REASON: u16 = 3;
 const NOT_HERE: &str = "not associated here";
-/// The most blocks a sync may set: each one is a request to every BSS.
-pub const SYNC_MAX: usize = 1024;
 
 /// The blocks the controller gave, held while a BSS's deny ACL is changed so
 /// that no two changes of one interleave.
@@ -143,8 +141,8 @@ impl Commands {
                 done
             }
             CommandKind::SyncBlocks { ref macs } => {
-                if macs.len() > SYNC_MAX {
-                    return Err(format!("more than {SYNC_MAX} blocks"));
+                if macs.len() > BLOCKS_MAX {
+                    return Err(format!("more than {BLOCKS_MAX} blocks"));
                 }
                 let macs: Result<_, _> = macs.iter().map(|&m| station(m)).collect();
                 let blocks = Arc::clone(&self.blocks);
@@ -1388,7 +1386,7 @@ pub mod tests {
     fn a_sync_beyond_the_cap_is_refused_before_any_request() {
         let mut r = Rig::new(ok);
         r.blocks.lock().unwrap().macs.insert(STA);
-        let macs: Vec<[u8; 6]> = (0..=SYNC_MAX as u16)
+        let macs: Vec<[u8; 6]> = (0..=BLOCKS_MAX as u16)
             .map(|i| {
                 let [hi, lo] = i.to_be_bytes();
                 [0x02, 0, 0, 0, hi, lo]

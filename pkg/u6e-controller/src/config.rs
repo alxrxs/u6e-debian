@@ -654,7 +654,7 @@ fn presence_settings(file: PresenceFile) -> Result<presence::Settings, ConfigErr
     }
     let mut devices: Vec<([u8; 6], String)> = Vec::new();
     for d in file.devices {
-        let mac = mac::parse(&d.mac).filter(|m| mac::is_station(*m));
+        let mac = mac::parse_station(&d.mac);
         let mac = mac.ok_or_else(|| bad(format!("devices: {:?} is no station's MAC", d.mac)))?;
         let named = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
         if d.name.is_empty() || d.name.len() > 64 || !d.name.chars().all(named) {

@@ -309,18 +309,21 @@ pub fn load(path: &Path) -> io::Result<Policy> {
     };
     let invalid = |what: String| io::Error::new(ErrorKind::InvalidData, what);
     let file: PolicyFile = serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?;
-    let blocked = file
-        .blocked
-        .iter()
-        .map(|m| mac::parse(m).ok_or_else(|| invalid(format!("blocked: {m:?} is not a MAC"))))
-        .collect::<io::Result<_>>()?;
+    let mut blocked = Blocked::new();
+    for m in &file.blocked {
+        let mac = mac::parse(m).ok_or_else(|| invalid(format!("blocked: {m:?} is not a MAC")))?;
+        // No client has a group address, and an AP takes no list with one.
+        if mac::is_station(mac) {
+            blocked.insert(mac);
+        }
+    }
     let clients = file
         .limits
         .clients
         .into_iter()
         .map(|(m, r)| {
-            let m = mac::parse(&m).filter(|m| mac::is_station(*m));
-            m.map(|m| (m, r))
+            mac::parse_station(&m)
+                .map(|m| (m, r))
                 .ok_or_else(|| invalid("limits.clients: a key is no station's MAC".into()))
         })
         .collect::<io::Result<_>>()?;
@@ -601,6 +604,17 @@ mod tests {
         let refuse = |_: &mut Policy| Err("no".to_owned());
         let refused = store.change(&state, refuse, |_| ()).await.unwrap();
         assert_eq!(refused, Err("no".into()));
+    }
+
+    /// A group address blocks no client, and an AP refuses the whole list for
+    /// it: the others are kept without it.
+    #[test]
+    fn a_block_of_no_station_is_left_out() {
+        let dir = TestDir::new();
+        let path = dir.path().join("policy.json");
+        let text = r#"{"blocked": ["ff:ff:ff:ff:ff:ff", "02:00:00:00:00:01"]}"#;
+        fs::write(&path, text).unwrap();
+        assert_eq!(load(&path).unwrap(), blocked(&[1]));
     }
 
     /// A crash after the new file is written, before it is renamed: the old

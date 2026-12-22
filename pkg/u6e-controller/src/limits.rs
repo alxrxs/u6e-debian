@@ -27,7 +27,7 @@ use u6e_proto::msg::{
 };
 
 use crate::actions::{Ctx, Via, Web, refusal, user};
-use crate::http::error;
+use crate::http::{NOT_A_STATION, error};
 use crate::state::State;
 
 /// An admin's limits.
@@ -196,8 +196,8 @@ pub async fn set_client(
     if let Some(why) = refusal(&req, &web.access, Via::Post, &format!("limit {m}")) {
         return error(StatusCode::FORBIDDEN, why);
     }
-    let Some(m) = mac::parse(&m).filter(|m| mac::is_station(*m)) else {
-        return error(StatusCode::BAD_REQUEST, "not a station's MAC");
+    let Some(m) = mac::parse_station(&m) else {
+        return error(StatusCode::BAD_REQUEST, NOT_A_STATION);
     };
     let Ok(b) = serde_json::from_slice::<RateBody>(&body) else {
         return error(StatusCode::BAD_REQUEST, "not {\"down_kbit\", \"up_kbit\"}");

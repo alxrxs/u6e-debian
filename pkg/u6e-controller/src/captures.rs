@@ -37,7 +37,7 @@ use u6e_proto::msg::{
 use u6e_proto::{mac, text};
 
 use crate::actions::{Via, Web, is_admin, refusal, user};
-use crate::http::{error, json_response, unsent};
+use crate::http::{NOT_A_STATION, error, json_response, unsent};
 use crate::sessions::unix_ms;
 use crate::state::{Action, Shared, State};
 
@@ -395,8 +395,8 @@ pub async fn start(
     if let Some(why) = refusal(&req, &web.access, Via::Post, &format!("capture {m}")) {
         return error(StatusCode::FORBIDDEN, why);
     }
-    let Some(m) = mac::parse(&m).filter(|m| mac::is_station(*m)) else {
-        return error(StatusCode::BAD_REQUEST, "not a station's MAC");
+    let Some(m) = mac::parse_station(&m) else {
+        return error(StatusCode::BAD_REQUEST, NOT_A_STATION);
     };
     let Ok(b) = serde_json::from_slice::<StartBody>(&body) else {
         return error(

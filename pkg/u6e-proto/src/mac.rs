@@ -21,6 +21,11 @@ pub fn is_station(m: [u8; 6]) -> bool {
     m[0] & 1 == 0 && m != [0; 6]
 }
 
+/// The address [`parse`] reads of `s`, when it is a station's.
+pub fn parse_station(s: &str) -> Option<[u8; 6]> {
+    parse(s).filter(|m| is_station(*m))
+}
+
 /// The address as six lowercase pairs of hex digits joined by colons.
 pub fn format(m: [u8; 6]) -> String {
     m.map(|b| format!("{b:02x}")).join(":")
@@ -96,6 +101,19 @@ mod tests {
             "02:00:00:00:00:0١",
         ] {
             assert_eq!(parse(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn a_station_is_no_group_and_not_zero() {
+        assert_eq!(parse_station("02:00:00:ab:00:2f"), Some(MAC));
+        for s in [
+            "ff:ff:ff:ff:ff:ff",
+            "01:00:5e:00:00:01",
+            "00:00:00:00:00:00",
+            "x",
+        ] {
+            assert_eq!(parse_station(s), None, "{s}");
         }
     }
 

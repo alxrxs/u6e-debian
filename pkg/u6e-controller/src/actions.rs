@@ -38,11 +38,11 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use u6e_proto::mac;
-use u6e_proto::msg::CommandKind;
+use u6e_proto::msg::{BLOCKS_MAX, CommandKind};
 
 use crate::agents::Timing;
 use crate::config::Config;
-use crate::http::{error, json_response, unsent_status};
+use crate::http::{NOT_A_STATION, error, json_response, unsent_status};
 use crate::images::image_name;
 use crate::names::Lookups;
 use crate::policy::{Policy, Store};
@@ -214,7 +214,8 @@ pub async fn steer(
     act(&web, &req, "steer", &mac, |mac| {
         let b: SteerBody =
             serde_json::from_slice(&body).map_err(|_| "not {\"target_bssid\", \"force\"}")?;
-        let target_bssid = mac::parse(&b.target_bssid).ok_or("target_bssid is not a MAC")?;
+        let target_bssid =
+            mac::parse_station(&b.target_bssid).ok_or("target_bssid is not a MAC")?;
         Ok(CommandKind::Steer {
             mac,
             target_bssid,
@@ -282,8 +283,8 @@ async fn act(
         return error(StatusCode::FORBIDDEN, why);
     }
     let who = user(req);
-    let Some(mac) = mac::parse(mac) else {
-        return error(StatusCode::BAD_REQUEST, "not a MAC");
+    let Some(mac) = mac::parse_station(mac) else {
+        return error(StatusCode::BAD_REQUEST, NOT_A_STATION);
     };
     let kind = match kind(mac) {
         Ok(k) => k,
@@ -302,11 +303,15 @@ async fn act(
         _ => return ctx.where_it_is(&web.access, kind).await,
     };
     let change = move |p: &mut Policy| {
-        Ok(if blocking {
-            p.blocked.insert(mac)
-        } else {
-            p.blocked.remove(&mac)
-        })
+        if !blocking {
+            return Ok(p.blocked.remove(&mac));
+        }
+        if p.blocked.len() >= BLOCKS_MAX && !p.blocked.contains(&mac) {
+            return Err(format!(
+                "{BLOCKS_MAX} clients are blocked, the most an AP takes"
+            ));
+        }
+        Ok(p.blocked.insert(mac))
     };
     ctx.everywhere(&web.access, move |_| kind, change).await
 }
