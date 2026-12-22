@@ -1,16 +1,14 @@
-//! Wire protocol shared by the access point agent and the controller: the
-//! messages, the delta coding that keeps a 2 s snapshot of 20 clients near
-//! 400 B, the length-prefixed framing both ends speak over their TLS link,
-//! the MAC and hex text they read and write, (feature `digest`) the hash a
-//! Wi-Fi configuration is known by and the controller's signature over it,
-//! and (feature `tls`, which includes `digest`) the post-quantum, key-pinned
-//! TLS configuration of the link. `guard`, `shaper` and `capture` are the
-//! AP's own sockets between the agent and its client guards, its rate-limit
-//! helper and its capture helper; `local`, `bpf`, `cmd`, `ecm`, `netdev`,
-//! `nft` and `packet` are what the AP's root helpers share; `text` cleans what a person reads of
-//! it; `speedtest` is the chunked stream of a speed test's own connection.
-//! Each end opens with the frozen version frame of `version`, so ends of
-//! different protocols tell so before either decodes a message.
+//! The wire protocol of the access point agent and the controller: the
+//! messages (`msg`), the delta coding that keeps a 2 s snapshot of 20 clients
+//! near 400 B (`delta`), the length-prefixed framing (`frame`), the frozen
+//! frame each end opens with, so that ends of different protocols tell so
+//! before either decodes a message (`version`), a speed test's own stream
+//! (`speedtest`), (feature `digest`) a Wi-Fi configuration's hash and
+//! signature (`config`), and (feature `tls`, which includes `digest`) the
+//! post-quantum, key-pinned TLS of the link (`tls`). `guard`, `shaper` and
+//! `capture` are the AP's own sockets between the agent and its root helpers.
+//! The other modules are pieces two or more of the crates share; the README
+//! lists them.
 
 pub mod bpf;
 pub mod capture;
@@ -19,6 +17,7 @@ pub mod cmd;
 pub mod config;
 pub mod delta;
 pub mod ecm;
+pub mod file;
 pub mod frame;
 #[cfg(test)]
 mod golden;

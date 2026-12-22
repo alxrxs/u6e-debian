@@ -15,7 +15,7 @@
 //! one: one not over goes on from its step, and a failed one's time still
 //! raises its alert.
 //!
-//! A save replaces the whole file through `store::replace`: a crash at any
+//! A save replaces the whole file through `u6e_proto::file`: a crash at any
 //! point leaves either the old file or the new one, never a part of either.
 //! [`Store`] makes it one save at a time.
 
@@ -28,11 +28,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, MutexGuard};
-use u6e_proto::mac;
 use u6e_proto::msg::{Rate, check_limits};
+use u6e_proto::{file, mac};
 
 use crate::limits::RateLimits;
-use crate::store;
 
 /// The clients blocked, by MAC.
 pub type Blocked = BTreeSet<[u8; 6]>;
@@ -315,9 +314,9 @@ pub fn load(path: &Path) -> io::Result<Policy> {
     })
 }
 
-/// Replaces the decisions at `path` with `policy` (`store::replace`).
+/// Replaces the decisions at `path` with `policy` (`u6e_proto::file`).
 pub fn save(path: &Path, policy: &Policy) -> io::Result<()> {
-    store::replace(path, &encode(policy)?, 0o644)
+    file::replace(path, &encode(policy)?, 0o644)
 }
 
 /// The file's text for `policy`.
@@ -524,7 +523,7 @@ mod tests {
         let dir = TestDir::new();
         let path = dir.path().join("policy.json");
         save(&path, &blocked(&[1])).unwrap();
-        let temp = store::temp_of(&path);
+        let temp = file::temp_of(&path);
         fs::write(&temp, encode(&blocked(&[1, 2, 3])).unwrap()).unwrap();
         assert_eq!(load(&path).unwrap(), blocked(&[1]));
         save(&path, &blocked(&[4])).unwrap();

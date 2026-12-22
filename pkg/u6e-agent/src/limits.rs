@@ -26,7 +26,6 @@
 //! not enforced by the NSS, and says so.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -38,7 +37,7 @@ use u6e_proto::msg::{
     AgentMsg, CommandResult, Limit, LimitState, LimitStatus, LimitTarget, Rate, Snapshot,
     check_limits,
 };
-use u6e_proto::netdev::{port_of, vlan};
+use u6e_proto::netdev::{self, port_of, vlan, wifi_port};
 use u6e_proto::shaper::{ClientSpec, Netdev, Outcome, Reply, Request, SOCKET, Spec, SsidSpec};
 use u6e_proto::text;
 
@@ -101,28 +100,9 @@ fn state(target: LimitTarget, status: LimitStatus, detail: impl Into<String>) ->
     }
 }
 
-/// The AP's Wi-Fi ports and VLAN netdevs in `net`, by name, with their
-/// indices.
+/// The AP's Wi-Fi ports and VLAN netdevs in `net`.
 fn netdevs(net: &Path) -> Vec<Netdev> {
-    let Ok(dir) = fs::read_dir(net) else {
-        return Vec::new();
-    };
-    let mut out: Vec<Netdev> = dir
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            if !u6e_proto::netdev::wifi_port(&name) && !vlan(&name) {
-                return None;
-            }
-            let index = fs::read_to_string(e.path().join("ifindex")).ok()?;
-            Some(Netdev {
-                name,
-                ifindex: index.trim().parse().ok()?,
-            })
-        })
-        .collect();
-    out.sort();
-    out
+    netdev::list(net, |n| wifi_port(n) || vlan(n))
 }
 
 /// What the helper is to shape for `limits` on the AP `snap` and `devs`
@@ -579,6 +559,7 @@ pub fn unacked(fd: std::os::fd::RawFd) -> io::Result<usize> {
 mod tests {
     use super::*;
     use crate::command::tests::station;
+    use std::fs;
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc::{Receiver, channel};
     use std::thread;

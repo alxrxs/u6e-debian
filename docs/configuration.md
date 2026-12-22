@@ -84,7 +84,7 @@ WIFI_SSIDS=(
 | `VLAN` | The SSID's default VLAN. A `sae` or `owe` client always lands here; RADIUS assigns `ent` and `psk-mab` clients to one of `WIFI_VLANS`. |
 | `options` | Optional, space-separated; each is off unless named. `sae-pk` on a `sae` SSID, `hs20` and `td` on an `ent` SSID, `transition` on an `owe` SSID (see below). Any other option is refused. |
 
-The first SSID on a radio uses the radio's own interface (`wlan5`); each further one gets a BSS of its own (`wlan5-1`, `wlan5-2`, …). An `owe` SSID with `transition` takes two BSSs on 2.4 and 5 GHz.
+The first SSID on a radio uses the radio's own interface (`wlan5`); each further one gets a BSS of its own (`wlan5-1`, `wlan5-2`, …). An `owe` SSID with `transition` takes two BSSs on 2.4 and 5 GHz. A radio carries at most eight.
 
 | Option | Kind | What it does |
 |---|---|---|

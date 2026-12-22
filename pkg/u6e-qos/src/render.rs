@@ -127,18 +127,13 @@ pub fn body(stas: &[Sta]) -> String {
     }
     let bsss: BTreeSet<String> = stas.iter().map(|s| s.bss.clone()).collect();
     let vlans: BTreeSet<String> = stas.iter().map(|s| format!("vlan{}", s.vlan)).collect();
+    let chain = |name, devs: BTreeSet<String>, rules: &str| {
+        nft::chain(name, &devs.into_iter().collect::<Vec<_>>(), PRIORITY, rules)
+    };
     format!(
         "{sets}{}{}",
-        chain("up", &bsss, &up),
-        chain("down", &vlans, &down)
-    )
-}
-
-fn chain(name: &str, devs: &BTreeSet<String>, rules: &str) -> String {
-    let devs: Vec<String> = devs.iter().cloned().collect();
-    format!(
-        "\tchain {name} {{\n\t\ttype filter hook ingress devices = {{ {} }} priority {PRIORITY}; policy accept;\n{rules}\t}}\n",
-        nft::devices(&devs)
+        chain("up", bsss, &up),
+        chain("down", vlans, &down)
     )
 }
 

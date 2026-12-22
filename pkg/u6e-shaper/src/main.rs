@@ -33,6 +33,7 @@ use std::{env, process};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use u6e_proto::file;
 use u6e_proto::frame::{read_frame, write_frame};
 use u6e_proto::local;
 use u6e_proto::shaper::{CONFIRM_SECS, Reply, Request};
@@ -161,9 +162,7 @@ fn load<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
 /// Replaces `path` with `value`, whole or not at all.
 fn store<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let bytes = postcard::to_stdvec(value).map_err(io::Error::other)?;
-    let temp = path.with_extension("new");
-    fs::write(&temp, bytes)?;
-    fs::rename(&temp, path)
+    file::replace(path, &bytes, 0o600)
 }
 
 fn remove(path: &Path) -> io::Result<()> {

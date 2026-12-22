@@ -273,44 +273,21 @@ pub fn ruleset(t: &Tags) -> String {
     if t.clients.is_empty() && t.ssids.is_empty() {
         return nft::replace(TABLE, "");
     }
-    let hook = |devs: &[String]| {
-        format!(
-            "\t\ttype filter hook ingress devices = {{ {} }} priority 0; policy accept;\n",
-            nft::devices(devs)
-        )
-    };
-    let mut s = String::new();
-    if !t.up_devs.is_empty() {
-        s += "\tchain up {\n";
-        s += &hook(&t.up_devs);
-        for (m, _, up) in &t.clients {
-            s += &format!(
-                "\t\tether saddr {} meta priority set {} accept\n",
-                mac::format(*m),
-                classid(*up)
-            );
-        }
-        for (_, up, ports) in &t.ssids {
-            s += &format!(
-                "\t\tiifname {{ {} }} meta priority set {}\n",
-                nft::devices(ports),
-                classid(*up)
-            );
-        }
-        s += "\t}\n";
+    let (mut up, mut down) = (String::new(), String::new());
+    for (m, to, from) in &t.clients {
+        let m = mac::format(*m);
+        let tag = |t| format!("meta priority set {} accept", classid(t));
+        up += &format!("\t\tether saddr {m} {}\n", tag(*from));
+        down += &format!("\t\tether daddr {m} {}\n", tag(*to));
     }
-    if !t.down_devs.is_empty() {
-        s += "\tchain down {\n";
-        s += &hook(&t.down_devs);
-        for (m, down, _) in &t.clients {
-            s += &format!(
-                "\t\tether daddr {} meta priority set {} accept\n",
-                mac::format(*m),
-                classid(*down)
-            );
-        }
-        s += "\t}\n";
+    for (_, tag, ports) in &t.ssids {
+        let ports = nft::devices(ports);
+        up += &format!(
+            "\t\tiifname {{ {ports} }} meta priority set {}\n",
+            classid(*tag)
+        );
     }
+    let s = nft::chain("up", &t.up_devs, 0, &up) + &nft::chain("down", &t.down_devs, 0, &down);
     nft::replace(TABLE, &s)
 }
 

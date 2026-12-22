@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use u6e_proto::msg::{Bss, Flows, Radio, Snapshot, Station, StationAuth, StationCaps, Temp};
+use u6e_proto::netdev::bridge_vlan;
 use u6e_proto::{capture, mac};
 
 use crate::ecm;
@@ -661,7 +662,7 @@ fn temps(sys: &Path, radios: &[Radio]) -> Vec<Temp> {
 fn vlan_of(sys: &Path, ifname: &str) -> u16 {
     fs::read_link(sys.join("class/net").join(ifname).join("master"))
         .ok()
-        .and_then(|m| m.file_name()?.to_str()?.strip_prefix("br")?.parse().ok())
+        .and_then(|m| bridge_vlan(m.file_name()?.to_str()?))
         .unwrap_or(0)
 }
 

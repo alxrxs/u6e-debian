@@ -1,8 +1,8 @@
 # u6e-proto
 
-The wire protocol shared by the access point's agent and the controller, and the local protocols between the agent and its root helpers. It also holds the small pieces the helpers share: the classic BPF assembler, ECM's control files, the access point's interface names, nftables scripting, and strict MAC, hex and text handling.
+The wire protocol shared by the access point's agent and the controller, and the local protocols between the agent and its root helpers. It also holds the small pieces they share: see [Shared modules](#shared-modules).
 
-**Contents:** [Features](#features) · [The link](#the-link) · [Framing](#framing) · [The version frame](#the-version-frame) · [Messages](#messages) · [Delta coding](#delta-coding) · [Configurations and signatures](#configurations-and-signatures) · [Speed test streams](#speed-test-streams) · [Local sockets](#local-sockets) · [Shared helper modules](#shared-helper-modules) · [Changing the protocol](#changing-the-protocol)
+**Contents:** [Features](#features) · [The link](#the-link) · [Framing](#framing) · [The version frame](#the-version-frame) · [Messages](#messages) · [Delta coding](#delta-coding) · [Configurations and signatures](#configurations-and-signatures) · [Speed test streams](#speed-test-streams) · [Local sockets](#local-sockets) · [Shared modules](#shared-modules) · [Changing the protocol](#changing-the-protocol)
 
 ## Features
 
@@ -110,7 +110,7 @@ The agent talks to its root helpers over sockets only its group may open. Both e
 
 The spectrum helper speaks a line-based request and answers with `AgentMsg` frames; see [u6e-spectral](../u6e-spectral/README.md).
 
-## Shared helper modules
+## Shared modules
 
 | Module | What it holds |
 |---|---|
@@ -118,10 +118,11 @@ The spectrum helper speaks a line-based request and answers with `AgentMsg` fram
 | `log` | The log lines of a failure that goes on: one, and another only when it changes or comes back |
 | `bpf` | The classic BPF opcodes the helpers use, an assembler that resolves labels into forward jumps, and an interpreter of that subset for their tests |
 | `packet` | The packet socket the helpers read frames from, with what the kernel says of each beside its bytes and the count of those lost for want of room, and the EtherTypes and IP protocols their programs name |
-| `ecm` | ECM's control files as the helpers write them and the agent reads them, and the mark (`0x75360000`) that keeps a connection off the NSS |
-| `netdev` | The access point's own interface names as the helpers accept them: a BSS (`wlan5-1`), its per-VLAN interface (`wlan5-1.20`) and a client VLAN (`vlan20`). A name that passes is safe in an argument vector and an nftables ruleset as it is. |
+| `ecm` | How the helpers decelerate a client's or an interface's connections, and the marks that keep one off the NSS (`0x75360000`) or have the NSS rewrite its DSCP (`0x75370000`) |
+| `netdev` | The access point's own interfaces, and their names as the helpers accept them: a BSS (`wlan5-1`, at most eight on a radio), its per-VLAN interface (`wlan5-1.20`), a client VLAN (`vlan20`) and its bridge (`br20`). A name that passes is safe in an argument vector and an nftables ruleset as it is. |
 | `cmd` | How the helpers run `tc` and `nft`: from an argument vector, never through a shell, killed after 30 s, with the first line of its complaint as the error |
-| `nft` | nftables as the helpers drive it: a script run by `nft -f -` as one transaction |
+| `nft` | nftables as the helpers drive it: a script run by `nft -f -` as one transaction, the ingress chains of their tables |
+| `file` | A file replaced whole: written beside the old one, synced, renamed over it |
 | `mac` | Strict MAC and hex parsing: exactly the digits asked for, no sign, padding or trailing text, so what parses can go into a command line |
 | `text` | The cleaning of text a person reads |
 

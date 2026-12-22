@@ -28,7 +28,7 @@
 //! bounds; the totals of the [`IDENTITIES_MAX`] identities seen last within
 //! 30 days, and as many client certificates, each by its common name (never
 //! by the User-Name, which the client chooses), with its last expiry. It is all saved in one file (`history_path`, 0600:
-//! it names people), whole through `store::replace`, every
+//! it names people), whole through `u6e_proto::file`, every
 //! [`SAVE_EVERY`] when it changed and when the controller stops; a file that
 //! does not decode is set aside as `<name>.corrupt-<ms>` and the controller
 //! starts without it.
@@ -42,8 +42,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::time::interval;
-use u6e_proto::mac;
 use u6e_proto::msg::{AuthKind, Band, Event, EventKind, Flows, Snapshot, StationAuth};
+use u6e_proto::{file, mac};
 
 use crate::leases::Leases;
 use crate::radius::Line;
@@ -1041,7 +1041,7 @@ pub async fn save(state: &Shared, path: &Path) {
     let path = path.to_owned();
     let written = tokio::task::spawn_blocking(move || {
         let bytes = saved.encode()?;
-        store::replace(&path, &bytes, 0o600)
+        file::replace(&path, &bytes, 0o600)
     })
     .await
     .map_err(|e| e.to_string())
@@ -1854,7 +1854,7 @@ mod tests {
         disassoc(&mut s, "ap1", 0, T0 + 60_000);
         assoc(&mut s, "ap1", 1, T0 + 120_000);
         s.radius(&[line(T0, true, Some(1_900_000_000))]);
-        store::replace(&path, &s.encode().unwrap(), 0o600).unwrap();
+        file::replace(&path, &s.encode().unwrap(), 0o600).unwrap();
         let (back, aside) = Sessions::load(&path).unwrap();
         assert_eq!(aside, None);
         assert_eq!(back.encode().unwrap(), s.encode().unwrap());

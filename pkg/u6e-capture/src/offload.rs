@@ -25,7 +25,7 @@ use u6e_proto::capture::RESTORE;
 use u6e_proto::ecm::{DEFUNCT_BY_MAC, NO_ACCEL_MARK};
 use u6e_proto::msg::CaptureMechanism;
 use u6e_proto::netdev::{vlan, wifi_port};
-use u6e_proto::{mac, nft};
+use u6e_proto::{file, mac, nft};
 
 /// `u6e-pcc`'s files: its target client and its snaplen.
 pub const PCC_TARGET: &str = "/sys/kernel/debug/u6e-pcc/target";
@@ -98,19 +98,10 @@ impl Devs {
 pub fn marks(mac: [u8; 6], devs: &Devs) -> String {
     let m = mac::format(mac);
     let mark = format!("meta mark set {NO_ACCEL_MARK:#x}");
-    let chain = |name: &str, devs: &[String], rules: &[String]| {
-        if devs.is_empty() {
-            return String::new();
-        }
-        let rules: String = rules.iter().map(|r| format!("\t\t{r}\n")).collect();
-        format!(
-            "\tchain {name} {{\n\t\ttype filter hook ingress devices = {{ {} }} priority 0; policy accept;\n{rules}\t}}\n",
-            nft::devices(devs)
-        )
-    };
-    let from = format!("ether saddr {m} {mark}");
-    let to = format!("ether daddr {m} {mark}");
-    let body = chain("up", &devs.ports, &[from, to.clone()]) + &chain("down", &devs.vlans, &[to]);
+    let from = format!("\t\tether saddr {m} {mark}\n");
+    let to = format!("\t\tether daddr {m} {mark}\n");
+    let body =
+        nft::chain("up", &devs.ports, 0, &(from + &to)) + &nft::chain("down", &devs.vlans, 0, &to);
     nft::replace(TABLE, &body)
 }
 
@@ -135,7 +126,7 @@ pub fn take(
     devs: &Devs,
 ) -> Result<(), String> {
     let m = mac::format(mac);
-    let (file, steps): (String, Vec<Step>) = match how {
+    let (before, steps): (String, Vec<Step>) = match how {
         CaptureMechanism::Mirror => {
             let mut file = String::new();
             for p in [PCC_TARGET, PCC_SNAPLEN] {
@@ -162,10 +153,7 @@ pub fn take(
             (format!("{CLIENT} {m}\n"), steps)
         }
     };
-    let restore = paths.at(RESTORE);
-    let temp = restore.with_extension("new");
-    fs::write(&temp, &file)
-        .and_then(|()| fs::rename(&temp, &restore))
+    file::replace(&paths.at(RESTORE), before.as_bytes(), 0o600)
         .map_err(|e| format!("{RESTORE}: {e}"))?;
     for step in steps {
         let done = match step {

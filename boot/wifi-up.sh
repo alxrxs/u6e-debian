@@ -406,6 +406,8 @@ radio_conf() { # <band>
 		subs=$kind
 		[ "$1:$kind" = 6:owe ] || ! has "$opts" transition || subs="open owe"
 		for sub in $subs; do
+			# The firmware's bound (BSS_MAX in pkg/u6e-proto/src/netdev.rs).
+			[ $n -lt 8 ] || { echo "wlan$1: more than 8 BSSs" >&2; exit 1; }
 			iface=$(bss_name "$1" $n) other=
 			case $sub:$subs in
 			"open:open owe") other=$(bss_name "$1" $((n + 1))) ;;

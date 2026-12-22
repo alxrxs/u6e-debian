@@ -18,6 +18,19 @@ pub fn devices(devs: &[String]) -> String {
     quoted.join(", ")
 }
 
+/// The chain `name` of a netdev table, which runs `rules` (whole lines) on
+/// what comes in on `devs`, before the chains of a higher `priority`; none
+/// without a netdev, as nftables takes no such chain.
+pub fn chain(name: &str, devs: &[String], priority: i32, rules: &str) -> String {
+    if devs.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\tchain {name} {{\n\t\ttype filter hook ingress devices = {{ {} }} priority {priority}; policy accept;\n{rules}\t}}\n",
+        devices(devs)
+    )
+}
+
 /// The script that replaces the table `table` (`<family> <name>`) with
 /// `body` (its chains), or removes it when `body` is empty, whether it
 /// existed or not.
@@ -44,8 +57,14 @@ mod tests {
             "table netdev t\ndelete table netdev t\ntable netdev t {\n\tchain c {\n\t}\n}\n"
         );
         assert_eq!(
-            devices(&["wlan5".into(), "wlan6.42".into()]),
-            "\"wlan5\", \"wlan6.42\""
+            chain(
+                "c",
+                &["wlan5".into(), "wlan6.42".into()],
+                -10,
+                "\t\taccept\n"
+            ),
+            "\tchain c {\n\t\ttype filter hook ingress devices = { \"wlan5\", \"wlan6.42\" } priority -10; policy accept;\n\t\taccept\n\t}\n"
         );
+        assert_eq!(chain("c", &[], 0, "\t\taccept\n"), "");
     }
 }

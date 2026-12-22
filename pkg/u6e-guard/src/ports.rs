@@ -10,6 +10,8 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use u6e_proto::netdev::bridge_vlan;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Port {
     pub ifindex: i32,
@@ -31,7 +33,7 @@ pub fn scan(net: &Path) -> io::Result<Vec<Port>> {
             .file_name()
             .and_then(|m| m.to_str())
             .unwrap_or_default();
-        let Some(vlan) = master.strip_prefix("br").and_then(|v| v.parse().ok()) else {
+        let Some(vlan) = bridge_vlan(master) else {
             continue;
         };
         let ifindex = fs::read_to_string(dir.join("ifindex"))

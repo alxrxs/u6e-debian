@@ -595,7 +595,7 @@ fn decelerate<H: Host>(h: &mut H, old: &Tags, new: &Tags) {
         }
     }
     for m in macs {
-        if let Err(e) = h.sysctl(DEFUNCT_BY_MAC, &format!("{}\n", mac::format(m))) {
+        if let Err(e) = h.decelerate(DEFUNCT_BY_MAC, &mac::format(m)) {
             eprintln!("u6e-shaper: {e}");
         }
     }
@@ -603,7 +603,7 @@ fn decelerate<H: Host>(h: &mut H, old: &Tags, new: &Tags) {
     ports.dedup();
     for p in ports {
         // A port that went has no connection left to decelerate.
-        let _ = h.sysctl(DEFUNCT_BY_IFACE, &format!("{p}\n"));
+        let _ = h.decelerate(DEFUNCT_BY_IFACE, p);
     }
 }
 
@@ -746,13 +746,9 @@ pub mod tests {
             Ok(())
         }
 
-        fn sysctl(&mut self, path: &str, value: &str) -> Result<(), String> {
-            assert!(value.ends_with('\n'), "ECM drops the last byte");
-            self.decel.push(format!(
-                "{} {}",
-                path.rsplit('/').next().unwrap(),
-                value.trim()
-            ));
+        fn decelerate(&mut self, file: &str, what: &str) -> Result<(), String> {
+            let file = file.rsplit('/').next().unwrap();
+            self.decel.push(format!("{file} {what}"));
             Ok(())
         }
 

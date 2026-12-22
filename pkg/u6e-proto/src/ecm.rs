@@ -1,13 +1,21 @@
-//! ECM's control files, as the AP's helpers write them and the agent reads
-//! them, and the marks that keep a connection off the NSS or have the NSS
-//! rewrite its DSCP. The deceleration handlers drop a write's last byte, a
-//! newline.
+//! How the AP's helpers steer ECM, which hands connections to the NSS: the
+//! files that decelerate connections, and the marks that keep one off the
+//! NSS or have the NSS rewrite its DSCP.
+
+use std::fs;
 
 /// A write of a MAC decelerates that client's connections, of an
 /// interface's name that interface's: ECM accelerates them again from their
 /// next packets, as it then classifies them.
 pub const DEFUNCT_BY_MAC: &str = "/proc/sys/net/ecm/defunct_by_mac";
 pub const DEFUNCT_BY_IFACE: &str = "/proc/sys/net/ecm/defunct_by_iface";
+
+/// Decelerates the connections of `what`, a MAC or an interface's name, as
+/// `file` ([`DEFUNCT_BY_MAC`], [`DEFUNCT_BY_IFACE`]) takes it.
+pub fn decelerate(file: &str, what: &str) -> Result<(), String> {
+    // The handler drops a write's last byte.
+    fs::write(file, format!("{what}\n")).map_err(|e| format!("{file}: {e}"))
+}
 
 /// A packet whose skb mark is this keeps its connection on the CPU while
 /// its packets carry it (ECM_CLASSIFIER_DSCP_NO_ACCEL_MARK, the image's ECM

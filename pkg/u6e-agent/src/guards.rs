@@ -19,6 +19,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use u6e_proto::file;
 use u6e_proto::frame::{read_frame, write_frame};
 use u6e_proto::guard::{Reply, Request};
 use u6e_proto::log::Failures;
@@ -83,9 +84,8 @@ impl Guards {
     /// Keeps the place reached, written whole or not at all.
     fn keep(&mut self) {
         let Some(started) = self.started else { return };
-        let tmp = self.cursor.with_extension("tmp");
-        let written = fs::write(&tmp, format!("{started} {}\n", self.after))
-            .and_then(|()| fs::rename(&tmp, &self.cursor));
+        let place = format!("{started} {}\n", self.after);
+        let written = file::replace(&self.cursor, place.as_bytes(), 0o600);
         let failure = written
             .err()
             .map(|e| format!("{}: {e}", self.cursor.display()));

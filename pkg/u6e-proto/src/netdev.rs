@@ -1,10 +1,20 @@
-//! The names of the AP's own netdevs, as its helpers accept them: a BSS's
-//! (`wlan5-1`), its per-VLAN netdev's (`wlan5-1.42`) and a client VLAN's
-//! (`vlan42`). A name that passes is safe in an argument vector and in an
-//! nftables ruleset as it is.
+//! The AP's own netdevs, and the names its helpers accept: a BSS's
+//! (`wlan5-1`), its per-VLAN netdev's (`wlan5-1.42`), a client VLAN's
+//! (`vlan42`) and its bridge's (`br42`). A name that passes is safe in an
+//! argument vector and in an nftables ruleset as it is.
 
-/// A BSS's netdev: `wlan24`, `wlan5`, `wlan6`, each with an optional `-1`
-/// to `-7` for the radio's further BSSs.
+use std::fs;
+use std::path::Path;
+
+use crate::shaper::Netdev;
+
+/// The most BSSs a radio carries: its firmware has nine virtual devices at
+/// the 512 MiB memory profile (the image's ath11k patch 0114), one of them
+/// for monitoring.
+pub const BSS_MAX: usize = 8;
+
+/// A BSS's netdev: `wlan24`, `wlan5`, `wlan6`, each with an optional `-<n>`
+/// for the radio's further BSSs, from 1 to below [`BSS_MAX`].
 pub fn vap(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("wlan") else {
         return false;
@@ -14,7 +24,7 @@ pub fn vap(name: &str) -> bool {
         None => (rest, None),
     };
     matches!(band, "24" | "5" | "6")
-        && extra.is_none_or(|e| e.len() == 1 && (b'1'..=b'7').contains(&e.as_bytes()[0]))
+        && extra.is_none_or(|e| (1..BSS_MAX).any(|n| e == n.to_string()))
 }
 
 /// `name` is `vap` itself or one of its per-VLAN netdevs (`<vap>.<vid>`).
@@ -35,6 +45,29 @@ pub fn wifi_port(name: &str) -> bool {
 /// A client VLAN's netdev, `vlan<vid>`.
 pub fn vlan(name: &str) -> bool {
     name.strip_prefix("vlan").is_some_and(vid)
+}
+
+/// The VLAN whose bridge `name` is, `br<vid>`.
+pub fn bridge_vlan(name: &str) -> Option<u16> {
+    let v = name.strip_prefix("br").filter(|v| vid(v))?;
+    v.parse().ok()
+}
+
+/// The netdevs sysfs lists in `net` (`/sys/class/net`) whose names `keep`
+/// takes, by name; none when it cannot be read.
+pub fn list(net: &Path, keep: impl Fn(&str) -> bool) -> Vec<Netdev> {
+    let Ok(dir) = fs::read_dir(net) else {
+        return Vec::new();
+    };
+    let netdev = |e: fs::DirEntry| {
+        let name = e.file_name().into_string().ok().filter(|n| keep(n))?;
+        let index = fs::read_to_string(e.path().join("ifindex")).ok()?;
+        let ifindex = index.trim().parse().ok()?;
+        Some(Netdev { name, ifindex })
+    };
+    let mut out: Vec<Netdev> = dir.flatten().filter_map(netdev).collect();
+    out.sort();
+    out
 }
 
 /// A VLAN id as written in a netdev name: 1 to 4 digits, no leading zero.
@@ -82,6 +115,10 @@ mod tests {
         assert!(vlan("vlan42") && vlan("vlan4094"));
         for bad in ["vlan", "vlan0", "vlan042", "vlan12345", "vlan42;", "br42"] {
             assert!(!vlan(bad), "{bad}");
+        }
+        assert_eq!(bridge_vlan("br42"), Some(42));
+        for bad in ["br", "br0", "br042", "bridge", "vlan42"] {
+            assert_eq!(bridge_vlan(bad), None, "{bad}");
         }
     }
 }

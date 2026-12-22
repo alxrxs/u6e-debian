@@ -11,18 +11,19 @@
 //! nothing secret, are all the agent reads, from [`STATE`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use u6e_proto::config::config_sha256;
+use u6e_proto::file;
 use u6e_proto::frame::zeroize;
 use u6e_proto::local;
 use u6e_proto::mac;
 use u6e_proto::msg::{Band, RadioConfig};
+use u6e_proto::netdev;
 
 use crate::regdomain::Target;
 
@@ -175,6 +176,10 @@ pub fn parse(band: Band, text: &str) -> Result<Conf, String> {
             ("interface", None) if v == own => {}
             ("interface", _) => return Err(at(format!("the interface must be {own}, first"))),
             (_, None) => return Err(at(format!("interface={own} must come first"))),
+            ("bss", Some(_)) if bsss.len() == netdev::BSS_MAX => {
+                let max = netdev::BSS_MAX;
+                return Err(at(format!("a radio carries at most {max} BSSs")));
+            }
             ("bss", Some(_)) => {
                 let want = format!("{own}-{}", bsss.len());
                 if v != want {
@@ -214,9 +219,9 @@ fn allowed(bss: &str, k: &str, v: &str) -> bool {
         "ctrl_interface_group" => v == local::AGENT_GROUP,
         "qos_mgmt_socket" => v == QOS_MGMT_SOCKET,
         "vlan_file" => v == format!("{FILES}{bss}.vlan"),
-        "bridge" | "ft_iface" => v.strip_prefix("br").is_some_and(digits),
+        "bridge" | "ft_iface" => netdev::bridge_vlan(v).is_some(),
         "default_vlanid" => digits(v),
-        "owe_transition_ifname" => v != bss && bss_iface(v),
+        "owe_transition_ifname" => v != bss && netdev::vap(v),
         "bssid" => placeholder(v) || mac::parse(v).is_some(),
         // Names a database hostapd writes, in a form of its own.
         "eap_sim_db" => false,
@@ -227,12 +232,6 @@ fn allowed(bss: &str, k: &str, v: &str) -> bool {
 
 fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// A BSS interface of the AP: a radio's own, or its further BSS `-<n>`.
-fn bss_iface(v: &str) -> bool {
-    let (radio, n) = v.split_once('-').map_or((v, None), |(r, n)| (r, Some(n)));
-    BANDS.iter().any(|&b| iface(b) == radio) && n.is_none_or(digits)
 }
 
 /// u6e-wifi's BSSID placeholders: `@LA<n>@`, `@MB<n>@`.
@@ -456,13 +455,13 @@ pub fn now_ms() -> Option<u64> {
 }
 
 pub fn write_seq(dir: &Path, seq: u64) -> io::Result<()> {
-    replace(dir, SEQ, format!("{seq}\n").as_bytes(), 0o600)
+    file::replace(&dir.join(SEQ), format!("{seq}\n").as_bytes(), 0o600)
 }
 
 /// Publishes `hash` in `state` for the agent to read.
 pub fn write_hash(state: &Path, hash: Option<[u8; 32]>) -> io::Result<()> {
     let text = hash.map_or_else(String::new, |h| mac::hex(&h) + "\n");
-    replace(state, HASH, text.as_bytes(), 0o640)
+    file::replace(&state.join(HASH), text.as_bytes(), 0o640)
 }
 
 /// Publishes the power asked of each radio for the agent to read.
@@ -471,7 +470,7 @@ pub fn write_asked(state: &Path, asked: &[(Band, i8)]) -> io::Result<()> {
         .iter()
         .map(|(b, dbm)| format!("{} {dbm}\n", iface(*b)))
         .collect();
-    replace(state, ASKED, text.as_bytes(), 0o640)
+    file::replace(&state.join(ASKED), text.as_bytes(), 0o640)
 }
 
 /// The powers the helper published; none when it published none.
@@ -490,51 +489,24 @@ pub fn read_hash(state: &Path) -> Option<[u8; 32]> {
     mac::unhex(fs::read_to_string(state.join(HASH)).ok()?.trim())
 }
 
-/// Writes `name` in `dir` whole: beside, synced, renamed over.
-fn replace(dir: &Path, name: &str, data: &[u8], mode: u32) -> io::Result<()> {
-    let new = dir.join(format!(".{name}.new"));
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(&new)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    fs::rename(&new, dir.join(name))
-}
-
 /// A configuration written beside the installed one and synced, waiting to
 /// replace it; dropped uncommitted, it goes.
 pub struct Staged {
-    dir: PathBuf,
-    files: Vec<(PathBuf, PathBuf)>,
+    files: Vec<PathBuf>,
 }
 
 /// Writes each radio's files beside its installed ones, root's alone, and
 /// syncs them; nothing installed changes until [`Staged::commit`].
 pub fn stage(dir: &Path, radios: &[RadioConfig]) -> io::Result<Staged> {
-    let mut staged = Staged {
-        dir: dir.to_owned(),
-        files: Vec::new(),
-    };
+    let mut staged = Staged { files: Vec::new() };
     for r in radios {
         let power = format!("{}\n", r.txpower_dbm);
         for (to, data) in [
             (path(dir, r.radio), r.text.as_bytes()),
             (power_path(dir, r.radio), power.as_bytes()),
         ] {
-            let name = to.file_name().unwrap_or_default().to_string_lossy();
-            let new = dir.join(format!(".{name}.new"));
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&new)?;
-            staged.files.push((new, to));
-            f.write_all(data)?;
-            f.sync_all()?;
+            staged.files.push(to.clone());
+            file::write_new(&to, data, 0o600)?;
         }
     }
     Ok(staged)
@@ -545,18 +517,19 @@ impl Staged {
     /// directory: each file is the old one or the new one, whole, whenever
     /// the AP stops.
     pub fn commit(mut self) -> io::Result<()> {
-        for (new, to) in &self.files {
-            fs::rename(new, to)?;
+        for to in &self.files {
+            fs::rename(file::temp_of(to), to)?;
         }
-        self.files.clear();
-        File::open(&self.dir)?.sync_all()
+        std::mem::take(&mut self.files)
+            .first()
+            .map_or(Ok(()), |f| file::sync_dir(f))
     }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        for (new, _) in &self.files {
-            let _ = fs::remove_file(new);
+        for to in &self.files {
+            let _ = fs::remove_file(file::temp_of(to));
         }
     }
 }
@@ -955,6 +928,17 @@ pub mod tests {
         for n in names {
             assert_eq!(mode(&t.path().join(&n)), 0o600, "{n}");
         }
+    }
+
+    #[test]
+    fn a_radio_carries_no_more_bsss_than_its_firmware_takes() {
+        let conf = |n: usize| {
+            let more: String = (1..n).map(|i| format!("bss=wlan5-{i}\n")).collect();
+            parse(Band::B5, &format!("interface=wlan5\n{more}"))
+        };
+        assert_eq!(conf(8).unwrap().bsss.len(), 8);
+        let e = conf(9).err().unwrap();
+        assert!(e.contains("at most 8 BSSs"), "{e}");
     }
 
     /// The AP losing power (or the helper dying) between the write and the

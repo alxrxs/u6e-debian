@@ -23,7 +23,7 @@
 //! its bytes left to "other"), and [`CONNS`] connections' last counters
 //! (forgotten after [`CONN_IDLE_MS`] unlisted, the oldest first beyond).
 //! Kept in one file (`traffic_path`, 0600: it says where people go online),
-//! written whole beside the old and renamed over it (`store::replace`)
+//! written whole beside the old and renamed over it (`u6e_proto::file`)
 //! every [`SAVE_EVERY`] when it changed and when the controller stops; a
 //! file that does not decode is set aside as `<name>.corrupt-<ms>`.
 
@@ -37,8 +37,8 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::interval;
-use u6e_proto::mac;
 use u6e_proto::msg::{Flows, Snapshot};
+use u6e_proto::{file, mac};
 
 use crate::names::{self, Name};
 use crate::sessions::unix_ms;
@@ -405,7 +405,7 @@ pub async fn save(state: &Shared, path: &Path) {
         s.traffic.encode()
     };
     let path = path.to_owned();
-    let written = tokio::task::spawn_blocking(move || store::replace(&path, &bytes?, 0o600))
+    let written = tokio::task::spawn_blocking(move || file::replace(&path, &bytes?, 0o600))
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r.map_err(|e| e.to_string()));
@@ -882,7 +882,7 @@ mod tests {
             T0 + 60_000,
             named,
         );
-        store::replace(&path, &t.encode().unwrap(), 0o600).unwrap();
+        file::replace(&path, &t.encode().unwrap(), 0o600).unwrap();
         let (back, aside) = Traffic::load(&path).unwrap();
         assert_eq!((back.clients, aside), (t.clients.clone(), None));
         fs::write(&path, b"U6CT\x01\x00garbage").unwrap();

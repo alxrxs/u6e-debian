@@ -18,15 +18,14 @@
 mod render;
 mod spec;
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::time::Duration;
 use std::{env, process};
 
-use u6e_proto::{cmd, ecm, local, mac, nft};
+use u6e_proto::{cmd, ecm, file, local, mac, nft};
 
 use spec::{Request, Sta};
 
@@ -98,8 +97,7 @@ impl Host for System {
     }
 
     fn decelerate(&mut self, m: [u8; 6]) -> Result<(), String> {
-        fs::write(ecm::DEFUNCT_BY_MAC, format!("{}\n", mac::format(m)))
-            .map_err(|e| format!("{}: {e}", ecm::DEFUNCT_BY_MAC))
+        ecm::decelerate(ecm::DEFUNCT_BY_MAC, &mac::format(m))
     }
 }
 
@@ -165,18 +163,8 @@ fn load(path: &Path) -> io::Result<Vec<Sta>> {
 
 /// Writes the state whole, replacing the old one only once it is written.
 fn store(path: &Path, stas: &[Sta]) -> io::Result<()> {
-    let tmp = path.with_extension("new");
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    for s in stas {
-        writeln!(f, "{s}")?;
-    }
-    f.sync_all()?;
-    fs::rename(&tmp, path)
+    let lines: String = stas.iter().map(|s| format!("{s}\n")).collect();
+    file::replace(path, lines.as_bytes(), 0o600)
 }
 
 #[cfg(test)]
