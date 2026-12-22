@@ -39,12 +39,13 @@ for off, cap, kind in ((0x0, 0x20000, 'crash record'), (0x20000, 0x20000, 'crash
         print('\n'.join(log.decode('utf-8', 'replace').splitlines()[-int(sys.argv[2]):]))
     elif kind == 'pmsg':  # u6e-fallback's snapshot leads, the journal tail follows
         print(data.decode('utf-8', 'replace'))
-    else:  # pstore deflates oops dumps (CONFIG_PSTORE_COMPRESS); ramoops prefixes a ====sec.nsec-C line
+    else:  # ramoops prefixes ====sec.nsec-C, or -D for a dump pstore did not deflate
         if data.startswith(b'===='):
-            data = data[data.index(b'\n') + 1:]
-        try:
-            data = zlib.decompress(data, -15)
-        except zlib.error:
-            pass
-        print(data.decode('utf-8', 'replace')[-12000:])
+            head, _, data = data.partition(b'\n')
+            if head.endswith(b'-C'):
+                try:
+                    data = zlib.decompress(data, -15)
+                except zlib.error as e:
+                    print(f'does not inflate ({e}); its bytes as they are:')
+        print(data.decode('utf-8', 'replace'))
 PY
