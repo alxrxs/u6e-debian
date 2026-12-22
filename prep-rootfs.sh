@@ -1098,9 +1098,6 @@ M=$PWD/modstage/lib/modules/$R
 WANT="netconsole qcom_q6v5_mpd qcom_q6v5_wcss_sec qrtr-smd qcrypto st_accel_i2c qrtr qrtr-mhi vxlan macsec bridge 8021q nf_tables nft_ct nft_chain_nat nft_nat nft_masq nft_reject_inet nft_fib_inet nft_log nft_limit nf_conntrack tun wireguard sch_htb sch_tbf sch_fq_codel sch_prio sch_ingress cls_u32 cls_fw cls_matchall cls_flower act_gact act_police act_skbedit act_connmark act_mirred ifb btqcomipc"
 install -d "$M/updates"
 cp nss/out/$R/*.ko "$M/updates/"
-find nss/src/backports -name '*.ko' -print0 | while IFS= read -r -d '' f; do
-	${X}strip --strip-debug -o "$M/updates/$(basename "$f")" "$f"
-done
 depmod -b modstage "$R"
 WANT="$WANT $(ls "$M/updates" | sed 's/\.ko$//')"
 for m in $WANT; do /sbin/modprobe -S "$R" -d modstage --show-depends $m; done | awk '/^insmod/{print $2}' | sort -u > modules.keep
