@@ -271,7 +271,7 @@ fn main() {
         config_helper();
     }
     if env::args().nth(1).as_deref() == Some("--publish-config-hash") {
-        helper::Server::new(None, String::new(), None).publish();
+        helper::publish(Path::new(wificonf::DIR), Path::new(wificonf::STATE));
         return;
     }
     let nss_load = passed::take(collect::NSS_LOAD_NAME);

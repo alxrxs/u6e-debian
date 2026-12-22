@@ -327,7 +327,7 @@ impl Apply {
 
     /// The request checked whole, with the installed configuration's hash
     /// and each radio's step; the error says why it is refused.
-    fn check(&mut self, c: &SignedConfig) -> Result<(Option<[u8; 32]>, Vec<Step>), String> {
+    fn check(&mut self, c: &SignedConfig) -> Result<([u8; 32], Vec<Step>), String> {
         let signer = self
             .signer
             .ok_or("no configuration key in this image: live configuration is off")?;
@@ -408,7 +408,7 @@ impl Apply {
     fn carry_out(
         &mut self,
         c: SignedConfig,
-        installed: Option<[u8; 32]>,
+        installed: [u8; 32],
         steps: Vec<Step>,
         last: Option<&Snapshot>,
         done: &mut ConfigApplied,
@@ -427,7 +427,7 @@ impl Apply {
             _ => None,
         });
         let unchanged = steps.iter().all(|s| s.class == Class::Unchanged);
-        if unchanged && installed == Some(c.sha256) {
+        if unchanged && installed == c.sha256 {
             done.ok = true;
             done.radios = each(Mechanism::Unchanged);
             done.detail = "unchanged".into();

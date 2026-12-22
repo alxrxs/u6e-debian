@@ -26,7 +26,7 @@ use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,9 +42,18 @@ use crate::wificonf::{self, Class};
 
 /// The helper's socket.
 pub const SOCKET: &str = "/run/u6e-wifi-helper/sock";
-/// How long the agent waits for an answer: a restart, then one more to put
-/// the previous configuration back, each up to u6e-wifi's start timeout.
-const ANSWER_WAIT: Duration = Duration::from_secs(600);
+/// How long the radios may take to come up once u6e-wifi started.
+const UP_WAIT: Duration = Duration::from_secs(30);
+/// How long a radio may check its channel for radar (CAC) before it does: ten
+/// minutes on the weather radar channels, a minute elsewhere.
+const CAC_WAIT: Duration = Duration::from_secs(11 * 60);
+/// How long `systemctl` may take to restart u6e-wifi: systemd's own limit on
+/// its stop, and its unit's on its start (prep-rootfs.sh).
+const RESTART_MAX: Duration = Duration::from_secs(90 + 180);
+/// How long the agent waits for an answer: a restart, and one more to put
+/// the previous configuration back. The helper's unit (its RuntimeMaxSec)
+/// gives it longer.
+const ANSWER_WAIT: Duration = RESTART_MAX.saturating_add(CAC_WAIT).saturating_mul(2);
 /// The most power a radio may be set to: no regulatory domain allows more.
 const DBM_MAX: i8 = 36;
 /// Where the configuration an install replaced is kept, in the
@@ -61,7 +70,7 @@ pub enum Request {
     /// the new powers or, with `restart`, restart u6e-wifi with it.
     Install {
         config: SignedConfig,
-        expect: Option<[u8; 32]>,
+        expect: [u8; 32],
         restart: bool,
     },
     /// Put back the configuration the last install replaced.
@@ -75,7 +84,7 @@ pub enum Reply {
     /// The installed configuration's hash, and how each radio of the
     /// proposed one, in order, takes it.
     Classified {
-        installed: Option<[u8; 32]>,
+        installed: [u8; 32],
         radios: Vec<(Band, Class)>,
     },
     Done(String),
@@ -148,9 +157,8 @@ impl Server {
                 .map(String::from)
                 .to_vec(),
             iw: "iw".into(),
-            up_wait: Duration::from_secs(30),
-            // Ten minutes on the weather radar channels, a minute elsewhere.
-            cac_wait: Duration::from_secs(11 * 60),
+            up_wait: UP_WAIT,
+            cac_wait: CAC_WAIT,
             signer,
             ap,
             floor,
@@ -177,7 +185,7 @@ impl Server {
                     .map(|(o, n)| Ok((n.radio, wificonf::class(o, n)?)))
                     .collect::<Result<_, String>>()?;
                 Ok(Reply::Classified {
-                    installed: Some(config_sha256(&old)),
+                    installed: config_sha256(&old),
                     radios,
                 })
             }
@@ -195,28 +203,26 @@ impl Server {
                 self.revert().map(Reply::Done)
             }
             Request::Power { band, dbm } => {
-                let iface = wificonf::iface(band);
-                if !(0..=DBM_MAX).contains(&dbm) {
-                    return Err(format!("{iface}: {dbm} dBm is out of range"));
-                }
+                in_range(band, dbm)?;
                 let _lock = self.lock()?;
-                let mbm = (i32::from(dbm) * 100).to_string();
-                run(&[&self.iw, "dev", iface, "set", "txpower", "fixed", &mbm])?;
+                self.set_power(band, dbm)?;
                 self.publish_power(band, dbm);
-                Ok(Reply::Done(format!("{iface}: {dbm} dBm")))
+                Ok(Reply::Done(format!("{}: {dbm} dBm", wificonf::iface(band))))
             }
         }
     }
 
     /// Whether `c` may be installed at all: signed by the configuration key
-    /// for this AP, newer than the last installed, every radio once, each file one
-    /// that passes.
+    /// for this AP, newer than the last installed, not expired, each file one
+    /// that passes and each power in range. That its radios are the installed
+    /// ones is [`Self::installed`]'s to check.
     fn check(&self, c: &SignedConfig) -> Result<(), String> {
         let signer = self
             .signer
             .ok_or("no configuration key in this image: live configuration is off")?;
         config::verify(&signer, &self.ap, c)?;
-        let last = wificonf::read_seq(&self.dir);
+        let last = wificonf::read_seq(&self.dir)
+            .map_err(|e| format!("the last sequence number installed: {e}"))?;
         if let Some(why) = config::replayed(c.seq, last, "the last installed", self.floor) {
             return Err(why);
         }
@@ -226,9 +232,7 @@ impl Server {
         for r in &c.radios {
             let name = wificonf::iface(r.radio);
             wificonf::parse(r.radio, &r.text).map_err(|e| format!("{name}: {e}"))?;
-            if !(0..=DBM_MAX).contains(&r.txpower_dbm) {
-                return Err(format!("{name}: {} dBm is out of range", r.txpower_dbm));
-            }
+            in_range(r.radio, r.txpower_dbm)?;
         }
         Ok(())
     }
@@ -244,14 +248,9 @@ impl Server {
         Ok(old)
     }
 
-    fn install(
-        &self,
-        c: &SignedConfig,
-        expect: Option<[u8; 32]>,
-        restart: bool,
-    ) -> Result<String, String> {
+    fn install(&self, c: &SignedConfig, expect: [u8; 32], restart: bool) -> Result<String, String> {
         let old = self.installed(c)?;
-        if Some(config_sha256(&old)) != expect {
+        if config_sha256(&old) != expect {
             return Err("the installed configuration changed since it was classified".into());
         }
         let previous = self.dir.join(PREVIOUS);
@@ -267,18 +266,22 @@ impl Server {
             let how = if restart { "restarted" } else { "rendered" };
             return Ok(format!("installed and {how}"));
         };
-        self.put(&old)?;
-        Err(match self.take(&c.radios, &old, restart) {
-            Ok(()) => format!("{why}; the previous configuration is back"),
-            Err(e) => format!("{why}; the previous configuration is back but did not start: {e}"),
+        let back = self.put(&old).map(|()| self.take(&c.radios, &old, restart));
+        Err(match back {
+            Ok(Ok(())) => format!("{why}; the previous configuration is back"),
+            Ok(Err(e)) => {
+                format!("{why}; the previous configuration is back but did not start: {e}")
+            }
+            Err(e) => format!("{why}; the previous configuration is not back: {e}"),
         })
     }
 
     fn revert(&self) -> Result<String, String> {
         let previous = wificonf::read(&self.dir.join(PREVIOUS))
-            .ok()
-            .filter(|p| !p.is_empty())
-            .ok_or("no previous configuration")?;
+            .map_err(|e| format!("the previous configuration: {e}"))?;
+        if previous.is_empty() {
+            return Err("no previous configuration".into());
+        }
         let current =
             wificonf::read(&self.dir).map_err(|e| format!("the installed configuration: {e}"))?;
         self.put(&previous)?;
@@ -295,33 +298,22 @@ impl Server {
         run(&self.render.iter().map(String::as_str).collect::<Vec<_>>())?;
         for (o, n) in old.iter().zip(new) {
             if o.txpower_dbm != n.txpower_dbm {
-                let mbm = (i32::from(n.txpower_dbm) * 100).to_string();
-                let iface = wificonf::iface(n.radio);
-                run(&[&self.iw, "dev", iface, "set", "txpower", "fixed", &mbm])?;
+                self.set_power(n.radio, n.txpower_dbm)?;
             }
         }
         Ok(())
     }
 
+    fn set_power(&self, band: Band, dbm: i8) -> Result<(), String> {
+        let (iface, mbm) = (wificonf::iface(band), (i32::from(dbm) * 100).to_string());
+        run(&[&self.iw, "dev", iface, "set", "txpower", "fixed", &mbm])
+    }
+
     /// Installs `radios` and publishes the hash of what is installed.
     fn put(&self, radios: &[RadioConfig]) -> Result<(), String> {
         let r = wificonf::stage(&self.dir, radios).and_then(wificonf::Staged::commit);
-        self.publish();
+        publish(&self.dir, &self.state);
         r.map_err(|e| format!("installing: {e}"))
-    }
-
-    /// Publishes the hash of the installed configuration for the agent, and
-    /// the power it asks of each radio.
-    pub fn publish(&self) {
-        let hash = wificonf::installed_hash(&self.dir);
-        if let Err(e) = wificonf::write_hash(&self.state, hash) {
-            eprintln!("u6e-agent: config helper: publishing the hash: {e}");
-        }
-        let installed = wificonf::read(&self.dir).unwrap_or_default();
-        let asked: Vec<_> = installed.iter().map(|r| (r.radio, r.txpower_dbm)).collect();
-        if let Err(e) = wificonf::write_asked(&self.state, &asked) {
-            eprintln!("u6e-agent: config helper: publishing the powers: {e}");
-        }
     }
 
     /// Publishes `dbm` as the power now asked of the radio of `band`.
@@ -389,6 +381,33 @@ impl Server {
     }
 }
 
+/// Publishes for the agent what is installed in `dir`: its hash, and the power
+/// it asks of each radio.
+pub fn publish(dir: &Path, state: &Path) {
+    let note = |what, e| eprintln!("u6e-agent: config helper: {what}: {e}");
+    let installed = wificonf::read(dir).unwrap_or_else(|e| {
+        note("the installed configuration", e);
+        Vec::new()
+    });
+    let hash = (!installed.is_empty()).then(|| config_sha256(&installed));
+    if let Err(e) = wificonf::write_hash(state, hash) {
+        note("publishing its hash", e);
+    }
+    let asked: Vec<_> = installed.iter().map(|r| (r.radio, r.txpower_dbm)).collect();
+    if let Err(e) = wificonf::write_asked(state, &asked) {
+        note("publishing its powers", e);
+    }
+}
+
+/// Refuses a transmit power no radio may be set to.
+fn in_range(band: Band, dbm: i8) -> Result<(), String> {
+    if (0..=DBM_MAX).contains(&dbm) {
+        return Ok(());
+    }
+    let iface = wificonf::iface(band);
+    Err(format!("{iface}: {dbm} dBm is out of range"))
+}
+
 /// Runs a command to its end; its failure says what it printed.
 fn run(argv: &[&str]) -> Result<(), String> {
     let (cmd, args) = argv.split_first().ok_or("no command")?;
@@ -414,7 +433,6 @@ pub mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
@@ -559,7 +577,7 @@ pub mod tests {
         }
 
         fn install(&self, c: SignedConfig, restart: bool) -> Result<Reply, String> {
-            let expect = Some(config_sha256(&self.installed()));
+            let expect = config_sha256(&self.installed());
             self.ask(Request::Install {
                 config: c,
                 expect,
@@ -589,7 +607,7 @@ pub mod tests {
         else {
             panic!("no classification");
         };
-        assert_eq!(installed, Some(config_sha256(&fixture())));
+        assert_eq!(installed, config_sha256(&fixture()));
         let classes: Vec<_> = radios
             .iter()
             .map(|(b, c)| (*b, matches!(c, Class::InPlace(_))))
@@ -621,7 +639,7 @@ pub mod tests {
         );
         assert_eq!(r.installed(), new);
         assert_eq!(r.log(), "render\n");
-        assert_eq!(wificonf::read_seq(&r.server.dir), 5);
+        assert_eq!(wificonf::read_seq(&r.server.dir).unwrap(), 5);
         assert_eq!(
             wificonf::read_hash(&r.server.state),
             Some(config_sha256(&new))
@@ -647,7 +665,7 @@ pub mod tests {
     fn a_commanded_power_is_set_and_installs_nothing() {
         let r = Rig::new();
         let before = r.installed();
-        r.server.publish();
+        publish(&r.server.dir, &r.server.state);
         let asked = || wificonf::read_asked(&r.server.state);
         let installed: Vec<_> = before.iter().map(|c| (c.radio, c.txpower_dbm)).collect();
         assert_eq!(asked(), installed);
@@ -739,7 +757,7 @@ pub mod tests {
         );
         assert_eq!(r.installed(), fixture());
         assert_eq!(r.log(), "restart\nrestart\n");
-        assert_eq!(wificonf::read_seq(&r.server.dir), 1);
+        assert_eq!(wificonf::read_seq(&r.server.dir).unwrap(), 1);
         assert_eq!(
             wificonf::read_hash(&r.server.state),
             Some(config_sha256(&fixture()))
@@ -842,7 +860,7 @@ pub mod tests {
         }
         let mut stale = Request::Install {
             config: signed(11, new()),
-            expect: Some([0; 32]),
+            expect: [0; 32],
             restart: false,
         };
         assert_eq!(
@@ -857,7 +875,7 @@ pub mod tests {
             Err("no configuration key in this image: live configuration is off".into())
         );
         assert_eq!((r.installed(), r.log()), before);
-        assert_eq!(wificonf::read_seq(&r.server.dir), 10);
+        assert_eq!(wificonf::read_seq(&r.server.dir).unwrap(), 10);
     }
 
     /// A reboot forgets the last sequence number (it lives in /run), but not
@@ -871,10 +889,10 @@ pub mod tests {
         let why = "replayed: sequence 1000 is not past 1000, this image's build time";
         assert_eq!(r.install(signed(1_000, new()), false), Err(why.into()));
         assert!(r.install(signed(1_001, new()), false).is_ok());
-        assert_eq!(wificonf::read_seq(&r.server.dir), 1_001);
+        assert_eq!(wificonf::read_seq(&r.server.dir).unwrap(), 1_001);
         // The reboot: /run is gone, the image is the same.
         fs::remove_file(r.server.dir.join("seq")).unwrap();
-        assert_eq!(wificonf::read_seq(&r.server.dir), 0);
+        assert_eq!(wificonf::read_seq(&r.server.dir).unwrap(), 0);
         let why = "replayed: sequence 999 is not past 1000, this image's build time";
         assert_eq!(r.install(signed(999, fixture()), false), Err(why.into()));
         assert_eq!(r.installed(), new());
@@ -894,6 +912,42 @@ pub mod tests {
         let why = "the clock is not synchronized, so no configuration applies";
         assert_eq!(r.install(signed(60, new()), false), Err(why.into()));
         assert_eq!(r.installed(), fixture());
+    }
+
+    /// The sequence number is what a replay is judged by: one that cannot be
+    /// read is not none.
+    #[test]
+    fn nothing_is_installed_without_the_last_sequence_number() {
+        let r = Rig::new();
+        r.install(signed(10, fixture()), false).unwrap();
+        fs::write(r.server.dir.join("seq"), "").unwrap();
+        let why = r.install(signed(9, fixture()), false).unwrap_err();
+        assert!(
+            why.starts_with("the last sequence number installed: "),
+            "{why}"
+        );
+    }
+
+    /// When the previous configuration cannot be put back either, both
+    /// failures are told.
+    #[test]
+    fn a_way_back_that_fails_does_not_hide_why() {
+        let mut r = Rig::new();
+        // The render fails, and leaves the directory's new files no room.
+        r.server.render = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "mkdir -p {}/.wlan5.conf.new; echo no address >&2; exit 1",
+                r.server.dir.display()
+            ),
+        ];
+        let new = with5(&edit(WLAN5, "dtim_period=3", "dtim_period=1"), 23);
+        let why = r.install(signed(1, new), false).unwrap_err();
+        assert!(
+            why.contains("no address; the previous configuration is not back"),
+            "{why}"
+        );
     }
 
     /// The agent's end, against a helper on a socket.

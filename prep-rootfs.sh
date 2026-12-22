@@ -565,8 +565,9 @@ ExecStart=/usr/local/sbin/u6e-agent --config-helper $signer
 StandardInput=socket
 StandardOutput=socket
 StandardError=journal
-# A restart and the one putting the previous configuration back.
-RuntimeMaxSec=15min
+# A restart and the one putting the previous configuration back, each with its
+# radar check (ANSWER_WAIT in pkg/u6e-agent/src/helper.rs, and some).
+RuntimeMaxSec=35min
 CapabilityBoundingSet=CAP_NET_ADMIN
 AmbientCapabilities=
 NoNewPrivileges=yes

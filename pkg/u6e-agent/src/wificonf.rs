@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use u6e_proto::config::config_sha256;
 use u6e_proto::file;
 use u6e_proto::frame::zeroize;
 use u6e_proto::local;
@@ -426,21 +425,13 @@ pub fn read(dir: &Path) -> io::Result<Vec<RadioConfig>> {
     Ok(out)
 }
 
-/// The hash of the installed configuration; `None` when there is none or it
-/// cannot be read.
-pub fn installed_hash(dir: &Path) -> Option<[u8; 32]> {
-    read(dir)
-        .ok()
-        .filter(|r| !r.is_empty())
-        .map(|r| config_sha256(&r))
-}
-
 /// The last sequence number installed; 0 before any since boot.
-pub fn read_seq(dir: &Path) -> u64 {
-    fs::read_to_string(dir.join(SEQ))
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
+pub fn read_seq(dir: &Path) -> io::Result<u64> {
+    match fs::read_to_string(dir.join(SEQ)) {
+        Ok(s) => s.trim().parse().map_err(io::Error::other),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    }
 }
 
 /// The time in milliseconds since the Unix epoch, which a signed
@@ -913,13 +904,12 @@ pub mod tests {
 
     /// Every installed file is root's alone: they hold the secrets.
     #[test]
-    fn the_installed_set_is_root_only_read_in_band_order_and_hashed() {
+    fn the_installed_set_is_root_only_and_read_in_band_order() {
         let t = TestDir::new();
-        assert_eq!(installed_hash(t.path()), None);
+        assert_eq!(read(t.path()).unwrap(), []);
         let all = fixture();
         stage(t.path(), &all).unwrap().commit().unwrap();
         assert_eq!(read(t.path()).unwrap(), all);
-        assert_eq!(installed_hash(t.path()), Some(config_sha256(&all)));
         let names: Vec<String> = fs::read_dir(t.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -970,9 +960,9 @@ pub mod tests {
     #[test]
     fn the_sequence_and_the_published_hash_are_kept() {
         let t = TestDir::new();
-        assert_eq!(read_seq(t.path()), 0);
+        assert_eq!(read_seq(t.path()).unwrap(), 0);
         write_seq(t.path(), 41).unwrap();
-        assert_eq!(read_seq(t.path()), 41);
+        assert_eq!(read_seq(t.path()).unwrap(), 41);
         assert_eq!(mode(&t.path().join(SEQ)), 0o600);
         assert_eq!(read_hash(t.path()), None);
         write_hash(t.path(), Some([0xab; 32])).unwrap();

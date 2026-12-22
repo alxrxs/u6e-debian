@@ -199,8 +199,8 @@ Applies run on a thread of their own, because a restart takes most of a minute a
 | User | root, `CapabilityBoundingSet=CAP_NET_ADMIN` (for `ip` and `iw`) |
 | Writes | `/run/u6e-wifi`, `/run/u6e-wifi-helper`, `/run/hostapd-u6e` only |
 | Network | `IPAddressDeny=any`; `AF_UNIX` and `AF_NETLINK` only |
-| Runtime limit | 15 minutes (a restart, and the one putting the previous configuration back) |
-| Agent's wait for an answer | 10 minutes |
+| Runtime limit | 35 minutes |
+| Agent's wait for an answer | 31 minutes: a restart, and the one putting the previous configuration back, each with the longest radar check |
 | Radios up after a restart | 30 s; a radar check may take 11 minutes |
 
 What it does:
