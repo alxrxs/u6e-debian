@@ -1,34 +1,20 @@
-//! The live view of the APs: per AP what it runs, its latest snapshot rebuilt
-//! from key frames and deltas, its clients' latest flows, and its recent
-//! events. All of that is in RAM; an AP sends it all again when it
-//! reconnects. Beside it are the operator's side: the clients blocked (kept
-//! on disk by `policy`), the commands waiting for their results, the actions
-//! taken; what names the clients (`identity`): the DHCP servers' leases
-//! (`leases`), the reverse DNS of the clients' addresses and of the far ends
-//! of the flows a UI watches (`names`); the client guards' mode, given each
-//! AP after its first key frame with the leases they are seeded with (seeded
-//! again whenever the leases change), and each AP's bindings and violations;
-//! the clients' sessions and timelines (`sessions`), fed from all of it and
-//! from RADIUS's verdicts (`radius`), and the roams, sticky clients and
-//! steering they and the agents' snapshots and events say (`roaming`); the
-//! live Wi-Fi
-//! configurations, signed here (`configs`) for the AP whose configured host
-//! name they name and known here by hash only once sent (each AP's last
-//! acknowledged one kept on disk too), the latest one of each AP signed again
-//! when the AP runs another; and the image rollouts with their health gate,
-//! which `rollout` carries out, and the images each AP runs (kept on disk
-//! too). Each pair of snapshots also feeds the radios' hourly history the RF
-//! planner scores (`rf::history`).
+//! The live view of the APs, and what the operators do to them. An AP's part
+//! (what it runs, its latest snapshot rebuilt from key frames and deltas, its
+//! clients' flows, its events) is in RAM alone, and sent again when it
+//! reconnects; what must outlive the controller each subsystem keeps in a
+//! file of its own (`policy`, `sessions`, `traffic`, `configs`).
 //!
-//! The state also sets each AP's tick and flow cadence. While a UI client
-//! watches an AP it reports every 2 s, otherwise at the 15 s scrape interval;
-//! while one watches its flows they come every 10 s (an AP stretches that
-//! for a large connection table, up to the minute), otherwise every minute.
-//! The session follows per-AP channels holding what the watchers want. The
-//! scans of the APs' radios are kept here too, watched as `spectrum` says,
-//! and so are the speed tests (`speedtest`), the listed devices'
-//! presence (`presence`) and RADIUS's MAC authentication mapping
-//! (`macauth`), and the connections over mutual TLS that failed (`mtls`).
+//! The state holds every subsystem's part and hands each message of an AP to
+//! all of them ([`State::apply`]); what each does with it is in its own module.
+//! Its own are the sessions of the APs, the commands waiting for their
+//! results, the actions taken, the configurations on their way (known here by
+//! hash only), and the rollouts' and the holds' part in who may be sent what
+//! (`sendable`), their health gate among them.
+//!
+//! It also sets each AP's tick and flow cadence, by whether a UI client watches
+//! the AP ([`TICK_WATCHED`], [`TICK_IDLE`]) or its flows ([`FLOWS_WATCHED`],
+//! [`FLOWS_IDLE`]; an AP stretches the first for a large connection table).
+//! The session follows per-AP channels holding what the watchers want.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque, btree_map};
 use std::net::IpAddr;
@@ -68,24 +54,27 @@ use crate::room::make_room;
 use crate::services::{self, Services};
 use crate::sessions::Sessions;
 use crate::sleep_proxy;
-use crate::spectrum::{Limits, Scan, Stopped};
-use crate::speedtest::SpeedTests;
+use crate::spectrum::{self, Scan, Stopped};
+use crate::speedtest::{self, SpeedTests};
 use crate::time::{now_ms, unix_ms};
 use crate::traffic::{self, Traffic};
 
-/// Events kept per AP, newest last.
+/// Events kept per AP, newest last: a page's worth of hours on a busy one;
+/// a client's own history is its timeline.
 pub const EVENTS_CAP: usize = 1000;
 /// The radios of an AP whose firmware crashes are counted, by the name it
 /// gives them: it has three, and a driver may name them anew.
 const CRASHED_MAX: usize = 8;
-/// Operator actions kept, newest last.
+/// Operator actions kept, newest last, beside those events.
 pub const ACTIONS_CAP: usize = 1000;
-/// The tick of an AP someone is watching.
+/// The tick, in seconds, of an AP someone is watching: rates that move as they
+/// look, for a few hundred bytes each.
 pub const TICK_WATCHED: u16 = 2;
 /// The tick of an unwatched AP: the scrape interval, which is also the
 /// agent's tick until it is told one.
 pub const TICK_IDLE: u16 = 15;
-/// The flow cadence of an AP whose flows someone is watching.
+/// The flow cadence, in seconds, of an AP whose flows someone is watching:
+/// slower than the tick, as each summary goes through every connection.
 pub const FLOWS_WATCHED: u16 = 10;
 /// The flow cadence otherwise, which is the agent's until it is told one.
 pub const FLOWS_IDLE: u16 = 60;
@@ -111,12 +100,17 @@ const ADDRESSES_KEPT: Duration = Duration::from_secs(3600);
 /// The clients whose addresses are, at most: as many as four APs may list
 /// together. A client past them goes by its lease or its MAC.
 const ADDRESSES_MAX: usize = 4096;
+/// Changes a UI socket may fall behind by: some seconds of a busy site's. It
+/// is then told that it lost some, and sent the whole state's difference.
 const CHANGES_CAP: usize = 256;
-/// Messages queued for a session; a session that far behind is stalled.
+/// Messages queued for a session: more than anything here sends at once, so a
+/// session that far behind is stalled.
 const OUTBOX_CAP: usize = 64;
-/// Rollouts kept, newest last.
+/// Rollouts kept, newest last: the last few of each AP, all in one page and
+/// in the policy file.
 pub const ROLLOUTS_CAP: usize = 20;
-/// Lines of a rollout's log kept, newest last.
+/// Lines of a rollout's log kept, newest last: a staging and its rollback
+/// write some thirty.
 pub const ROLLOUT_LOG_CAP: usize = 400;
 
 /// What changed, for the UI to fetch.
@@ -626,7 +620,7 @@ pub struct State {
     /// How the APs' client guards run.
     pub guards: GuardConfig,
     /// When the scans stop.
-    pub spectrum: Limits,
+    pub spectrum: spectrum::Limits,
     /// Wakes `spectrum::supervise` when a scan's deadline may have moved.
     pub(crate) wake: Arc<Notify>,
     /// What signs the configurations, when they are on.
@@ -698,7 +692,7 @@ impl State {
             addresses: BTreeMap::new(),
             leases: Leases::default(),
             guards: GuardConfig::default(),
-            spectrum: Limits::default(),
+            spectrum: spectrum::Limits::default(),
             wake: Arc::new(Notify::new()),
             signer: None,
             kept: None,
@@ -729,8 +723,128 @@ impl State {
     }
 
     /// The state keeping the client captures in `captures`.
-    pub fn with_captures(self, captures: Captures) -> Self {
-        State { captures, ..self }
+    pub fn with_captures(mut self, captures: Captures) -> Self {
+        self.captures = captures;
+        self
+    }
+
+    /// The state with the site file's per-SSID rate limits.
+    pub fn with_site_limits(mut self, site_limits: BTreeMap<String, Rate>) -> Self {
+        self.site_limits = site_limits;
+        self
+    }
+
+    /// The state telling Home Assistant of the devices `settings` lists.
+    pub fn with_presence(mut self, settings: &presence::Settings) -> Self {
+        self.presence = Some(Presence::new(settings));
+        self
+    }
+
+    /// The state whose admins edit the MAC authentication mapping `settings`
+    /// names.
+    pub fn with_mac_auth(mut self, settings: &macauth::Settings, waits: macauth::Waits) -> Self {
+        self.mac_auth = Some(MacAuth::new(settings, waits));
+        self
+    }
+
+    /// The state whose speed tests take `limits`.
+    pub fn with_speedtests(mut self, limits: speedtest::Limits) -> Self {
+        self.speedtests.limits = limits;
+        self
+    }
+
+    /// The state going on from the sessions and timelines `sessions`.
+    pub fn with_sessions(mut self, sessions: Sessions) -> Self {
+        self.sessions = sessions;
+        self
+    }
+
+    /// The state taking a client below `sticky_dbm` for sticky.
+    pub fn with_sticky(mut self, sticky_dbm: i8) -> Self {
+        self.roaming = Roaming::new(sticky_dbm);
+        self
+    }
+
+    /// The state keeping the clients' traffic as `traffic` holds it.
+    pub fn with_traffic(mut self, traffic: Traffic) -> Self {
+        self.traffic = traffic;
+        self
+    }
+
+    /// The state reading RADIUS's log, its newest verdict the newest its
+    /// history holds.
+    pub fn with_radius(mut self) -> Self {
+        self.radius = Some(radius::Health {
+            newest_ms: self.sessions.radius_newest(),
+            ..radius::Health::default()
+        });
+        self
+    }
+
+    /// The state counting the failures of the endpoints `on` mutual TLS.
+    pub fn with_tls(mut self, on: impl IntoIterator<Item = mtls::Endpoint>) -> Self {
+        self.tls_failures = mtls::Failures::new(on);
+        self
+    }
+
+    /// The state with a saved policy's blocks, acknowledged configurations
+    /// and images run (of the APs still configured) and recent rollouts, the
+    /// gates of those not over going on: every session of this process is
+    /// one the AP came back with.
+    pub fn with_policy(mut self, policy: Policy) -> Self {
+        for (name, config) in policy.configs {
+            if let Some(ap) = self.aps.get_mut(&name) {
+                ap.acked = Some(config);
+            }
+        }
+        self.images = policy.images;
+        self.images.retain(|ap, _| self.aps.contains_key(ap));
+        self.holds = policy.holds;
+        self.holds.retain(|ap, _| self.aps.contains_key(ap));
+        self.blocked = policy.blocked;
+        self.limits = policy.limits;
+        self.rollouts = policy.rollouts.into();
+        self.last_rollout = policy.last_rollout;
+        self
+    }
+
+    /// The state signing configurations with `signer`.
+    pub fn with_signer(mut self, signer: Signer) -> Self {
+        for ap in self.aps.values_mut() {
+            ap.latest = signer.latest(&ap.hostname);
+        }
+        self.signer = Some(signer);
+        self
+    }
+
+    /// The state rolling out the kept images of `index`.
+    pub fn with_rollouts(mut self, index: BTreeMap<String, Vec<String>>) -> Self {
+        self.kept = Some(index);
+        self
+    }
+
+    /// The state with its scans stopped after `spectrum`.
+    pub fn with_spectrum(mut self, spectrum: spectrum::Limits) -> Self {
+        self.spectrum = spectrum;
+        self
+    }
+
+    /// The state reading the leases of the exporters `exporters`.
+    pub fn with_leases(mut self, exporters: &[Server]) -> Self {
+        self.leases = Leases::new(exporters);
+        self
+    }
+
+    /// The state running the APs' client guards as `guards` says.
+    pub fn with_guards(mut self, guards: GuardConfig) -> Self {
+        self.guards = guards;
+        self
+    }
+
+    /// The state keeping `hours` of its radios' history.
+    pub fn with_history(mut self, hours: u64) -> Self {
+        self.history = History::new(hours);
+        self
     }
 
     /// Hands `msg` to the session serving `ap`.
@@ -748,116 +862,6 @@ impl State {
     /// Tells the UI the captures changed.
     pub fn captures_changed(&self) {
         self.notify(Change::Captures);
-    }
-
-    /// The state with the site file's per-SSID rate limits.
-    pub fn with_site_limits(self, site_limits: BTreeMap<String, Rate>) -> Self {
-        State {
-            site_limits,
-            ..self
-        }
-    }
-
-    /// The state telling Home Assistant of the devices `settings` lists.
-    pub fn with_presence(mut self, settings: &presence::Settings) -> Self {
-        self.presence = Some(Presence::new(settings));
-        self
-    }
-
-    /// The state whose admins edit the MAC authentication mapping `settings`
-    /// names.
-    pub fn with_mac_auth(mut self, settings: &macauth::Settings, waits: macauth::Waits) -> Self {
-        self.mac_auth = Some(MacAuth::new(settings, waits));
-        self
-    }
-
-    /// The state whose speed tests take `limits`.
-    pub fn with_speedtests(mut self, limits: crate::speedtest::Limits) -> Self {
-        self.speedtests.limits = limits;
-        self
-    }
-
-    /// The state going on from the sessions and timelines `sessions`.
-    pub fn with_sessions(self, sessions: Sessions) -> Self {
-        State { sessions, ..self }
-    }
-
-    /// The state taking a client below `sticky_dbm` for sticky.
-    pub fn with_sticky(self, sticky_dbm: i8) -> Self {
-        State {
-            roaming: Roaming::new(sticky_dbm),
-            ..self
-        }
-    }
-
-    /// The state keeping the clients' traffic as `traffic` holds it.
-    pub fn with_traffic(self, traffic: Traffic) -> Self {
-        State { traffic, ..self }
-    }
-
-    /// The state reading RADIUS's log, its newest verdict the newest its
-    /// history holds.
-    pub fn with_radius(self) -> Self {
-        let health = radius::Health {
-            newest_ms: self.sessions.radius_newest(),
-            ..radius::Health::default()
-        };
-        State {
-            radius: Some(health),
-            ..self
-        }
-    }
-
-    /// The state counting the failures of the endpoints `on` mutual TLS.
-    pub fn with_tls(self, on: impl IntoIterator<Item = mtls::Endpoint>) -> Self {
-        State {
-            tls_failures: mtls::Failures::new(on),
-            ..self
-        }
-    }
-
-    /// The state with a saved policy's blocks, acknowledged configurations
-    /// and images run (of the APs still configured) and recent rollouts, the
-    /// gates of those not over going on: every session of this process is
-    /// one the AP came back with.
-    pub fn with_policy(mut self, policy: Policy) -> Self {
-        for (name, config) in policy.configs {
-            if let Some(ap) = self.aps.get_mut(&name) {
-                ap.acked = Some(config);
-            }
-        }
-        let mut images = policy.images;
-        images.retain(|ap, _| self.aps.contains_key(ap));
-        let mut holds = policy.holds;
-        holds.retain(|ap, _| self.aps.contains_key(ap));
-        State {
-            blocked: policy.blocked,
-            limits: policy.limits,
-            images,
-            holds,
-            rollouts: policy.rollouts.into(),
-            last_rollout: policy.last_rollout,
-            ..self
-        }
-    }
-
-    /// The state signing configurations with `signer`.
-    pub fn with_signer(mut self, signer: Signer) -> Self {
-        for ap in self.aps.values_mut() {
-            ap.latest = signer.latest(&ap.hostname);
-        }
-        State {
-            signer: Some(signer),
-            ..self
-        }
-    }
-
-    /// The state rolling out the kept images of `index`.
-    pub fn with_rollouts(self, index: BTreeMap<String, Vec<String>>) -> Self {
-        State {
-            kept: Some(index),
-            ..self
-        }
     }
 
     /// What the policy file is to hold now.
@@ -905,29 +909,6 @@ impl State {
     /// Marks the policy as still to be saved, after a save that failed.
     pub(crate) fn mark_dirty(&mut self) {
         self.policy_dirty = true;
-    }
-
-    /// The state with its scans stopped after `spectrum`.
-    pub fn with_spectrum(self, spectrum: Limits) -> Self {
-        State { spectrum, ..self }
-    }
-
-    /// The state keeping `hours` of its radios' history.
-    /// The state reading the leases of the exporters `exporters`.
-    pub fn with_leases(mut self, exporters: &[Server]) -> Self {
-        self.leases = Leases::new(exporters);
-        self
-    }
-
-    /// The state running the APs' client guards as `guards` says.
-    pub fn with_guards(mut self, guards: GuardConfig) -> Self {
-        self.guards = guards;
-        self
-    }
-
-    pub fn with_history(self, hours: u64) -> Self {
-        let history = History::new(hours);
-        State { history, ..self }
     }
 
     /// Every configured AP by name, connected or not.
@@ -2255,13 +2236,12 @@ impl Shared {
     }
 
     /// Counts a watcher of `ap` until the guard is dropped; the first one
-    /// moves the AP to the 2 s tick, the last one to leave moves it back.
+    /// moves the AP to [`TICK_WATCHED`], the last one to leave moves it back.
     pub fn watch(&self, ap: &str) -> Option<WatchGuard> {
         self.watching(ap, false)
     }
 
-    /// Counts a watcher of the flows of `ap` likewise: the first one moves
-    /// the AP to the 10 s flow cadence, the last one back to the minute.
+    /// Counts a watcher of the flows of `ap` likewise, for its flow cadence.
     pub fn watch_flows(&self, ap: &str) -> Option<WatchGuard> {
         self.watching(ap, true)
     }
