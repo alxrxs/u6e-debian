@@ -16,7 +16,11 @@ build() { # <series>
 	. "$s/source"
 	key=$(cat "$s/source" "$s"/patches/*.patch | sha256sum | cut -d' ' -f1)
 	if [ -d "$DIR" ]; then
-		[ "$(cat "$DIR/.git/u6e-series" 2>/dev/null)" != "$key" ] || { echo "$s: $DIR is current"; return; }
+		if [ ! -e "$DIR/.git/u6e-series" ]; then
+			echo "$s: $DIR was not finished: resolve the patch that failed there (git am --continue) and export it, or remove $DIR" >&2
+			return 1
+		fi
+		[ "$(cat "$DIR/.git/u6e-series")" != "$key" ] || { echo "$s: $DIR is current"; return; }
 		if [ -n "$(git -C "$DIR" status --porcelain)" ] ||
 			[ "$(git -C "$DIR" rev-parse HEAD)" != "$(cat "$DIR/.git/u6e-head" 2>/dev/null)" ]; then
 			echo "$s: $DIR has work not exported (./export.sh $s); left alone" >&2
@@ -26,7 +30,7 @@ build() { # <series>
 	fi
 	tarball=dl/${URL##*/}
 	if [ ! -f "$tarball" ]; then
-		curl -fsSL -o "$tarball.part" "$URL"
+		curl -fsSL --connect-timeout 30 --speed-time 60 -o "$tarball.part" "$URL"
 		mv "$tarball.part" "$tarball"
 	fi
 	echo "$SHA256  $tarball" | sha256sum -c --quiet
@@ -36,8 +40,9 @@ build() { # <series>
 	rmdir "$tmp"
 	git -C "$DIR" init -q -b u6e
 	git -C "$DIR" add --all
-	GIT_COMMITTER_DATE=$BASE_DATE git -C "$DIR" commit -q --author="$BASE_AUTHOR" --date="$BASE_DATE" -m "$BASE_SUBJECT"
-	git -C "$DIR" am -q --whitespace=nowarn --committer-date-is-author-date "$PWD/$s"/patches/*.patch
+	# Unsigned, whatever the user's git signs: a signature changes the IDs.
+	GIT_COMMITTER_DATE=$BASE_DATE git -C "$DIR" commit -q --no-gpg-sign --author="$BASE_AUTHOR" --date="$BASE_DATE" -m "$BASE_SUBJECT"
+	git -C "$DIR" am -q --no-gpg-sign --whitespace=nowarn --committer-date-is-author-date "$PWD/$s"/patches/*.patch
 	git -C "$DIR" rev-parse HEAD > "$DIR/.git/u6e-head"
 	echo "$key" > "$DIR/.git/u6e-series"
 	echo "$s: $DIR built, $(git -C "$DIR" rev-list --count HEAD~0 --not "$(git -C "$DIR" rev-list --max-parents=0 HEAD)") patches on $BASE_SUBJECT"

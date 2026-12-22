@@ -35,9 +35,9 @@ Each `source` file names the release's URL and SHA-256, and the identity and dat
 1. It downloads the release into `dl/` (once) and checks its SHA-256.
 2. It unpacks it, commits it as the base with a fixed author, date and committer, and applies the patches with `git am`, each commit dated by its author date.
 3. Identities and dates are fixed, so a series always gives the same commit IDs.
-4. A tree is rebuilt only when its series changed, and never while it holds work not yet exported: `trees.sh` refuses and leaves it alone.
+4. A tree is rebuilt only when its series changed, and never while it holds work not yet exported: `trees.sh` refuses and leaves it alone. A tree whose series did not apply in full (a patch that conflicts with a new release) is left for you to finish with `git am --continue` and export, or to remove.
 
-**`./export.sh kernel|backports`** turns the commits in a tree back into its series: every commit after the base becomes `<series>/patches/NNNN-*.patch` (the old files are replaced, and subjects carry no `[PATCH n/m]` numbering, so a new commit changes only its own file). It refuses while the tree has uncommitted changes.
+**`./export.sh kernel|backports`** turns the commits in a tree back into its series: every commit after the base becomes `<series>/patches/NNNN-*.patch` (the old files are replaced, and subjects carry no `[PATCH n/m]` numbering, so a new commit changes only its own file). It refuses while the tree has uncommitted changes or is in the middle of a `git am` or rebase.
 
 Patches keep their original authors and licences.
 
