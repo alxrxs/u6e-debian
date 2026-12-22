@@ -254,23 +254,25 @@ pub fn held_to(limit: i8, asked: Option<i8>, sends: i8) -> i8 {
 }
 
 /// The limits of a radio of `band` for the controller's planner: its enabled
-/// channels in runs of one limit, in channel order.
+/// channels in runs of one limit, in channel order. A channel it may not use
+/// ends a run, so that none counts within it.
 pub fn power_limits(band: Band, caps: &BandCaps, rules: &[RegRule]) -> Vec<PowerLimit> {
     let mut runs: Vec<PowerLimit> = Vec::new();
-    for c in caps.channels.iter().filter(|c| !c.disabled) {
-        let Some(dbm) = limit_of(c, rules) else {
-            continue;
-        };
+    let mut joined = false;
+    for c in &caps.channels {
+        let limit = limit_of(c, rules).filter(|_| !c.disabled);
         let ch = channel_of(c.freq_mhz);
-        match runs.last_mut() {
-            Some(l) if l.dbm == dbm => l.last = ch,
-            _ => runs.push(PowerLimit {
+        match (limit, runs.last_mut()) {
+            (Some(dbm), Some(l)) if joined && l.dbm == dbm => l.last = ch,
+            (Some(dbm), _) => runs.push(PowerLimit {
                 band,
                 first: ch,
                 last: ch,
                 dbm,
             }),
+            (None, _) => {}
         }
+        joined = limit.is_some();
     }
     runs
 }
@@ -559,7 +561,7 @@ pub mod tests {
     }
 
     /// A self-managed radio is held by its own rules: 23 dBm across 36-48,
-    /// channel 48 too, and the hallway's 36-48 block on 44 at 23 applies.
+    /// channel 48 too, and a 36-48 block on 44 at 23 applies.
     #[test]
     fn a_self_managed_radio_takes_its_own_rules() {
         let mut r = self_managed_kr5();
@@ -579,7 +581,7 @@ pub mod tests {
         );
     }
 
-    /// The hallway's block under the kernel's KR rules: 36-48 at 80 MHz on
+    /// A block under the kernel's KR rules: 36-48 at 80 MHz on
     /// primary 44, where channel 48 allows only 17 dBm. 23 dBm is what
     /// channel 44 allows, and applies.
     #[test]
@@ -607,5 +609,20 @@ pub mod tests {
             limits[..3],
             [run(36, 44, 23), run(48, 48, 17), run(52, 64, 20)]
         );
+    }
+
+    /// A weather radar channel the radio may not use lies in no run, though
+    /// the channels around it have one limit.
+    #[test]
+    fn a_disabled_channel_ends_a_run() {
+        let mut r = self_managed_kr5();
+        for c in &mut r.caps.channels {
+            c.disabled = (5600..=5650).contains(&c.freq_mhz);
+        }
+        let runs: Vec<_> = power_limits(Band::B5, &r.caps, &r.rules)
+            .iter()
+            .map(|l| (l.first, l.last))
+            .collect();
+        assert_eq!(runs, [(36, 116), (132, 165)]);
     }
 }
