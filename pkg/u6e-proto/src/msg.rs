@@ -1378,6 +1378,15 @@ pub fn radio(name: &str) -> Option<&'static str> {
     RADIOS.iter().copied().find(|r| *r == name)
 }
 
+/// Whether the scan of `radio` runs, and why.
+pub fn spectrum_state(radio: &str, running: bool, reason: impl Into<String>) -> AgentMsg {
+    AgentMsg::SpectrumState {
+        radio: radio.to_owned(),
+        running,
+        reason: reason.into(),
+    }
+}
+
 /// The most bytes a [`SpectrumFrame`] takes on the link, its length prefix
 /// included: 256 bins, a byte each, and the rest twice over.
 pub const SPECTRUM_FRAME_MAX: usize = 600;

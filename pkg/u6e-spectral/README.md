@@ -40,7 +40,7 @@ Every other sandbox setting is at its most restrictive (`ProtectSystem=strict`, 
   ```
 
 - **Peak hold.** Each frame period (125 ms) holds every bin at the highest power it saw.
-- **Malformed samples** are skipped and counted, never trusted. One of another type, or malformed, is skipped by the length it states; when that length is beyond any sample, the rest of the read is dropped, since the stream's framing is lost. The buffer never holds more than one read and one sample.
+- **Malformed samples** are skipped and counted, never trusted; the journal says how many when the scan ends. One of another type, or malformed, is skipped by the length it states; when that length is beyond any sample, the rest of the read is dropped, since the stream's framing is lost. The buffer never holds more than one read and one sample.
 
 ## Protocol
 
@@ -60,6 +60,7 @@ Anything else is refused before any debugfs file is touched. The agent opens a c
 | Request line | 32 bytes |
 | Scans per radio | One client at a time |
 | Frame rate | One per radio every 125 ms (8 a second) |
+| Waiting for a client | 16 KiB, about 50 frames; past it its frames are dropped, past twice as much the client is. An answer, or the end of a scan, is never dropped alone |
 | Idle | The service ends 10 s after its last client |
 | `record` | At most 10 s |
 

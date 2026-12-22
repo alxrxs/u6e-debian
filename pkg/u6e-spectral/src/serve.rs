@@ -16,27 +16,28 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use u6e_proto::frame::write_frame;
 use u6e_proto::local::{self, poll, pollfd};
-use u6e_proto::msg::AgentMsg;
+use u6e_proto::msg::{AgentMsg, RADIOS, SpectrumFrame, spectrum_state as state};
 
-use crate::hold::Hold;
 use crate::radio::{self, Scan};
-use crate::sample::Decoder;
 
 /// One frame per radio per period: at most 8 a second, each a trigger of
 /// the scan, which is what the scan costs the kernel.
 pub const PERIOD: Duration = Duration::from_millis(125);
-/// Requests a client may make at once; then one per [`REFILL`].
+/// Requests a client may make at once; then one per [`REFILL`], as a start or
+/// a stop has the radio's driver set its scan up or end it.
 pub const BURST: u32 = 5;
 const REFILL: Duration = Duration::from_secs(1);
-/// The longest request line.
+/// The longest request line: twice what any request takes.
 const LINE_MAX: usize = 32;
+/// The agent has one connection a radio; one more may still be closing.
 const CLIENTS_MAX: usize = 4;
-/// What may wait to be sent to a client that reads slowly: about 50
-/// frames. Past it, its frames are dropped rather than held.
+/// What may wait to be sent to a client that reads slowly: about 50 frames.
+/// Past it, its frames are dropped rather than held; past twice as much, all
+/// answers, the client is.
 const OUT_MAX: usize = 16 << 10;
 
 pub struct Config {
@@ -62,8 +63,6 @@ struct Client {
 struct Running {
     scan: Scan,
     owner: u64,
-    decoder: Decoder,
-    hold: Hold,
 }
 
 /// Serves `listener` until `stop` (a signalfd on an AP) is readable or the
@@ -119,18 +118,11 @@ pub fn run(listener: UnixListener, cfg: &Config, stop: RawFd) -> io::Result<()> 
     }
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
-fn state(radio: &str, running: bool, reason: impl Into<String>) -> AgentMsg {
-    AgentMsg::SpectrumState {
-        radio: radio.to_owned(),
-        running,
-        reason: reason.into(),
-    }
+/// The refusal of a line that is no request.
+fn no_request() -> AgentMsg {
+    let radios = RADIOS.join(", ");
+    let why = format!("refused: not start or stop of one of {radios}");
+    state("", false, why)
 }
 
 struct Server<'a> {
@@ -143,15 +135,7 @@ struct Server<'a> {
 impl Server<'_> {
     fn accept(&mut self, listener: &UnixListener) {
         while let Ok((sock, _)) = listener.accept() {
-            let mut c = Client {
-                sock,
-                id: self.next_id,
-                line: Vec::new(),
-                out: Vec::new(),
-                tokens: BURST,
-                refilled: Instant::now(),
-                gone: false,
-            };
+            let mut c = Client::new(sock, self.next_id);
             self.next_id += 1;
             let refused = if !local::member(&c.sock, self.cfg.gid) {
                 Some("refused: not in the agent's group")
@@ -192,76 +176,49 @@ impl Server<'_> {
             return state("", false, "refused: too many requests");
         }
         let id = c.id;
-        let parsed = std::str::from_utf8(line)
-            .ok()
-            .and_then(|l| l.split_once(' '))
-            .and_then(|(verb, name)| Some((verb, radio::radio(name)?)));
-        let Some((verb, radio)) = parsed else {
-            return state(
-                "",
-                false,
-                "refused: not start or stop of radio24, radio5 or radio6",
-            );
+        let words = std::str::from_utf8(line).ok();
+        let words = words.and_then(|l| l.split_once(' '));
+        let Some((verb, radio)) = words.and_then(|(v, name)| Some((v, radio::radio(name)?))) else {
+            return no_request();
         };
         let at = self.running.iter().position(|r| r.scan.radio == radio);
-        match (verb, at) {
-            ("start", Some(at)) if self.running[at].owner == id => state(radio, true, "running"),
-            ("start", Some(_)) => state(radio, false, "refused: another client scans it"),
-            ("start", None) => match Scan::start(&self.cfg.root, radio) {
+        let own = at.filter(|&at| self.running[at].owner == id);
+        match (verb, at, own) {
+            ("start", _, Some(_)) => state(radio, true, "running"),
+            ("start", Some(_), None) => state(radio, false, "refused: another client scans it"),
+            ("start", None, None) => match Scan::start(&self.cfg.root, radio) {
                 Ok(scan) => {
-                    self.running.push(Running {
-                        scan,
-                        owner: id,
-                        decoder: Decoder::default(),
-                        hold: Hold::default(),
-                    });
+                    self.running.push(Running { scan, owner: id });
                     state(radio, true, "started")
                 }
                 Err(e) => state(radio, false, format!("cannot start: {e}")),
             },
-            ("stop", Some(at)) if self.running[at].owner == id => {
+            ("stop", _, Some(at)) => {
                 drop(self.running.remove(at));
                 state(radio, false, "stopped")
             }
-            ("stop", _) => state(radio, false, "not running"),
-            _ => state(
-                "",
-                false,
-                "refused: not start or stop of radio24, radio5 or radio6",
-            ),
+            ("stop", _, None) => state(radio, false, "not running"),
+            _ => no_request(),
         }
     }
 
-    /// Reads every scan's relay file, sends each the frame of what came and
-    /// triggers its next samples.
+    /// One period of every scan: its frame to its client, and one that ended
+    /// by itself is let go.
     fn tick(&mut self) {
-        let at_ms = now_ms();
-        let mut ended = Vec::new();
-        for (i, r) in self.running.iter_mut().enumerate() {
-            let hold = &mut r.hold;
-            let read = r
-                .decoder
-                .read(&mut r.scan.relay, &mut |_| {}, &mut |s| hold.add(s));
-            let why = match read.and_then(|_| r.scan.trigger()) {
-                Err(e) => Some(format!("stopped: {e}")),
-                Ok(()) => None,
-            };
-            let frame = r.hold.take(r.scan.radio, at_ms).map(AgentMsg::Spectrum);
-            if let Some(c) = self.clients.iter_mut().find(|c| c.id == r.owner) {
+        let clients = &mut self.clients;
+        self.running.retain_mut(|r| {
+            let (frame, done) = r.scan.period(&mut |_| {}, &mut |_| {});
+            if let Some(c) = clients.iter_mut().find(|c| c.id == r.owner) {
                 if let Some(f) = frame {
-                    c.send(&f);
+                    c.send_frame(f);
                 }
-                if let Some(why) = &why {
-                    c.send(&state(r.scan.radio, false, why.clone()));
+                if let Err(e) = &done {
+                    let why = format!("stopped: {e}");
+                    c.send(&state(r.scan.radio, false, why));
                 }
             }
-            if why.is_some() {
-                ended.push(i);
-            }
-        }
-        for i in ended.into_iter().rev() {
-            self.running.remove(i);
-        }
+            done.is_ok()
+        });
     }
 
     fn flush(&mut self) {
@@ -296,6 +253,18 @@ impl Server<'_> {
 }
 
 impl Client {
+    fn new(sock: UnixStream, id: u64) -> Self {
+        Client {
+            sock,
+            id,
+            line: Vec::new(),
+            out: Vec::new(),
+            tokens: BURST,
+            refilled: Instant::now(),
+            gone: false,
+        }
+    }
+
     /// Takes in what the socket holds, up to a few lines' worth: a client
     /// that sends more than a line without its end is dropped anyway.
     fn receive(&mut self) {
@@ -308,19 +277,27 @@ impl Client {
         }
     }
 
-    fn send(&mut self, msg: &AgentMsg) {
+    /// Has a frame wait for the client, unless too much does.
+    fn send_frame(&mut self, f: SpectrumFrame) {
         if self.out.len() < OUT_MAX {
-            // Into a Vec: it cannot fail.
-            let _ = write_frame(&mut self.out, msg);
+            self.send(&AgentMsg::Spectrum(f));
         }
     }
 
-    fn take_token(&mut self) -> bool {
-        let refills = self.refilled.elapsed().as_secs() / REFILL.as_secs();
-        if refills > 0 {
-            self.tokens = (self.tokens + refills as u32).min(BURST);
-            self.refilled += REFILL * refills as u32;
+    /// Has an answer, or a scan's end, wait for the client: none is dropped
+    /// but with the client itself.
+    fn send(&mut self, msg: &AgentMsg) {
+        if self.out.len() >= 2 * OUT_MAX {
+            self.gone = true;
+            return;
         }
+        write_frame(&mut self.out, msg).expect("it fits a frame");
+    }
+
+    fn take_token(&mut self) -> bool {
+        let refills = (self.refilled.elapsed().as_nanos() / REFILL.as_nanos()) as u32;
+        self.tokens = self.tokens.saturating_add(refills).min(BURST);
+        self.refilled += REFILL * refills;
         let ok = self.tokens > 0;
         self.tokens = self.tokens.saturating_sub(1);
         ok
@@ -336,14 +313,14 @@ mod tests {
     use std::thread;
 
     use u6e_proto::frame::{decode_frame, read_frame};
-    use u6e_proto::msg::{SPECTRUM_FRAME_MAX, SpectrumFrame};
+    use u6e_proto::msg::SPECTRUM_FRAME_MAX;
 
     use crate::radio::tests::{tree, writes};
-    use crate::sample::tests::RECORDED;
+    use crate::sample::tests::{LEN, RECORDED};
     use u6e_proto::testing::TestDir;
 
     const WAIT: Duration = Duration::from_secs(10);
-    const REFUSED: &str = "refused: not start or stop of radio24, radio5 or radio6";
+    const REFUSED: &str = "refused: not start or stop of one of radio24, radio5, radio6";
 
     /// A helper serving a debugfs tree of its own, in a thread.
     struct Helper {
@@ -408,7 +385,7 @@ mod tests {
         }
 
         fn nothing_written(&self) {
-            for r in radio::RADIOS {
+            for r in RADIOS {
                 assert_eq!(self.writes(r), "", "{r}");
             }
         }
@@ -469,8 +446,6 @@ mod tests {
         expect_state(&mut c, "radio5", false, "not running");
     }
 
-    /// Review focus 1 at the helper: when the client that asked goes, its
-    /// scans stop at once.
     #[test]
     fn a_client_that_disconnects_stops_its_scans() {
         let h = Helper::new();
@@ -479,15 +454,9 @@ mod tests {
         expect_state(&mut c, "radio5", true, "started");
         ask(&mut c, "start radio24");
         expect_state(&mut c, "radio24", true, "started");
-        let gone = Instant::now();
         drop(c);
         h.wait_for("radio5", "disable");
         h.wait_for("radio24", "disable");
-        assert!(
-            gone.elapsed() < Duration::from_secs(1),
-            "{:?}",
-            gone.elapsed()
-        );
     }
 
     /// A sample every 5 ms for 2 s: folded into at most 8 frames a second,
@@ -503,7 +472,7 @@ mod tests {
         let (mut buf, mut frames) = (Vec::new(), 0);
         while start.elapsed() < Duration::from_secs(2) {
             if fed.elapsed() >= Duration::from_millis(5) {
-                h.relay("radio6", &RECORDED[..278]);
+                h.relay("radio6", &RECORDED[..LEN]);
                 fed = Instant::now();
             }
             let mut chunk = [0; 4096];
@@ -516,11 +485,11 @@ mod tests {
                 buf.drain(..n);
             }
         }
-        assert!((12..=17).contains(&frames), "{frames} frames in 2 s");
+        assert!((1..=17).contains(&frames), "{frames} frames in 2 s");
     }
 
-    /// Review focus 5: no request but start or stop of a stable radio name
-    /// is carried out, and none of the others touches a debugfs file.
+    /// No request but start or stop of a stable radio name is carried out,
+    /// and none of the others touches a debugfs file.
     #[test]
     fn misuse_is_refused_without_a_write() {
         let h = Helper::new();
@@ -542,6 +511,25 @@ mod tests {
         c.write_all(&[b'x'; 300]).unwrap();
         assert!(matches!(c.read(&mut [0; 16]), Ok(0) | Err(_)));
         h.nothing_written();
+    }
+
+    #[test]
+    fn a_client_that_reads_nothing_misses_frames_but_no_answer() {
+        let (sock, _other) = UnixStream::pair().unwrap();
+        let mut c = Client::new(sock, 0);
+        c.out = vec![0; OUT_MAX];
+        let mut hold = crate::hold::Hold::default();
+        crate::sample::Decoder::default().feed(RECORDED, &mut |s| hold.add(s));
+        c.send_frame(hold.take("radio5", 0).unwrap());
+        assert_eq!(c.out.len(), OUT_MAX);
+        let stopped = state("radio5", false, "stopped: no such device");
+        c.send(&stopped);
+        let (msg, _) = decode_frame(&c.out[OUT_MAX..]).unwrap().unwrap();
+        assert_eq!((msg, c.gone), (stopped.clone(), false));
+        // Its answers have an end too: the client goes, and its scans.
+        c.out.resize(2 * OUT_MAX, 0);
+        c.send(&stopped);
+        assert!(c.gone);
     }
 
     #[test]

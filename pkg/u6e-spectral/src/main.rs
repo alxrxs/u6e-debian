@@ -23,15 +23,17 @@ mod serve;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use std::{env, process};
 
 use u6e_proto::frame::write_frame;
 use u6e_proto::local::{self, cpu, readable};
-use u6e_proto::msg::AgentMsg;
+use u6e_proto::msg::{AgentMsg, RADIOS};
 
-/// The longest `record`.
+/// The longest `record`: a fixture needs no more, and a forgotten one ends.
 const RECORD_MAX: Duration = Duration::from_secs(10);
+/// How long the helper stays without a client: a scan of another radio, or
+/// the same one again, follows within it.
 const IDLE: Duration = Duration::from_secs(10);
 
 fn main() {
@@ -55,7 +57,11 @@ fn main() {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: u6e-spectral serve | record <radio24|radio5|radio6> <1-10 s> | disable-all");
+    eprintln!(
+        "usage: u6e-spectral serve | record <{}> <1-{} s> | disable-all",
+        RADIOS.join("|"),
+        RECORD_MAX.as_secs()
+    );
     process::exit(2);
 }
 
@@ -75,42 +81,34 @@ fn record(radio: &'static str, secs: Duration) -> io::Result<()> {
     let root = Path::new(radio::DEBUGFS);
     let mut scan = radio::Scan::start(root, radio)?;
     let (used, start) = (cpu(), Instant::now());
-    let (mut decoder, mut hold) = (sample::Decoder::default(), hold::Hold::default());
     let mut out = io::stdout().lock();
     let (mut raw, mut frames, mut frame_max) = (0usize, 0u32, 0usize);
     let mut seen = Seen::default();
     let mut last = None;
+    let mut put = |b: &[u8]| {
+        raw += b.len();
+        // A closed stdout ends nothing but the fixture.
+        let _ = out.write_all(b);
+    };
     while start.elapsed() < secs && !readable(&stop, serve::PERIOD) {
-        let mut put = |b: &[u8]| {
-            raw += b.len();
-            // A closed stdout ends nothing but the fixture.
-            let _ = out.write_all(b);
-        };
-        decoder.read(&mut scan.relay, &mut put, &mut |s| {
-            seen.add(s);
-            hold.add(s);
-        })?;
-        let at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        if let Some(f) = hold.take(radio, at_ms) {
+        let (frame, done) = scan.period(&mut put, &mut |s| seen.add(s));
+        if let Some(f) = frame {
             let mut buf = Vec::new();
             write_frame(&mut buf, &AgentMsg::Spectrum(f.clone()))?;
             frames += 1;
             frame_max = frame_max.max(buf.len());
             last = Some(f);
         }
-        scan.trigger()?;
+        done?;
     }
     let (used, wall) = (cpu() - used, start.elapsed());
+    scan.decoder.finish();
+    let (samples, skipped) = (scan.decoder.samples, scan.decoder.skipped);
     drop(scan);
-    decoder.finish();
     eprintln!(
-        "{radio}: {:.1} s, {} samples ({raw} B), skipped {:?}, {frames} frames (largest {frame_max} B framed); \
+        "{radio}: {:.1} s, {samples} samples ({raw} B), skipped {skipped:?}, {frames} frames (largest {frame_max} B framed); \
          {:.1} ms CPU ({:.2} % of a core); spectral_scan_ctl now reads {:?}",
         wall.as_secs_f64(),
-        decoder.samples,
-        decoder.skipped,
         used.as_secs_f64() * 1e3,
         100.0 * used.as_secs_f64() / wall.as_secs_f64(),
         radio::mode(&root.join(radio).join("ath11k"))?,
@@ -139,7 +137,7 @@ struct Seen {
     widths: Vec<u16>,
     freq1: Vec<u16>,
     bins: Vec<usize>,
-    rssi: Option<(i16, i16)>,
+    rssi: Option<(i32, i32)>,
     noise: Option<(i32, i32)>,
     max_exp: u8,
 }
@@ -154,9 +152,8 @@ impl Seen {
         put(&mut self.widths, s.width_mhz);
         put(&mut self.freq1, s.freq1);
         put(&mut self.bins, s.bins.len());
-        let span = |r: Option<(i32, i32)>, x: i32| r.map_or((x, x), |(a, b)| (a.min(x), b.max(x)));
-        let rssi = span(self.rssi.map(|(a, b)| (a.into(), b.into())), s.rssi.into());
-        self.rssi = Some((rssi.0 as i16, rssi.1 as i16));
+        let span = |r: Option<(i32, i32)>, x: i32| r.map_or((x, x), |(a, b)| (x.min(a), x.max(b)));
+        self.rssi = Some(span(self.rssi, s.rssi.into()));
         self.noise = Some(span(self.noise, s.noise));
         self.max_exp = self.max_exp.max(s.max_exp);
     }

@@ -15,6 +15,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use u6e_proto::msg::SpectrumFrame;
+
+use crate::hold::Hold;
+use crate::sample::{Decoder, READ_CAP, Sample, Skipped};
 
 /// The stable names are the only radios; a request naming anything else (a
 /// path among them) is no request.
@@ -28,12 +34,17 @@ pub const DEBUGFS: &str = "/sys/kernel/debug/ieee80211";
 pub const FFT_BINS: u32 = 512;
 /// Samples per trigger, one trigger per frame: 64 samples a second.
 pub const COUNT: u32 = 8;
+/// Reads of what a relay file holds from an earlier scan: 4 MiB, far more
+/// than its buffers do.
+const DRAIN_MAX: usize = 64;
 
 /// A radio whose scan runs: disabled when dropped.
 pub struct Scan {
     pub radio: &'static str,
     ctl: File,
-    pub relay: File,
+    relay: File,
+    pub decoder: Decoder,
+    hold: Hold,
 }
 
 impl Scan {
@@ -50,15 +61,42 @@ impl Scan {
         let ctl = open(&dir, "spectral_scan_ctl")?;
         write(&mut open(&dir, "spectral_bins")?, &FFT_BINS.to_string())?;
         write(&mut open(&dir, "spectral_count")?, &COUNT.to_string())?;
-        let mut scan = Scan { radio, ctl, relay };
+        let mut scan = Scan {
+            radio,
+            ctl,
+            relay,
+            decoder: Decoder::default(),
+            hold: Hold::default(),
+        };
         write(&mut scan.ctl, "manual")?;
         scan.trigger()?;
         Ok(scan)
     }
 
+    /// One period of the scan: the frame of what the radio wrote since the
+    /// last, if it wrote anything, and its next samples triggered. The bytes
+    /// read go to `raw` too, and each sample to `each`, for a recording. A
+    /// scan that failed still gives the frame of what came before.
+    pub fn period(
+        &mut self,
+        raw: &mut impl FnMut(&[u8]),
+        each: &mut impl FnMut(&Sample),
+    ) -> (Option<SpectrumFrame>, io::Result<()>) {
+        let hold = &mut self.hold;
+        let read = self.decoder.read(&mut self.relay, raw, &mut |s| {
+            hold.add(s);
+            each(s);
+        });
+        let done = read.and_then(|_| self.trigger());
+        let at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        (self.hold.take(self.radio, at_ms), done)
+    }
+
     /// The next [`COUNT`] samples. The driver refuses it once it has stopped
     /// the scan itself (it does when the radio's interface goes down).
-    pub fn trigger(&mut self) -> io::Result<()> {
+    fn trigger(&mut self) -> io::Result<()> {
         write(&mut self.ctl, "trigger")
     }
 }
@@ -67,6 +105,16 @@ impl Drop for Scan {
     fn drop(&mut self) {
         if let Err(e) = write(&mut self.ctl, "disable") {
             eprintln!("u6e-spectral: {}: disable: {e}", self.radio);
+        }
+        // The frames do not say what they lack.
+        let Decoder {
+            samples, skipped, ..
+        } = &self.decoder;
+        if *skipped != Skipped::default() {
+            eprintln!(
+                "u6e-spectral: {}: {samples} samples, and skipped {skipped:?}",
+                self.radio
+            );
         }
     }
 }
@@ -117,8 +165,8 @@ fn write(f: &mut File, value: &str) -> io::Result<()> {
 /// Reads away what the relay file holds; it ends, as a disabled scan writes
 /// nothing more.
 fn drain(relay: &mut File) -> io::Result<()> {
-    let mut buf = vec![0; 64 << 10];
-    for _ in 0..64 {
+    let mut buf = vec![0; READ_CAP];
+    for _ in 0..DRAIN_MAX {
         match relay.read(&mut buf) {
             Ok(0) => return Ok(()),
             Ok(_) => {}
@@ -126,7 +174,7 @@ fn drain(relay: &mut File) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Err(io::Error::other("its relay file does not end"))
 }
 
 #[cfg(test)]

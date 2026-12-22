@@ -353,7 +353,7 @@ pub mod tests {
     }
 
     /// Each recorded sample is 278 B.
-    const LEN: usize = 278;
+    pub const LEN: usize = 278;
 
     /// Decodes `bytes` and then the recording whole: the good samples, every
     /// one 80 MHz of 256 bins, and what was skipped.

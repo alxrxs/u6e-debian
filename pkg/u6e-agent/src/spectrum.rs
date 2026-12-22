@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use u6e_proto::frame::{decode_frame, write_frame};
 use u6e_proto::local::connect;
-use u6e_proto::msg::{AgentMsg, SPECTRUM_FRAME_MAX, radio};
+use u6e_proto::msg::{AgentMsg, SPECTRUM_FRAME_MAX, radio, spectrum_state as state};
 
 /// The helper's socket.
 pub const SOCKET: &str = "/run/u6e-spectral/sock";
@@ -55,14 +55,6 @@ struct Scan {
 fn ended(msgs: &[AgentMsg]) -> bool {
     msgs.iter()
         .any(|m| matches!(m, AgentMsg::SpectrumState { running: false, .. }))
-}
-
-fn state(radio: &str, running: bool, reason: impl Into<String>) -> AgentMsg {
-    AgentMsg::SpectrumState {
-        radio: radio.to_owned(),
-        running,
-        reason: reason.into(),
-    }
 }
 
 impl Spectrum {
