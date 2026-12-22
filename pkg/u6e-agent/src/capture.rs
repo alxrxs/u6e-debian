@@ -17,18 +17,19 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use u6e_proto::capture::SOCKET;
 use u6e_proto::frame::{decode_frame, write_frame};
 use u6e_proto::local::connect;
 use u6e_proto::msg::{AgentMsg, CHUNK_MAX, CaptureRequest, CaptureState};
 
 /// How long the helper may take to accept a capture: systemd starts it.
 const WAIT: Duration = Duration::from_secs(2);
-/// The chunks the controller may leave unacknowledged.
+/// The chunks the controller may leave unacknowledged: at 320 KiB on the way,
+/// the link's other messages are not long behind them.
 pub const CREDIT: usize = 4;
-/// Beyond the capture's own time: the helper's end and its last frames.
+/// Beyond the capture's own time: the helper gives the flows back to the NSS
+/// and sends its last frames.
 const MARGIN: Duration = Duration::from_secs(30);
-/// What may wait of a frame not yet whole: a chunk's frame.
+/// What may wait of a frame not yet whole: a chunk's, with its header.
 const INBUF_MAX: usize = CHUNK_MAX + 1024;
 
 struct Capture {
@@ -48,22 +49,18 @@ pub struct Captures {
     cur: Option<Capture>,
 }
 
-fn ended(id: u64, reason: &str) -> AgentMsg {
+/// The end of a capture the helper did not tell the end of, or that never
+/// began: `bytes` is what the agent forwarded.
+fn ended(id: u64, bytes: u64, reason: String) -> AgentMsg {
     AgentMsg::Capture(CaptureState {
         id,
         running: false,
         mechanism: None,
-        bytes: 0,
+        bytes,
         packets: 0,
         dropped: 0,
-        reason: reason.into(),
+        reason,
     })
-}
-
-impl Default for Captures {
-    fn default() -> Self {
-        Captures::new(Path::new(SOCKET))
-    }
 }
 
 impl Captures {
@@ -78,10 +75,11 @@ impl Captures {
     /// (a request out of bounds, a capture running, no helper) is returned.
     pub fn start(&mut self, req: CaptureRequest) -> Option<AgentMsg> {
         if let Err(why) = req.check() {
-            return Some(ended(req.id, &format!("refused: {why}")));
+            return Some(ended(req.id, 0, format!("refused: {why}")));
         }
         if self.cur.is_some() {
-            return Some(ended(req.id, "refused: a capture runs on this AP"));
+            let why = "refused: a capture runs on this AP";
+            return Some(ended(req.id, 0, why.into()));
         }
         let ask = || {
             let mut sock = connect(&self.socket, WAIT)?;
@@ -103,7 +101,7 @@ impl Captures {
                 });
                 None
             }
-            Err(e) => Some(ended(req.id, &format!("refused: no capture helper: {e}"))),
+            Err(e) => Some(ended(req.id, 0, format!("refused: no capture helper: {e}"))),
         }
     }
 
@@ -147,7 +145,9 @@ impl Captures {
         if let Some(why) = end {
             if let Some(why) = why {
                 eprintln!("u6e-agent: capture {}: {why}", c.id);
-                let _ = write_frame(out, &ended(c.id, &why));
+                // Only the helper counts them.
+                let why = format!("{why}; its packets were not counted");
+                let _ = write_frame(out, &ended(c.id, c.bytes, why));
             }
             self.cur = None;
         }
@@ -376,7 +376,7 @@ pub mod tests {
         );
 
         // A chunk past its bound, a frame past any chunk's.
-        for (len, why) in [(CHUNK_MAX + 1, "out of place"), (600_000, "too large")] {
+        for (len, why) in [(CHUNK_MAX + 1, "out of place"), (INBUF_MAX, "too large")] {
             let t = TestDir::new();
             let (sock, _rx) = helper(&t, vec![chunk(1, 0, len)], vec![]);
             let mut c = Captures::new(&sock);
@@ -389,23 +389,22 @@ pub mod tests {
         }
         // Past the capture's size.
         let t = TestDir::new();
-        let (sock, _rx) = helper(
-            &t,
-            (0..13).map(|s| chunk(1, s, CHUNK_MAX)).collect(),
-            vec![],
-        );
+        let fit = u64::from(request(1).max_bytes) / CHUNK_MAX as u64;
+        let chunks = (0..=fit).map(|s| chunk(1, s, CHUNK_MAX)).collect();
+        let (sock, _rx) = helper(&t, chunks, vec![]);
         let mut c = Captures::new(&sock);
         c.start(request(1));
         let mut got = Vec::new();
-        for s in 0..13 {
+        for s in 0..=fit {
             got.extend(read_n(&mut c, 1));
             c.ack(1, s);
         }
-        assert_eq!(got.len(), 13, "twelve chunks and the end");
-        assert!(
-            matches!(got.last(), Some(AgentMsg::Capture(s)) if s.reason.contains("out of place")),
-            "{got:?}"
-        );
+        assert_eq!(got.len() as u64, fit + 1, "the chunks that fit and the end");
+        let Some(AgentMsg::Capture(s)) = got.last() else {
+            panic!("{got:?}")
+        };
+        assert!(s.reason.contains("out of place"), "{s:?}");
+        assert_eq!(s.bytes, fit * CHUNK_MAX as u64, "what was forwarded");
     }
 
     #[test]
