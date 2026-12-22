@@ -49,7 +49,7 @@ use crate::captures::{self, Captures};
 use crate::configs::Signer;
 use crate::fetch::Server;
 use crate::identity::Identity;
-use crate::leases::{Lease, Leases};
+use crate::leases::{self, Leases};
 use crate::limits::{self, RateLimits};
 use crate::macauth::{self, MacAuth};
 use crate::measure::{self, Measurements};
@@ -73,6 +73,9 @@ use crate::traffic::{self, Traffic};
 
 /// Events kept per AP, newest last.
 pub const EVENTS_CAP: usize = 1000;
+/// The radios of an AP whose firmware crashes are counted, by the name it
+/// gives them: it has three, and a driver may name them anew.
+const CRASHED_MAX: usize = 8;
 /// Operator actions kept, newest last.
 pub const ACTIONS_CAP: usize = 1000;
 /// The tick of an AP someone is watching.
@@ -332,7 +335,7 @@ pub struct Ap {
     pub violations: BTreeMap<(Guard, u16), u64>,
     pub sleep_proxied: u64,
     /// The frames its client guards dropped, by guard, since they started.
-    pub guard_drops: Vec<(Guard, u64)>,
+    pub guard_drops: BTreeMap<Guard, u64>,
     /// How each rate limit stands on it, only while connected.
     pub limit_states: Vec<LimitState>,
     rx_bytes: Arc<AtomicU64>,
@@ -389,7 +392,7 @@ impl Ap {
             bindings: Vec::new(),
             violations: BTreeMap::new(),
             sleep_proxied: 0,
-            guard_drops: Vec::new(),
+            guard_drops: BTreeMap::new(),
             limit_states: Vec::new(),
             rx_bytes: Arc::new(AtomicU64::new(0)),
             watchers: 0,
@@ -1124,7 +1127,11 @@ impl State {
                 };
                 match &ev.kind {
                     EventKind::FwCrash { phy } => {
-                        *entry.crashes.entry(phy.clone()).or_default() += 1
+                        // An event all the same.
+                        let known = entry.crashes.contains_key(phy);
+                        if known || entry.crashes.len() < CRASHED_MAX {
+                            *entry.crashes.entry(phy.clone()).or_default() += 1;
+                        }
                     }
                     EventKind::GuardViolation(v) if sleep_proxy_for.is_some() => {
                         entry.sleep_proxied += 1 + u64::from(v.repeats);
@@ -1195,7 +1202,7 @@ impl State {
                 Some(Change::Bindings(ap.to_owned()))
             }
             AgentMsg::GuardDrops(d) => {
-                entry.guard_drops = d;
+                entry.guard_drops = d.into_iter().collect();
                 None
             }
             AgentMsg::Limits(l) => {
@@ -2072,12 +2079,7 @@ impl State {
 
     /// Takes a read of the leases of `exporter`; a change goes to every
     /// connected AP's client guards as their new seed.
-    pub fn take_leases(
-        &mut self,
-        exporter: &str,
-        read: Result<Vec<Lease>, String>,
-        now: SystemTime,
-    ) {
+    pub fn take_leases(&mut self, exporter: &str, read: Result<leases::Read, ()>, now: SystemTime) {
         if !self.leases.take(exporter, read, now) {
             return;
         }
@@ -2500,6 +2502,19 @@ mod tests {
         assert_eq!(ap.events.len(), EVENTS_CAP);
         assert_eq!(ap.events.front().unwrap().ev.at_ms, 5);
         assert_eq!(ap.crashes["phy1"], 1005);
+        // However many names an AP makes up, each a metric's series.
+        for i in 0..100 {
+            let kind = EventKind::FwCrash {
+                phy: format!("made-up{i}"),
+            };
+            let ev = Event { at_ms: 0, kind };
+            s.apply("ap1", id, AgentMsg::Event(ev)).unwrap();
+        }
+        let drops = vec![(Guard::Arp, 1), (Guard::Arp, 2)];
+        s.apply("ap1", id, AgentMsg::GuardDrops(drops)).unwrap();
+        let ap = s.ap("ap1").unwrap();
+        assert_eq!(ap.crashes.len(), CRASHED_MAX);
+        assert_eq!(ap.guard_drops, BTreeMap::from([(Guard::Arp, 2)]));
     }
 
     #[test]

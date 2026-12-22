@@ -9,9 +9,10 @@
 //! (`mtls`), and its leases replace the ones it gave last; one that does
 //! not answer keeps its last ones until they expire. A client's addresses
 //! are the union over the exporters, each address with its newest expiry,
-//! and its host name and device those of its lease that expires last. The APs' client guards are
-//! seeded from them (`state`), never before a read has worked; the clients'
-//! timelines (`sessions`) take a lease new or renewed since the last read.
+//! and its host name and device those of its lease that expires last. The
+//! APs' client guards are seeded from them (`state`), never before a read has
+//! worked; the clients' timelines (`sessions`) take a lease new or renewed
+//! since the last read.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
@@ -42,6 +43,9 @@ pub const EVERY: Duration = Duration::from_secs(60);
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// The largest exposition taken: a node's whole exporter is a few hundred kB.
 const BODY_MAX: usize = 16 << 20;
+/// The first second of the year 10000: no lease expires later, and in
+/// milliseconds it is still a number.
+const EXPIRES_MAX: f64 = 253_402_300_800.0;
 /// The longest device description kept: the DHCP server's free text.
 const DEVICE_MAX: usize = 128;
 
@@ -58,17 +62,33 @@ pub struct Lease {
     pub expires: u64,
 }
 
-/// The leases in an exposition: the samples of [`FAMILY`] that name a MAC
-/// and an address, every other line ignored.
-pub fn parse(text: &str) -> Vec<Lease> {
-    text.lines().filter_map(lease).collect()
+/// What an exposition says of the leases.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Read {
+    pub leases: Vec<Lease>,
+    /// The samples of [`FAMILY`] that name no station, no address or no time
+    /// it could expire at.
+    pub refused: usize,
 }
 
-fn lease(line: &str) -> Option<Lease> {
-    let rest = line.strip_prefix(FAMILY)?.strip_prefix('{')?;
-    let (labels, value) = labels(rest)?;
+/// The leases in an exposition: its samples of [`FAMILY`], every other line
+/// ignored.
+pub fn parse(text: &str) -> Read {
+    let samples = text.lines().filter_map(|l| l.strip_prefix(FAMILY));
+    let mut read = Read::default();
+    for sample in samples.filter_map(|s| s.strip_prefix('{')) {
+        match lease(sample) {
+            Some(l) => read.leases.push(l),
+            None => read.refused += 1,
+        }
+    }
+    read
+}
+
+fn lease(sample: &str) -> Option<Lease> {
+    let (labels, value) = labels(sample)?;
     let expires = value.split_whitespace().next()?.parse::<f64>().ok()?;
-    if !(expires.is_finite() && expires > 0.0) {
+    if !(expires > 0.0 && expires < EXPIRES_MAX) {
         return None;
     }
     let get = |k: &str| labels.get(k).map(String::as_str);
@@ -152,8 +172,8 @@ impl Leased {
 /// How one exporter's last read went.
 #[derive(Debug, Clone, Default)]
 pub struct Exporter {
-    /// Its leases as it last gave them.
-    pub leases: Vec<Lease>,
+    /// What it last gave.
+    pub read: Read,
     /// Whether the last read worked (`None` before the first), and when
     /// one last did.
     pub up: Option<bool>,
@@ -179,26 +199,21 @@ impl Leases {
         }
     }
 
-    /// Takes a read of `exporter`: its leases, or why there are none this
-    /// time. True when the union changed.
-    pub fn take(
-        &mut self,
-        exporter: &str,
-        read: Result<Vec<Lease>, String>,
-        now: SystemTime,
-    ) -> bool {
+    /// Takes a read of `exporter`, or that there is none this time. True when
+    /// the union changed.
+    pub fn take(&mut self, exporter: &str, read: Result<Read, ()>, now: SystemTime) -> bool {
         let Some(e) = self.exporters.get_mut(exporter) else {
             return false;
         };
         match read {
-            Ok(leases) => {
-                e.leases = leases;
+            Ok(read) => {
+                e.read = read;
                 e.up = Some(true);
                 e.last_ok = Some(now);
             }
-            Err(_) => e.up = Some(false),
+            Err(()) => e.up = Some(false),
         }
-        let union = union(self.exporters.values().flat_map(|e| &e.leases));
+        let union = union(self.exporters.values().flat_map(|e| &e.read.leases));
         let changed = union != self.by_mac;
         self.by_mac = union;
         changed
@@ -247,7 +262,8 @@ fn union<'a>(leases: impl Iterator<Item = &'a Lease>) -> HashMap<[u8; 6], Leased
 
 /// Reads every exporter each [`EVERY`] for the life of the process, one
 /// task per read so a slow exporter holds up no other; a change of an
-/// exporter's state is logged once, a failure of mutual TLS counted.
+/// exporter's state, or of how many of its samples are no lease, is logged
+/// once, a failure of mutual TLS counted.
 pub async fn supervise(state: Shared, settings: Settings) {
     let mut every = interval(EVERY);
     let tls = settings.tls.map(Arc::new);
@@ -261,21 +277,23 @@ pub async fn supervise(state: Shared, settings: Settings) {
                 if let Err(f) = &read {
                     state.write().tls_failures.count(Endpoint::Leases, f);
                 }
-                let read = read.map(|text| parse(&text)).map_err(|f| f.to_string());
-                let was = state
-                    .read()
-                    .leases
-                    .exporters
-                    .get(&exporter)
-                    .and_then(|e| e.up);
-                if was != Some(read.is_ok()) {
+                let read = read.map(|text| parse(&text));
+                let was = state.read().leases.exporters.get(&exporter).cloned();
+                let was = was.unwrap_or_default();
+                let say =
+                    |what: String| eprintln!("u6e-controller: leases from {exporter}: {what}");
+                if was.up != Some(read.is_ok()) {
                     match &read {
-                        Err(e) => eprintln!("u6e-controller: leases from {exporter}: {e}"),
-                        Ok(l) => {
-                            eprintln!("u6e-controller: leases from {exporter}: {} active", l.len())
-                        }
+                        Err(e) => say(e.to_string()),
+                        Ok(r) => say(format!("{} active", r.leases.len())),
                     }
                 }
+                if let Ok(r) = &read
+                    && r.refused != was.read.refused
+                {
+                    say(format!("{} samples that are no lease", r.refused));
+                }
+                let read = read.map_err(|_| ());
                 state
                     .write()
                     .take_leases(&exporter, read, SystemTime::now());
@@ -320,8 +338,8 @@ kea_subnet_addresses{family="ipv4",kind="assigned",subnet="192.0.2.0/24",subnet_
 
     #[test]
     fn the_leases_are_read_from_the_exporters_text() {
-        let leases = parse(EXPOSITION);
-        assert_eq!(leases.len(), 3);
+        let Read { leases, refused } = parse(EXPOSITION);
+        assert_eq!((leases.len(), refused), (3, 1));
         assert_eq!(
             leases[0],
             Lease {
@@ -339,22 +357,23 @@ kea_subnet_addresses{family="ipv4",kind="assigned",subnet="192.0.2.0/24",subnet_
             (leases[2].ip, &leases[2].hostname),
             (ip("2001:db8::2"), &None)
         );
-        assert!(
-            parse("kea_lease_expiry_timestamp_seconds{mac=\"02:00:00:00:00:01\"} 1").is_empty()
-        );
-        assert!(
-            parse("kea_lease_expiry_timestamp_seconds{ip=\"192.0.2.1\",mac=\"x\"} 1").is_empty()
-        );
-        assert!(
-            parse(
-                "kea_lease_expiry_timestamp_seconds{ip=\"192.0.2.1\",mac=\"02:00:00:00:00:01\"} NaN"
-            )
-            .is_empty()
-        );
-        assert!(
-            parse("kea_lease_expiry_timestamp_seconds{ip=\"192.0.2.1\",mac=\"02:00:00:00:00:01")
-                .is_empty()
-        );
+        let sta = "mac=\"02:00:00:00:00:01\"";
+        for bad in [
+            format!("{{{sta}}} 1"),
+            "{ip=\"192.0.2.1\",mac=\"x\"} 1".into(),
+            "{ip=\"192.0.2.1\",mac=\"01:00:5e:00:00:01\"} 1".into(),
+            format!("{{ip=\"192.0.2.1\",{sta}}} NaN"),
+            format!("{{ip=\"192.0.2.1\",{sta}}} +Inf"),
+            // Past what milliseconds of it could be told in.
+            format!("{{ip=\"192.0.2.1\",{sta}}} 1e18"),
+            format!("{{ip=\"192.0.2.1\",{sta}"),
+        ] {
+            let none = Read {
+                leases: Vec::new(),
+                refused: 1,
+            };
+            assert_eq!(parse(&format!("{FAMILY}{bad}")), none, "{bad}");
+        }
     }
 
     #[test]
@@ -378,16 +397,17 @@ kea_subnet_addresses{family="ipv4",kind="assigned",subnet="192.0.2.0/24",subnet_
     fn the_union_keeps_the_newest_expiry_of_each_address() {
         let t = UNIX_EPOCH + Duration::from_secs(1000);
         let mut l = Leases::new(&[server("a:9100"), server("b:9100")]);
+        let gave = |leases| Ok(Read { leases, refused: 0 });
         let a = vec![
             lease(1, "192.0.2.1", Some("old"), 2000),
             lease(2, "192.0.2.2", None, 3000),
         ];
-        assert!(l.take("a:9100", Ok(a), t));
+        assert!(l.take("a:9100", gave(a), t));
         let b = vec![
             lease(1, "192.0.2.1", Some("new"), 2500),
             lease(1, "2001:db8::1", None, 2200),
         ];
-        assert!(l.take("b:9100", Ok(b), t));
+        assert!(l.take("b:9100", gave(b), t));
         let one = l.of(&mac(1), t).unwrap();
         assert_eq!(
             one.addresses,
@@ -398,7 +418,7 @@ kea_subnet_addresses{family="ipv4",kind="assigned",subnet="192.0.2.0/24",subnet_
             (Some("new"), Some(2500))
         );
         // A failed read keeps the exporter's last leases, until they expire.
-        assert!(!l.take("a:9100", Err("refused".into()), t));
+        assert!(!l.take("a:9100", Err(()), t));
         assert_eq!(
             (l.exporters["a:9100"].up, l.exporters["b:9100"].up),
             (Some(false), Some(true))
@@ -412,7 +432,7 @@ kea_subnet_addresses{family="ipv4",kind="assigned",subnet="192.0.2.0/24",subnet_
         assert_eq!(l.all(later).count(), 2);
         assert_eq!(l.of(&mac(1), UNIX_EPOCH + Duration::from_secs(2500)), None);
         // Unknown exporters are not taken.
-        assert!(!l.take("c:9100", Ok(vec![lease(9, "192.0.2.9", None, 9000)]), t));
+        assert!(!l.take("c:9100", gave(vec![lease(9, "192.0.2.9", None, 9000)]), t));
     }
 
     #[tokio::test]
@@ -432,7 +452,7 @@ kea_subnet_addresses{family="ipv4",kind="assigned",subnet="192.0.2.0/24",subnet_
         };
         let ok = format!("HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n{EXPOSITION}");
         let (text, ()) = tokio::join!(read(&addr, None), serve(Box::leak(ok.into_boxed_str())));
-        assert_eq!(parse(&text.unwrap()).len(), 3);
+        assert_eq!(parse(&text.unwrap()).leases.len(), 3);
         let (r, ()) = tokio::join!(read(&addr, None), serve("HTTP/1.0 503 Busy\r\n\r\n"));
         assert!(r.unwrap_err().to_string().contains("503"));
         let gz = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\nxx";
@@ -455,7 +475,8 @@ kea_subnet_addresses{family="ipv4",kind="assigned",subnet="192.0.2.0/24",subnet_
         let port = addr.rsplit_once(':').unwrap().1;
         let by_name = server(&format!("localhost:{port}"));
         let addr = server(&addr);
-        assert_eq!(parse(&read(&by_name, Some(&me)).await.unwrap()).len(), 3);
+        let text = read(&by_name, Some(&me)).await.unwrap();
+        assert_eq!(parse(&text).leases.len(), 3);
         assert_eq!(seen.lock().unwrap()[0], Ok(leaf("controller")));
         let missing = mtls::Files {
             cert: "/nonexistent/cert.pem".into(),

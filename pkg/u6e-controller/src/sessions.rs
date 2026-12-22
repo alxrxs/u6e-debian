@@ -1456,7 +1456,11 @@ mod tests {
                 expires: *expires,
             })
             .collect();
-        l.take("dhcp1:9100", Ok(list), UNIX_EPOCH);
+        let read = crate::leases::Read {
+            leases: list,
+            refused: 0,
+        };
+        l.take("dhcp1:9100", Ok(read), UNIX_EPOCH);
         l
     }
 

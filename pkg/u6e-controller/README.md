@@ -204,8 +204,8 @@ The UI shows its MAC when it has none of these. Beside its name it shows its add
 |---|---|
 | Lookups at once | 8 |
 | Addresses known | 4096 (the one going stale first forgotten for a new one) |
-| A name kept | 1 hour |
-| The lack of a name kept | 10 minutes |
+| A confirmed name kept | 1 hour |
+| A name not confirmed, or the lack of one, kept | 10 minutes |
 
 A name is forward-confirmed (FCrDNS) when its own forward lookup gives the address back; the UI tags it green (FCrDNS) or amber (rDNS). Reverse DNS also names the far end of each flow a page watches (`remote_name`), and never holds up what is sent. Which end opened a flow is shown where the ports tell (`opened`: one ephemeral port, 32768 and up, against one below).
 

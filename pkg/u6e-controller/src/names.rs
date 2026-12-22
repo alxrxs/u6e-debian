@@ -7,8 +7,9 @@
 //! gives the address back; a client may set its PTR to anything.
 //!
 //! Each address is looked up at most once at a time, [`LOOKUPS`] at most at
-//! once. A name found is kept for [`FOUND_TTL`], the lack of one for
-//! [`MISSING_TTL`]; past that the next flows that show the address look it up
+//! once. A confirmed name is kept for [`FOUND_TTL`], one that is not, or the
+//! lack of one, for [`MISSING_TTL`], as a resolver that failed says no more
+//! than that; past that the next flows that show the address look it up
 //! again, and the old name is shown until the answer comes. At most
 //! [`CAPACITY`] addresses are known, the one whose answer goes stale first
 //! forgotten for a new one; while every one known is being looked up, a new
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use u6e_proto::msg::Flow;
 
+use crate::fetch::NAME_MAX;
 use crate::state::Shared;
 
 pub const FOUND_TTL: Duration = Duration::from_secs(3600);
@@ -31,8 +33,8 @@ pub const MISSING_TTL: Duration = Duration::from_secs(600);
 pub const LOOKUPS: usize = 8;
 /// The addresses known at once.
 pub const CAPACITY: usize = 4096;
-/// The longest a DNS name is.
-const NAME_MAX: usize = 253;
+/// The largest name `getnameinfo` gives (`NI_MAXHOST` of `<netdb.h>`).
+const HOST_MAX: usize = 1025;
 
 /// Lookups that block, run off the async workers.
 pub trait Resolve: Send + Sync + 'static {
@@ -85,7 +87,7 @@ impl Resolve for System {
                 size_of::<libc::sockaddr_in6>()
             }
         };
-        let mut host = [0 as libc::c_char; 1025];
+        let mut host = [0 as libc::c_char; HOST_MAX];
         // SAFETY: the address is `len` initialized bytes, the buffer's length
         // is passed with it, and NI_NAMEREQD makes a missing name an error
         // rather than the address spelled out.
@@ -165,7 +167,7 @@ impl Names {
 
     /// Takes the answer of a lookup of `ip`; true when its name changed.
     pub fn answer(&mut self, ip: IpAddr, name: Option<Name>, now: Instant) -> bool {
-        let ttl = if name.is_some() {
+        let ttl = if name.as_ref().is_some_and(|n| n.confirmed) {
             FOUND_TTL
         } else {
             MISSING_TTL
@@ -335,6 +337,10 @@ mod tests {
         assert!(!n.answer(a, Some(nm("host-a.example", true)), later(3600)));
         // A name that stops resolving back is a change too.
         assert!(n.answer(a, Some(nm("host-a.example", false)), later(3600)));
+        // One not confirmed, for want of an answer maybe, is asked again as a
+        // missing one is.
+        assert!(n.due([a], later(4199)).is_empty());
+        assert_eq!(n.due([a], later(4200)), [a]);
         assert!(n.answer(a, Some(nm("renamed.example", true)), later(3600)));
         // Not seen for a while: forgotten, unless a lookup is out (b's
         // since 600 s, c's).
