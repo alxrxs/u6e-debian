@@ -7,13 +7,9 @@
 //!
 //! `serve` answers hostapd on the socket systemd passes, root's only, one
 //! connection at a time in the order they arrive (the order hostapd made
-//! them), until stopped: on each, one request line (`spec`), for which it
-//! records the station's classification in its state, replaces the table
-//! with every station's in one transaction, then decelerates the stations it
-//! changed, so ECM accelerates their connections again as the new rules mark
-//! them. It answers "ok", or "err <why>" with the table and the state as
-//! they were, and closes the connection. The state lives in /run: a reboot
-//! clears it, and hostapd flushes each BSS it starts.
+//! them), until stopped. Each carries one request line (`spec`), answered
+//! "ok", or "err <why>" with the table and the state as they were. The state
+//! lives in /run: a reboot clears it, and hostapd flushes each BSS it starts.
 
 mod render;
 mod spec;
@@ -31,9 +27,11 @@ use spec::{Request, Sta};
 
 /// The helper's directory: its state.
 const DIR: &str = "/run/u6e-qos";
-/// How long hostapd may take to send its request.
+/// How long hostapd may take to send its request, which it writes at once:
+/// the next one waits behind it.
 const REQUEST_WAIT: Duration = Duration::from_secs(2);
-/// Stations the state holds at most, every BSS of the AP together.
+/// Stations the state holds at most, every BSS of the AP together: more than
+/// its radios serve, to bound the table each request renders whole.
 const MAX_STAS: usize = 512;
 
 fn main() {
@@ -69,16 +67,14 @@ fn answer<H: Host>(h: &mut H, dir: &Path, conn: &UnixStream, uid: u32) -> io::Re
     conn.set_read_timeout(Some(REQUEST_WAIT))?;
     let mut line = String::new();
     BufReader::new(conn.take(spec::MAX_LINE as u64 + 1)).read_line(&mut line)?;
-    let reply = match Request::parse(&line) {
-        Ok(req) => match handle(h, dir, req) {
-            Ok(()) => "ok\n".to_owned(),
-            Err(why) => format!("err {why}\n"),
-        },
-        Err(why) => format!("err {why}\n"),
+    let done = Request::parse(&line).and_then(|req| handle(h, dir, req));
+    let reply = match done {
+        Ok(()) => "ok\n".to_owned(),
+        Err(why) => {
+            eprintln!("u6e-qos: {why}");
+            format!("err {why}\n")
+        }
     };
-    if let Some(why) = reply.strip_prefix("err ") {
-        eprint!("u6e-qos: {why}");
-    }
     (&*conn).write_all(reply.as_bytes())
 }
 

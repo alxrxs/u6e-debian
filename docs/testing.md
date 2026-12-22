@@ -92,7 +92,7 @@ cargo test --workspace
 | `u6e-spectral` | Decoding a recorded 80 MHz scan (`tests/fixtures/radio5-80mhz.relay`) |
 | `u6e-controller` | Integration tests of the controller (`tests/controller.rs`), mutual TLS with generated certificates (`tests/fixtures/mtls/make.sh`), and the RF planner against scratch git repositories (`tests/rf.rs`) |
 
-The `live` tests need `CAP_SYS_ADMIN` and `CAP_NET_ADMIN`, `ip`, and `tc` (the guards') or `nft` (the capture's and the shaper's); without them they say so and pass.
+The `live` tests need `CAP_SYS_ADMIN` and `CAP_NET_ADMIN`, `ip`, and `tc` (the guards') or `nft` (the capture's, the shaper's and the QoS helper's); without them they say so and pass.
 
 New fixtures from a real access point come from the agent's `record` example (`pkg/u6e-agent/examples/record.rs`), run on the access point with a directory to write to. It replaces every MAC, address, SSID and the regulatory country with neutral values as it writes them.
 

@@ -31,7 +31,8 @@ pub const MASK_PROTOCOL: u8 = 0x40;
 /// SCS classifiers one station may have: 8 streams of up to 4 each, as
 /// hostapd keeps them.
 pub const MAX_SCS: usize = 32;
-/// The longest request line hostapd sends.
+/// The longest request line: twice what hostapd builds one in, 2048 bytes, so
+/// that what it sends is never cut.
 pub const MAX_LINE: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,12 +254,12 @@ fn station(s: &str) -> Result<[u8; 6], String> {
 
 /// A decimal number in `lo..=hi`, digits only.
 fn number<T: TryFrom<u64>>(s: &str, lo: u64, hi: u64, what: &str) -> Result<T, String> {
-    let n: u64 = (!s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| s.parse().ok())
-        .flatten()
+    let digits = Some(s).filter(|s| s.bytes().all(|b| b.is_ascii_digit()));
+    digits
+        .and_then(|s| s.parse().ok())
         .filter(|n| (lo..=hi).contains(n))
-        .ok_or_else(|| format!("{what} {s:?}"))?;
-    T::try_from(n).map_err(|_| format!("{what} {s:?}"))
+        .and_then(|n| T::try_from(n).ok())
+        .ok_or_else(|| format!("{what} {s:?}"))
 }
 
 fn hex(s: &str) -> Result<u8, String> {
@@ -280,7 +281,7 @@ mod tests {
     use super::*;
 
     pub const SET: &str = "set wlan5-2 42 02:00:00:00:00:61 mscs=f0/6/61440/5f \
-scs=1/5/5f/4/192.0.2.1/10.0.0.61/5320/5320/0/17 scs=2/4/1b/6/2001:db8::1/2001:db8::61/443/0/0/6";
+scs=1/5/5f/4/192.0.2.1/192.0.2.61/5320/5320/0/17 scs=2/4/1b/6/2001:db8::1/2001:db8::61/443/0/0/6";
 
     #[test]
     fn a_set_parses_and_writes_back_the_same() {
@@ -347,12 +348,12 @@ scs=1/5/5f/4/192.0.2.1/10.0.0.61/5320/5320/0/17 scs=2/4/1b/6/2001:db8::1/2001:db
             "set wlan5 42 02:00:00:00:00:61 mscs=f0/6/1000/df",
             "set wlan5 42 02:00:00:00:00:61 mscs=f0/6/+1000/5f",
             "set wlan5 42 02:00:00:00:00:61 mscs=f0/6/1000/5f extra",
-            "set wlan5 42 02:00:00:00:00:61 mscs=- scs=1/8/5f/4/1.2.3.4/5.6.7.8/1/2/0/17",
-            "set wlan5 42 02:00:00:00:00:61 mscs=- scs=1/5/5f/6/1.2.3.4/5.6.7.8/1/2/0/17",
-            "set wlan5 42 02:00:00:00:00:61 mscs=- scs=1/5/5f/4/1.2.3.4/5.6.7.8/65536/2/0/17",
-            "set wlan5 42 02:00:00:00:00:61 mscs=- scs=1/5/5f/4/1.2.3.4/5.6.7.8/1/2/64/17",
-            "set wlan5 42 02:00:00:00:00:61 mscs=- scs=1/5/5f/4/1.2.3.4/5.6.7.8/1/2/0",
-            "set wlan5 42 02:00:00:00:00:61 mscs=- scs=1/5/80/4/1.2.3.4/5.6.7.8/1/2/0/17",
+            "set wlan5 42 02:00:00:00:00:61 mscs=- scs=1/8/5f/4/192.0.2.1/192.0.2.2/1/2/0/17",
+            "set wlan5 42 02:00:00:00:00:61 mscs=- scs=1/5/5f/6/192.0.2.1/192.0.2.2/1/2/0/17",
+            "set wlan5 42 02:00:00:00:00:61 mscs=- scs=1/5/5f/4/192.0.2.1/192.0.2.2/65536/2/0/17",
+            "set wlan5 42 02:00:00:00:00:61 mscs=- scs=1/5/5f/4/192.0.2.1/192.0.2.2/1/2/64/17",
+            "set wlan5 42 02:00:00:00:00:61 mscs=- scs=1/5/5f/4/192.0.2.1/192.0.2.2/1/2/0",
+            "set wlan5 42 02:00:00:00:00:61 mscs=- scs=1/5/80/4/192.0.2.1/192.0.2.2/1/2/0/17",
             "set wlan5 42 02:00:00:00:00:61\tmscs=f0/6/1000/5f",
             "set wlan5  42 02:00:00:00:00:61 mscs=f0/6/1000/5f",
             "reset",
@@ -362,7 +363,7 @@ scs=1/5/5f/4/192.0.2.1/10.0.0.61/5320/5320/0/17 scs=2/4/1b/6/2001:db8::1/2001:db
         }
         let many = format!(
             "set wlan5 42 02:00:00:00:00:61 mscs=-{}",
-            " scs=1/5/04/4/0.0.0.0/10.0.0.1/0/0/0/0".repeat(MAX_SCS + 1)
+            " scs=1/5/04/4/0.0.0.0/192.0.2.1/0/0/0/0".repeat(MAX_SCS + 1)
         );
         assert!(Request::parse(&many).is_err());
         assert!(Request::parse(&"x".repeat(MAX_LINE + 1)).is_err());

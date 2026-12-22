@@ -1,25 +1,14 @@
 //! The nftables table `netdev u6e-qos` that applies every station's
-//! classification. The radio takes an offloaded frame's TID from the DSCP it
-//! carries (its DSCP-to-TID table, the image's ath11k patch 0187), so a
-//! downlink frame is given the user priority asked for by rewriting its DSCP
-//! to the one that table maps to it, and marked (`u6e_proto::ecm::
-//! REMARK_MARK`) so ECM has the NSS rewrite the rest of its connection alike.
+//! classification; the README says what its rules do and why ("The table").
+//! What this module minds:
 //!
-//! - **MSCS.** An uplink frame of the station whose UP is in its bitmap adds
-//!   its stream, the fields its mask names with source and destination
-//!   swapped, to the set of the mirrored UP (the UP, at most the limit), for
-//!   the stream timeout from its last such frame; a downlink frame of a stream
-//!   in a set gets that set's DSCP.
-//! - **SCS.** A downlink frame matching a classifier gets its UP's DSCP; SCS
-//!   comes after MSCS, so it decides for a frame both classify.
-//!
-//! The uplink frames are read where they enter, on the BSS's netdev, where
-//! they still carry the 802.1Q tag whose PCP is their UP (the NSS sets it from
-//! the received frame); the downlink ones as they come in from the uplink, on
-//! the VLAN's netdev. The uplink frames of a classified stream carry the mark
-//! too, so its connection opts in whichever side ECM sees first. The chains
-//! run before u6e-capture's, whose mark keeps a captured client's flows on the
-//! CPU, where these rules still rewrite each frame.
+//! - The uplink frames are matched on the BSS's netdev, where they still
+//!   carry the 802.1Q tag whose PCP is their UP; the downlink ones on the
+//!   VLAN's.
+//! - An uplink frame of a classified stream is marked too, so its connection
+//!   opts in whichever side ECM sees first.
+//! - SCS comes after MSCS, so it decides for a frame both classify.
+//! - The chains run before u6e-capture's, whose mark is to be the last.
 
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -161,24 +150,26 @@ fn list(v: &[u8]) -> String {
     v.iter().map(u8::to_string).collect::<Vec<_>>().join(", ")
 }
 
-/// A stream's key as a downlink frame shows it and as the uplink frame that
-/// adds it does: each field the mask names, the uplink's source and
-/// destination swapped.
-fn keys(fam: Family, mask: u8) -> (String, String) {
+/// The fields of `mask` as nft names them in a frame the mask is about, and
+/// in one of the same stream the other way, its source and destination
+/// swapped: (the mask's bit, this way, the other).
+fn fields(fam: Family, mask: u8) -> impl Iterator<Item = (u8, String, String)> {
     let ip = fam.ip;
-    let fields = [
-        (MASK_DST_IP, format!("{ip} saddr"), format!("{ip} daddr")),
-        (MASK_SRC_IP, format!("{ip} daddr"), format!("{ip} saddr")),
+    let all = [
+        (MASK_SRC_IP, format!("{ip} saddr"), format!("{ip} daddr")),
+        (MASK_DST_IP, format!("{ip} daddr"), format!("{ip} saddr")),
         (MASK_PROTOCOL, fam.protocol.into(), fam.protocol.into()),
-        (MASK_DST_PORT, "th sport".into(), "th dport".into()),
-        (MASK_SRC_PORT, "th dport".into(), "th sport".into()),
+        (MASK_SRC_PORT, "th sport".into(), "th dport".into()),
+        (MASK_DST_PORT, "th dport".into(), "th sport".into()),
         (MASK_DSCP, format!("{ip} dscp"), format!("{ip} dscp")),
     ];
-    let (down, up): (Vec<String>, Vec<String>) = fields
-        .into_iter()
-        .filter(|(bit, _, _)| mask & bit != 0)
-        .map(|(_, d, u)| (d, u))
-        .unzip();
+    all.into_iter().filter(move |(bit, ..)| mask & bit != 0)
+}
+
+/// An MSCS stream's key as a downlink frame shows it and as the uplink frame
+/// that adds it does. An MSCS mask is about the uplink frame.
+fn keys(fam: Family, mask: u8) -> (String, String) {
+    let (up, down): (Vec<_>, Vec<_>) = fields(fam, mask).map(|(_, u, d)| (u, d)).unzip();
     (down.join(" . "), up.join(" . "))
 }
 
@@ -188,34 +179,24 @@ fn applies(s: &Scs, fam: Family) -> bool {
     s.mask & (MASK_VERSION | MASK_SRC_IP | MASK_DST_IP) == 0 || s.v6() == fam.v6
 }
 
-/// An SCS classifier's match on the downlink frames it names, and on the
-/// uplink frames of the same streams (source and destination swapped, any
-/// DSCP), each with a leading space.
+/// An SCS classifier's match on the downlink frames it names, which its mask
+/// is about, and on the uplink frames of the same streams (any DSCP), each
+/// with a leading space.
 fn classifier(s: &Scs, fam: Family) -> (String, String) {
-    let ip = fam.ip;
     let (mut down, mut up) = (String::new(), String::new());
-    if s.mask & MASK_SRC_IP != 0 {
-        let _ = write!(down, " {ip} saddr {}", s.src);
-        let _ = write!(up, " {ip} daddr {}", s.src);
-    }
-    if s.mask & MASK_DST_IP != 0 {
-        let _ = write!(down, " {ip} daddr {}", s.dst);
-        let _ = write!(up, " {ip} saddr {}", s.dst);
-    }
-    if s.mask & MASK_PROTOCOL != 0 {
-        let _ = write!(down, " {} {}", fam.protocol, s.protocol);
-        let _ = write!(up, " {} {}", fam.protocol, s.protocol);
-    }
-    if s.mask & MASK_SRC_PORT != 0 {
-        let _ = write!(down, " th sport {}", s.sport);
-        let _ = write!(up, " th dport {}", s.sport);
-    }
-    if s.mask & MASK_DST_PORT != 0 {
-        let _ = write!(down, " th dport {}", s.dport);
-        let _ = write!(up, " th sport {}", s.dport);
-    }
-    if s.mask & MASK_DSCP != 0 {
-        let _ = write!(down, " {ip} dscp {}", s.dscp);
+    for (bit, this, other) in fields(fam, s.mask) {
+        let value = match bit {
+            MASK_SRC_IP => s.src.to_string(),
+            MASK_DST_IP => s.dst.to_string(),
+            MASK_PROTOCOL => s.protocol.to_string(),
+            MASK_SRC_PORT => s.sport.to_string(),
+            MASK_DST_PORT => s.dport.to_string(),
+            _ => s.dscp.to_string(),
+        };
+        down += &format!(" {this} {value}");
+        if bit != MASK_DSCP {
+            up += &format!(" {other} {value}");
+        }
     }
     (down, up)
 }
@@ -250,15 +231,15 @@ mod tests {
         let b = body(&[sta("set wlan5-2 42 02:00:00:00:00:61 mscs=f0/6/61440/5f")]);
         // UPs 4 and 5 are mirrored as they are, 6 and 7 at the limit, 6.
         assert!(b.contains(
-            "\tset mscs_020000000061_ip_46 {\n\t\ttypeof ip saddr . ip daddr . ip protocol . th sport . th dport\n\
+            "\tset mscs_020000000061_ip_46 {\n\t\ttypeof ip daddr . ip saddr . ip protocol . th dport . th sport\n\
              \t\tflags dynamic, timeout\n\t\ttimeout 61440ms\n\t\tsize 512\n\t}\n"
         ), "{b}");
         assert!(b.contains(
             "\t\tether saddr 02:00:00:00:00:61 vlan type ip vlan pcp { 6, 7 } update @mscs_020000000061_ip_46 \
-             { ip daddr . ip saddr . ip protocol . th dport . th sport } meta mark set 0x75370000\n"
+             { ip saddr . ip daddr . ip protocol . th sport . th dport } meta mark set 0x75370000\n"
         ), "{b}");
         assert!(b.contains(
-            "\t\tether daddr 02:00:00:00:00:61 ether type ip ip saddr . ip daddr . ip protocol . th sport . th dport \
+            "\t\tether daddr 02:00:00:00:00:61 ether type ip ip daddr . ip saddr . ip protocol . th dport . th sport \
              @mscs_020000000061_ip_40 ip dscp set 40 meta mark set 0x75370000\n"
         ), "{b}");
         assert!(
@@ -266,7 +247,7 @@ mod tests {
             "{b}"
         );
         assert!(b.contains(
-            "ether type ip6 ip6 saddr . ip6 daddr . ip6 nexthdr . th sport . th dport @mscs_020000000061_ip6_46 ip6 dscp set 46"
+            "ether type ip6 ip6 daddr . ip6 saddr . ip6 nexthdr . th dport . th sport @mscs_020000000061_ip6_46 ip6 dscp set 46"
         ), "{b}");
         assert!(b.contains(
             "\tchain up {\n\t\ttype filter hook ingress devices = { \"wlan5-2\" } priority -10; policy accept;\n"
@@ -289,10 +270,10 @@ mod tests {
     #[test]
     fn scs_matches_its_classifier_both_ways_after_mscs() {
         let b = body(&[sta("set wlan5-2 42 02:00:00:00:00:61 mscs=20/7/1000/5f \
-             scs=1/6/5f/4/192.0.2.1/10.0.0.61/5320/5321/0/17")]);
-        let down = "\t\tether daddr 02:00:00:00:00:61 ether type ip ip saddr 192.0.2.1 ip daddr 10.0.0.61 \
+             scs=1/6/5f/4/192.0.2.1/192.0.2.61/5320/5321/0/17")]);
+        let down = "\t\tether daddr 02:00:00:00:00:61 ether type ip ip saddr 192.0.2.1 ip daddr 192.0.2.61 \
                     ip protocol 17 th sport 5320 th dport 5321 ip dscp set 46 meta mark set 0x75370000\n";
-        let up = "\t\tether saddr 02:00:00:00:00:61 vlan type ip ip daddr 192.0.2.1 ip saddr 10.0.0.61 \
+        let up = "\t\tether saddr 02:00:00:00:00:61 vlan type ip ip daddr 192.0.2.1 ip saddr 192.0.2.61 \
                   ip protocol 17 th dport 5320 th sport 5321 meta mark set 0x75370000\n";
         assert!(b.contains(down) && b.contains(up), "{b}");
         // SCS decides for a frame MSCS also classifies.
@@ -326,5 +307,31 @@ mod tests {
         assert!(b.contains("devices = { \"wlan5-2\", \"wlan6-1\" }"));
         assert!(b.contains("devices = { \"vlan42\", \"vlan43\" }"));
         assert_eq!(body(&[]), "");
+    }
+
+    /// The table as nftables takes it, in a network namespace of the test's
+    /// own; without one, or nft, it says so and passes.
+    #[test]
+    fn nftables_takes_the_table() {
+        use std::path::Path;
+        use u6e_proto::cmd::{self, NFT};
+        use u6e_proto::testing::{in_netns, ip};
+        in_netns(&[NFT], || {
+            ip("link add wlan5-2 type dummy");
+            ip("link add vlan42 type dummy");
+            let b = body(&[
+                sta("set wlan5-2 42 02:00:00:00:00:61 mscs=ff/7/1000/7f \
+                     scs=1/6/7f/4/192.0.2.1/192.0.2.61/5320/5321/8/17 \
+                     scs=2/5/7f/6/2001:db8::1/2001:db8::61/443/0/0/6"),
+                sta("set wlan5-2 42 02:00:00:00:00:62 mscs=20/7/1000/0a"),
+            ]);
+            // Twice: the script replaces what is there.
+            for _ in 0..2 {
+                nft::run(Path::new(NFT), &nft::replace(TABLE, &b)).unwrap();
+            }
+            let listed = cmd::run(Path::new(NFT), &["list", "table", "netdev", "u6e-qos"], "");
+            let listed = listed.unwrap();
+            assert_eq!(listed.matches("\tset mscs_").count(), 16 + 2, "{listed}");
+        });
     }
 }

@@ -69,7 +69,7 @@ What hostapd sends is checked before anything runs:
 
 | Bound | Value |
 |---|---|
-| Request line | 4096 bytes |
+| Request line | 4096 bytes (hostapd builds one in 2048, and declines the client's request when it does not fit) |
 | SCS classifiers per client | 32 (hostapd keeps 8 streams of up to 4) |
 | Clients | 512 |
 | Streams per MSCS set (one of a client's per DSCP and IP version) | 512; one past it keeps the priority it had |
