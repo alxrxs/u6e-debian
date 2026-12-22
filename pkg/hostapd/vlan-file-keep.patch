@@ -1,4 +1,4 @@
-From 9904b3706be9088cd8745968c874570f71654997 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrei-Alexandru Bleortu <me@andrei-z.com>
 Date: Thu, 3 Dec 2026 10:53:10 +0200
 Subject: [PATCH] VLAN: Keep the vlan_file VLANs over DISABLE and ENABLE
@@ -32,16 +32,16 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  4 files changed, 77 insertions(+), 32 deletions(-)
 
 diff --git a/src/ap/vlan_full.c b/src/ap/vlan_full.c
-index ea4a81887..ed3d490f4 100644
+index 243db2cb5..3b35031aa 100644
 --- a/src/ap/vlan_full.c
 +++ b/src/ap/vlan_full.c
-@@ -618,35 +618,10 @@ static void vlan_put_bridge(const char *br_name, struct hostapd_data *hapd,
+@@ -606,35 +606,10 @@ static void vlan_put_bridge(const char *br_name, struct hostapd_data *hapd,
  }
  
  
 -void vlan_dellink(const char *ifname, struct hostapd_data *hapd)
-+/* Removes what vlan_newlink() set up for a VLAN and its interface; the VLAN
-+ * itself stays, to be set up again by the next vlan_newlink() */
++/* Undo vlan_newlink() for a VLAN and remove its interface. The VLAN stays in the
++ * configuration, so the next vlan_init() adds the interface and sets it up. */
 +void vlan_unconfigure(struct hostapd_data *hapd, struct hostapd_vlan *vlan)
  {
 -	struct hostapd_vlan *first, *prev, *vlan;
@@ -74,7 +74,7 @@ index ea4a81887..ed3d490f4 100644
  	if (vlan->configured) {
  		int notempty = vlan->vlan_desc.notempty;
  		int untagged = vlan->vlan_desc.untagged;
-@@ -661,7 +636,8 @@ void vlan_dellink(const char *ifname, struct hostapd_data *hapd)
+@@ -649,7 +624,8 @@ void vlan_dellink(const char *ifname, struct hostapd_data *hapd)
  				continue;
  			vlan_bridge_name(br_name, hapd, vlan, tagged[i]);
  			vlan_dellink_tagged(DYNAMIC_VLAN_NAMING_WITH_DEVICE,
@@ -84,7 +84,7 @@ index ea4a81887..ed3d490f4 100644
  			vlan_put_bridge(br_name, hapd, tagged[i]);
  		}
  
-@@ -669,7 +645,7 @@ void vlan_dellink(const char *ifname, struct hostapd_data *hapd)
+@@ -657,7 +633,7 @@ void vlan_dellink(const char *ifname, struct hostapd_data *hapd)
  			/* Non-VLAN STA */
  			if (hapd->conf->bridge[0] &&
  			    (vlan->clean & DVLAN_CLEAN_WLAN_PORT))
@@ -93,7 +93,7 @@ index ea4a81887..ed3d490f4 100644
  		} else if (untagged > 0 && untagged <= MAX_VLAN_ID) {
  			vlan_bridge_name(br_name, hapd, vlan, untagged);
  
-@@ -689,6 +665,42 @@ void vlan_dellink(const char *ifname, struct hostapd_data *hapd)
+@@ -677,6 +653,42 @@ void vlan_dellink(const char *ifname, struct hostapd_data *hapd)
  			   "VLAN: Could not remove VLAN iface: %s: %s",
  			   vlan->ifname, strerror(errno));
  
@@ -206,3 +206,6 @@ index 029b97859..4042c1372 100644
  def test_ap_vlan_file_parsing(dev, apdev, params):
      """hostapd vlan_file/mac_file parsing"""
      tmp = os.path.join(params['logdir'], 'ap_vlan_file_parsing.tmp')
+-- 
+2.47.3
+

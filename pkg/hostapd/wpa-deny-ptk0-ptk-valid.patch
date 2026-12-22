@@ -1,47 +1,59 @@
-From 5dc920f8fbeb17185b68e98ca5c7d20afe88afab Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrei-Alexandru Bleortu <me@andrei-z.com>
 Date: Sun, 1 Nov 2026 16:26:50 +0200
-Subject: [PATCH] AP: Deny a PTK0 rekey only when a PTK is installed
+Subject: [PATCH] AP: Deny a PTK0 rekey only for a STA that has a PTK
 
 With wpa_deny_ptk0_rekey, WPA_REAUTH and WPA_REAUTH_EAPOL disconnect the
 STA as soon as its state machine has started, whether or not it has a
-PTK. hostapd_new_assoc_sta() sends WPA_REAUTH for a reassociation, and
-the deny check runs before the PTK of the old association is cleared, so
-a STA that reassociates before completing a 4-way handshake is
-disconnected as a "PTK0 rekey" although there is no key to rekey.
+PTK. hostapd_new_assoc_sta() sends WPA_REAUTH when a STA that is still
+associated sends a (Re)Association Request frame, so a STA that
+reassociates before completing a 4-way handshake is disconnected as a
+"PTK0 rekey" although there is no key to rekey.
 
-Windows with an Intel adapter on an IEEE 802.1X network (WPA3-Enterprise,
-PMF required) hits this on every attempt: it joins with a Reassociation
-Request, the 802.1X authenticator starts, the AP disconnects it, and it
-retries the next BSS within a second while the previous entry is still
-there, so it never gets past EAP and reports "roaming too often":
+A Windows client with an Intel adapter on an IEEE 802.1X network with
+PMF required and wpa_deny_ptk0_rekey=2 hit this on an ath11k AP: it was
+associated, the 802.1X authenticator started, and the AP disconnected
+it, 201 times in 18 minutes, so it never got past EAP:
 
   wlan6: STA 02:00:00:00:00:01 IEEE 802.11: associated (aid 7)
   wlan6: CTRL-EVENT-EAP-STARTED 02:00:00:00:00:01
   WPA: PTK0 rekey not allowed, disconnect 02:00:00:00:00:01
 
-Apply the deny only when PTK_valid is set. A rekey of an installed PTK is
-still refused; a STA without one goes on to a normal 4-way handshake.
+Apply the deny only when the state machine has a PTK (PTK_valid, which
+is set once msg 2/4 of a 4-way handshake has been verified and cleared
+when a new handshake starts or the PTK is removed). An EAP
+reauthentication of a STA that has a PTK is still refused, as is a rekey
+from the PTK rekey timer, which has a check of its own.
 
-Assisted-by: LLM
+A STA that has a PTK and reassociates within its association, i.e.,
+without a new Authentication frame, is no longer disconnected either.
+WPA_ASSOC, which precedes WPA_REAUTH, has removed the PTK of the earlier
+association from the state machine and the driver by then, so the new
+4-way handshake does not replace a key in place.
+
+Assisted-by: Claude:claude-opus-5-5
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 ---
- src/ap/wpa_auth.c | 5 ++++-
- 1 file changed, 4 insertions(+), 1 deletion(-)
+ src/ap/wpa_auth.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
 
 diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
-index eadcbfa7d..8a1f6fead 100644
+index eadcbfa7d..3d7665adb 100644
 --- a/src/ap/wpa_auth.c
 +++ b/src/ap/wpa_auth.c
-@@ -2619,7 +2619,10 @@ int wpa_auth_sm_event(struct wpa_state_machine *sm, enum wpa_event event)
+@@ -2619,7 +2619,11 @@ int wpa_auth_sm_event(struct wpa_state_machine *sm, enum wpa_event event)
  			break;
  		}
  
 -		if (!sm->use_ext_key_id &&
 +		/* Only a STA with a PTK (PTK_valid: its msg 2/4 was verified)
-+		 * can have it rekeyed in place; one that (re)associates before
-+		 * that has none, so there is nothing to protect. */
++		 * can have it rekeyed in place. A STA that has just
++		 * (re)associated has none: WPA_ASSOC removed the previous
++		 * one, if any, so there is nothing to protect. */
 +		if (!sm->use_ext_key_id && sm->PTK_valid &&
  		    sm->wpa_auth->conf.wpa_deny_ptk0_rekey) {
  			wpa_printf(MSG_INFO,
  				   "WPA: PTK0 rekey not allowed, disconnect "
+-- 
+2.47.3
+
