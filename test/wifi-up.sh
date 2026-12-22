@@ -63,6 +63,14 @@ for k in sae psk-mab owe; do
 	check "td on $k" refused $r
 done
 
+# A site that cannot be rendered is refused, rather than rendered without.
+if render "WIFI_SSIDS=('ssid-a|sea|5|42')" > /dev/null 2>&1; then r=taken; else r=refused; fi
+check "an unknown kind" refused $r
+for k in sae psk-mab; do
+	if render "WIFI_SSIDS=('ssid-a|$k|5|42')" 'wifi_psk() { return 1; }' > /dev/null 2>&1; then r=taken; else r=refused; fi
+	check "$k without its passphrase" refused $r
+done
+
 # subnet <VLAN> [<site.conf line>...]: the OCE IP subnet identifier there.
 subnet() {
 	local vlan=$1

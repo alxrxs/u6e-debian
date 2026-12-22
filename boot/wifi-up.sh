@@ -197,11 +197,12 @@ venue_name=$vn}"
 hs20_oper_friendly_name=$WIFI_HS20_OPERATOR"
 fi
 
-# One SSID's own lines, by kind; open is the open BSS of an owe SSID in
+# One SSID's own lines, by kind, or a failure when a passphrase or key cannot
+# be had; open is the open BSS of an owe SSID in
 # transition mode, given its OWE BSS's interface, and an owe BSS given the
 # open one's is the hidden OWE BSS beside it.
 kind() { # <name> <kind> <VLAN> <iface> <options> [<transition iface>]
-	local pk='' td=0x01
+	local psk pk='' td=0x01
 	if [ "$2" = owe ] && [ -n "${6:-}" ]; then
 		echo "ssid=owe-$(mdid "$1")"
 	else
@@ -220,11 +221,13 @@ kind() { # <name> <kind> <VLAN> <iface> <options> [<transition iface>]
 		# RADIUS-assigned one. With sae-pk the AP proves the key whose
 		# fingerprint the password carries, and tells clients to take this
 		# SSID with SAE-PK only (transition disable bit 1).
+		psk=$(wifi_psk "$1") || return
 		if has "$5" sae-pk; then
-			pk="|pk=$(wifi_sae_pk "$1")" td=0x03
+			pk=$(wifi_sae_pk "$1") || return
+			pk="|pk=$pk" td=0x03
 		fi
 		cat <<SAE
-sae_password=$(wifi_psk "$1")|vlanid=$3$pk
+sae_password=$psk|vlanid=$3$pk
 vlan_file=/run/hostapd-u6e/$4.vlan
 ft_iface=br$3
 mobility_domain=$(mdid "$1")
@@ -256,8 +259,9 @@ ENT
 		# WPA2-Personal without PMF, plus RADIUS MAC authentication (which
 		# also assigns the VLAN): for clients that can do nothing newer, so no
 		# Agile Multiband, Optimized Connectivity or FT either.
+		psk=$(wifi_psk "$1") || return
 		cat <<MAB
-wpa_passphrase=$(wifi_psk "$1")
+wpa_passphrase=$psk
 wpa_key_mgmt=WPA-PSK
 rsn_pairwise=CCMP
 ieee80211w=0
@@ -298,7 +302,7 @@ vlan_file=/run/hostapd-u6e/$4.vlan
 owe_transition_ifname=$6
 OPEN
 		;;
-	*) echo "unknown SSID kind: $2" >&2; exit 1 ;;
+	*) echo "$1: unknown SSID kind $2" >&2; return 1 ;;
 	esac
 }
 
@@ -387,7 +391,7 @@ bss_name() { # <band> <BSS number on the radio>
 	if [ "$2" = 0 ]; then echo "wlan$1"; else echo "wlan$1-$2"; fi
 }
 radio_conf() { # <band>
-	local n=0 e name kind bands vlan opts o subs sub iface other g
+	local n=0 e name kind bands vlan opts o subs sub iface other own g
 	echo "cat > /run/u6e-wifi/wlan$1.conf <<'EOF'"
 	for i in "${!WIFI_SSIDS[@]}"; do
 		e=${WIFI_SSIDS[$i]}
@@ -413,6 +417,8 @@ radio_conf() { # <band>
 			"open:open owe") other=$(bss_name "$1" $((n + 1))) ;;
 			"owe:open owe") other=$(bss_name "$1" $((n - 1))) ;;
 			esac
+			own=$(kind "$name" $sub $vlan $iface "$opts" $other) ||
+				{ echo "$name: no $kind configuration" >&2; exit 1; }
 			if [ $n = 0 ]; then
 				printf 'interface=%s\n%s\n%s\n' $iface "$radio" "$(radio_lines $1)"
 			else
@@ -424,7 +430,7 @@ radio_conf() { # <band>
 				echo "bssid=@LA$n@"
 			fi
 			printf '%s\n%s\n%s\nnas_identifier=%s-%s\n' "$bss" \
-				"$(kind "$name" $sub $vlan $iface "$opts" $other)" "$(bss_extra $1 $sub $n)" "$AP" $iface
+				"$own" "$(bss_extra $1 $sub $n)" "$AP" $iface
 			# The OWE BSSs of an SSID in transition mode report each other,
 			# not the open ones: a group of their own, after the SSIDs'.
 			g=$i
@@ -601,6 +607,9 @@ sleep 1
 }
 
 [ "${1:-}" = --print ] && { wifi_script; exit; }
-wifi_script | T=30 ap_root 'umask 077; cat > /usr/local/sbin/u6e-wifi.new && mv /usr/local/sbin/u6e-wifi.new /usr/local/sbin/u6e-wifi && chmod 700 /usr/local/sbin/u6e-wifi'
+# Whole before the AP gets any of it: a failure midway must not replace the
+# script it runs.
+wifi_script > "$U6E_TMP/u6e-wifi"
+T=30 ap_root 'umask 077; cat > /usr/local/sbin/u6e-wifi.new && mv /usr/local/sbin/u6e-wifi.new /usr/local/sbin/u6e-wifi && chmod 700 /usr/local/sbin/u6e-wifi' < "$U6E_TMP/u6e-wifi"
 T=180 ap_root -n 'rm -f /run/u6e-wifi/wlan*.conf /run/u6e-wifi/wlan*.txpower; systemctl restart u6e-wifi; journalctl -u u6e-wifi -b -o cat --no-pager | grep -E "^(reg|== )" | tail -6'
 
