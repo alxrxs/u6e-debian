@@ -1120,21 +1120,14 @@ mod tests {
             tx_bytes: 9000,
             rx_packets: 10,
             tx_packets: 20,
-            tx_retries: 0,
-            tx_failed: 0,
-            tx_rate_kbps: 0,
-            rx_rate_kbps: 0,
-            tx_mcs: 0,
-            rx_mcs: 0,
             tx_mode: RateMode::He,
             rx_mode: RateMode::He,
             tx_nss: 2,
             rx_nss: 2,
-            tx_airtime_us: 0,
-            rx_airtime_us: 0,
             inactive_ms,
             connected_s,
             vlan: 42,
+            ..Station::default()
         }
     }
 
@@ -1142,20 +1135,11 @@ mod tests {
         let auth = auth.into_iter().map(|a| (MAC, a)).collect();
         Snapshot {
             seq: 1,
-            uptime_s: 0,
-            load_milli: 0,
-            mem_avail_kb: 0,
-            nss_load_pct: 0,
-            temps: Vec::new(),
-            radios: Vec::new(),
             bsss: naming().bsss,
             stations,
-            config_sha256: None,
             clock_synced: true,
-            power_limits: Vec::new(),
             auth,
-            caps: Vec::new(),
-            offload_held: false,
+            ..Snapshot::default()
         }
     }
 

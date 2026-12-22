@@ -176,7 +176,7 @@ pub fn manifest_line<'a>(manifest: &'a str, key: &str) -> &'a str {
 ///
 /// `stations` is sorted by MAC, each MAC once, as [`crate::delta::valid`]
 /// requires; a snapshot that is not goes out as a key frame.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub seq: u64,
     pub uptime_s: u32,
@@ -359,7 +359,7 @@ pub struct Bss {
     pub vlan: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Station {
     pub mac: [u8; 6],
     /// Index into [`Snapshot::bsss`].
@@ -391,9 +391,10 @@ pub struct Station {
 }
 
 /// The PHY mode a rate was sent in, which says what its MCS index means.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RateMode {
     /// 802.11a/b/g: no MCS.
+    #[default]
     Legacy,
     Ht,
     Vht,

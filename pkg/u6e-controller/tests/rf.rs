@@ -387,25 +387,13 @@ fn station(mac: [u8; 6], bss: u16, signal: i8) -> Station {
         bss,
         signal,
         signal_avg: signal,
-        rx_bytes: 0,
-        tx_bytes: 0,
-        rx_packets: 0,
-        tx_packets: 0,
-        tx_retries: 0,
-        tx_failed: 0,
-        tx_rate_kbps: 0,
-        rx_rate_kbps: 0,
-        tx_mcs: 0,
-        rx_mcs: 0,
         tx_mode: RateMode::He,
         rx_mode: RateMode::He,
         tx_nss: 2,
         rx_nss: 2,
-        tx_airtime_us: 0,
-        rx_airtime_us: 0,
-        inactive_ms: 0,
         connected_s: 60,
         vlan: 101,
+        ..Station::default()
     }
 }
 
@@ -454,19 +442,11 @@ fn snapshot(seq: u64, channels: [(u16, u16); 3], secs: u64, client: bool) -> Sna
     Snapshot {
         seq,
         uptime_s: 3600,
-        load_milli: 0,
-        mem_avail_kb: 0,
-        nss_load_pct: 0,
-        temps: Vec::new(),
         radios,
         bsss,
         stations,
-        config_sha256: None,
         clock_synced: true,
-        power_limits: Vec::new(),
-        auth: Vec::new(),
-        caps: Vec::new(),
-        offload_held: false,
+        ..Snapshot::default()
     }
 }
 

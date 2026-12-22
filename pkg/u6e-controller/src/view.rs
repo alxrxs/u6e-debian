@@ -1377,28 +1377,13 @@ mod tests {
     fn station(tx_packets: u64, tx_retries: u32, tx_bytes: u64, air_us: u64) -> Station {
         Station {
             mac: [2, 0, 0, 0, 0, 1],
-            bss: 0,
             signal: -50,
             signal_avg: -50,
-            rx_bytes: 0,
             tx_bytes,
-            rx_packets: 0,
             tx_packets,
             tx_retries,
-            tx_failed: 0,
-            tx_rate_kbps: 0,
-            rx_rate_kbps: 0,
-            tx_mcs: 0,
-            rx_mcs: 0,
-            tx_mode: RateMode::Legacy,
-            rx_mode: RateMode::Legacy,
-            tx_nss: 0,
-            rx_nss: 0,
             tx_airtime_us: air_us,
-            rx_airtime_us: 0,
-            inactive_ms: 0,
-            connected_s: 0,
-            vlan: 0,
+            ..Station::default()
         }
     }
 

@@ -519,8 +519,7 @@ pub mod tests {
     use std::time::{Duration, Instant};
 
     use u6e_proto::msg::{
-        BeaconMode, Bss, EventKind, LinkReport, MeasureReport, Measurement, Radio, RateMode,
-        Station,
+        BeaconMode, Bss, EventKind, LinkReport, MeasureReport, Measurement, Radio, Station,
     };
 
     use crate::neighbors::Element;
@@ -729,20 +728,10 @@ pub mod tests {
             .collect();
         Snapshot {
             seq: 1,
-            uptime_s: 0,
-            load_milli: 0,
-            mem_avail_kb: 0,
-            nss_load_pct: 0,
-            temps: Vec::new(),
-            radios: Vec::new(),
             bsss,
             stations: vec![station(STA, 2)],
-            config_sha256: None,
             clock_synced: true,
-            power_limits: Vec::new(),
-            auth: Vec::new(),
-            caps: Vec::new(),
-            offload_held: false,
+            ..Snapshot::default()
         }
     }
 
@@ -752,25 +741,7 @@ pub mod tests {
             bss,
             signal: -50,
             signal_avg: -50,
-            rx_bytes: 0,
-            tx_bytes: 0,
-            rx_packets: 0,
-            tx_packets: 0,
-            tx_retries: 0,
-            tx_failed: 0,
-            tx_rate_kbps: 0,
-            rx_rate_kbps: 0,
-            tx_mcs: 0,
-            rx_mcs: 0,
-            tx_mode: RateMode::Legacy,
-            rx_mode: RateMode::Legacy,
-            tx_nss: 0,
-            rx_nss: 0,
-            tx_airtime_us: 0,
-            rx_airtime_us: 0,
-            inactive_ms: 0,
-            connected_s: 0,
-            vlan: 0,
+            ..Station::default()
         }
     }
 

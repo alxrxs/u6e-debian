@@ -2293,7 +2293,7 @@ impl Drop for WatchGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use u6e_proto::msg::{Bss, FieldDelta, RateMode, SnapshotDelta};
+    use u6e_proto::msg::{Bss, FieldDelta, SnapshotDelta};
 
     fn hello(ap: &str) -> Hello {
         Hello {
@@ -2311,37 +2311,14 @@ mod tests {
             bss,
             signal: -50,
             signal_avg: -50,
-            rx_bytes: 0,
-            tx_bytes: 0,
-            rx_packets: 0,
-            tx_packets: 0,
-            tx_retries: 0,
-            tx_failed: 0,
-            tx_rate_kbps: 0,
-            rx_rate_kbps: 0,
-            tx_mcs: 0,
-            rx_mcs: 0,
-            tx_mode: RateMode::Legacy,
-            rx_mode: RateMode::Legacy,
-            tx_nss: 0,
-            rx_nss: 0,
-            tx_airtime_us: 0,
-            rx_airtime_us: 0,
             inactive_ms,
-            connected_s: 0,
-            vlan: 0,
+            ..Station::default()
         }
     }
 
     fn snap(seq: u64, stations: Vec<Station>) -> Snapshot {
         Snapshot {
             seq,
-            uptime_s: 0,
-            load_milli: 0,
-            mem_avail_kb: 0,
-            nss_load_pct: 0,
-            temps: Vec::new(),
-            radios: Vec::new(),
             bsss: vec![Bss {
                 ifname: "wlan0".into(),
                 bssid: [2, 0, 0, 0, 1, 0],
@@ -2350,12 +2327,8 @@ mod tests {
                 vlan: 0,
             }],
             stations,
-            config_sha256: None,
             clock_synced: true,
-            power_limits: Vec::new(),
-            auth: Vec::new(),
-            caps: Vec::new(),
-            offload_held: false,
+            ..Snapshot::default()
         }
     }
 

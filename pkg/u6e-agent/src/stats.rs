@@ -30,11 +30,8 @@ mod tests {
     #[test]
     fn keeps_the_line_format() {
         let snap = Snapshot {
-            seq: 0,
-            uptime_s: 0,
             load_milli: 1230,
             mem_avail_kb: 812345,
-            nss_load_pct: 0,
             temps: vec![
                 Temp {
                     zone: "cpu-thermal".into(),
@@ -45,15 +42,8 @@ mod tests {
                     milli_c: 55500,
                 },
             ],
-            radios: vec![],
-            bsss: vec![],
-            stations: vec![],
-            config_sha256: None,
             clock_synced: true,
-            power_limits: Vec::new(),
-            auth: Vec::new(),
-            caps: Vec::new(),
-            offload_held: false,
+            ..Snapshot::default()
         };
         let stations = [("wlan5".to_string(), 3), ("wlan24".to_string(), 0)];
         assert_eq!(

@@ -520,13 +520,11 @@ fn station(mac: [u8; 6], bss: u16, signal: i8) -> Station {
         rx_mcs: 8,
         tx_mode: RateMode::Ht,
         rx_mode: RateMode::Ht,
-        tx_nss: 0,
-        rx_nss: 0,
         tx_airtime_us: 1000,
         rx_airtime_us: 2000,
-        inactive_ms: 0,
         connected_s: 60,
         vlan: 42,
+        ..Station::default()
     }
 }
 
@@ -567,12 +565,8 @@ fn snapshot(seq: u64, bsss: Vec<Bss>, stations: Vec<Station>) -> Snapshot {
         }],
         bsss,
         stations,
-        config_sha256: None,
         clock_synced: true,
-        power_limits: Vec::new(),
-        auth: Vec::new(),
-        caps: Vec::new(),
-        offload_held: false,
+        ..Snapshot::default()
     }
 }
 

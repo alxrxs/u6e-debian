@@ -665,12 +665,6 @@ mod tests {
     fn snapshot() -> Snapshot {
         Snapshot {
             seq: 1,
-            uptime_s: 0,
-            load_milli: 0,
-            mem_avail_kb: 0,
-            nss_load_pct: 0,
-            temps: Vec::new(),
-            radios: Vec::new(),
             bsss: vec![Bss {
                 ifname: "wlan5".into(),
                 bssid: OURS,
@@ -678,13 +672,8 @@ mod tests {
                 phy: "phy1".into(),
                 vlan: 0,
             }],
-            stations: Vec::new(),
-            config_sha256: None,
             clock_synced: true,
-            power_limits: Vec::new(),
-            auth: Vec::new(),
-            caps: Vec::new(),
-            offload_held: false,
+            ..Snapshot::default()
         }
     }
 

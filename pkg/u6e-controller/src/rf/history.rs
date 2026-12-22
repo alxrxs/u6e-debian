@@ -204,7 +204,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use u6e_proto::msg::{Bss, RateMode, Station};
+    use u6e_proto::msg::{Bss, Station};
 
     fn radio(channel: u16, active: u64, busy: u64, tx: u64) -> Radio {
         Radio {
@@ -226,39 +226,16 @@ mod tests {
     fn station(last: u8, signal: i8, rx_air_us: u64) -> Station {
         Station {
             mac: [2, 0, 0, 0, 0, last],
-            bss: 0,
             signal,
             signal_avg: signal,
-            rx_bytes: 0,
-            tx_bytes: 0,
-            rx_packets: 0,
-            tx_packets: 0,
-            tx_retries: 0,
-            tx_failed: 0,
-            tx_rate_kbps: 0,
-            rx_rate_kbps: 0,
-            tx_mcs: 0,
-            rx_mcs: 0,
-            tx_mode: RateMode::Legacy,
-            rx_mode: RateMode::Legacy,
-            tx_nss: 0,
-            rx_nss: 0,
-            tx_airtime_us: 0,
             rx_airtime_us: rx_air_us,
-            inactive_ms: 0,
-            connected_s: 0,
-            vlan: 0,
+            ..Station::default()
         }
     }
 
     fn snap(radios: Vec<Radio>, stations: Vec<Station>) -> Snapshot {
         Snapshot {
             seq: 1,
-            uptime_s: 0,
-            load_milli: 0,
-            mem_avail_kb: 0,
-            nss_load_pct: 0,
-            temps: Vec::new(),
             radios,
             bsss: vec![Bss {
                 ifname: "wlan5".into(),
@@ -268,12 +245,8 @@ mod tests {
                 vlan: 0,
             }],
             stations,
-            config_sha256: None,
             clock_synced: true,
-            power_limits: Vec::new(),
-            auth: Vec::new(),
-            caps: Vec::new(),
-            offload_held: false,
+            ..Snapshot::default()
         }
     }
 

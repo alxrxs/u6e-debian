@@ -574,24 +574,14 @@ mod tests {
         c1.vlan = 43;
         Snapshot {
             seq: 1,
-            uptime_s: 0,
-            load_milli: 0,
-            mem_avail_kb: 0,
-            nss_load_pct: 0,
-            temps: Vec::new(),
-            radios: Vec::new(),
             bsss: vec![
                 bss("wlan5", "ent"),
                 bss("wlan6", "ent"),
                 bss("wlan5-1", "guest"),
             ],
             stations: vec![c1],
-            config_sha256: None,
             clock_synced: true,
-            power_limits: Vec::new(),
-            auth: Vec::new(),
-            caps: Vec::new(),
-            offload_held: false,
+            ..Snapshot::default()
         }
     }
 

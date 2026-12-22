@@ -867,12 +867,6 @@ mod tests {
     fn snapshot() -> Snapshot {
         Snapshot {
             seq: 1,
-            uptime_s: 0,
-            load_milli: 0,
-            mem_avail_kb: 0,
-            nss_load_pct: 0,
-            temps: Vec::new(),
-            radios: Vec::new(),
             bsss: vec![Bss {
                 ifname: "wlan5".into(),
                 bssid: [0x02, 0, 0, 0, 0, 0x15],
@@ -882,35 +876,14 @@ mod tests {
             }],
             stations: vec![Station {
                 mac: [0x02, 0, 0, 0, 0, 0x01],
-                bss: 0,
                 signal: -60,
                 signal_avg: -60,
-                rx_bytes: 0,
-                tx_bytes: 0,
-                rx_packets: 0,
-                tx_packets: 0,
-                tx_retries: 0,
-                tx_failed: 0,
-                tx_rate_kbps: 0,
-                rx_rate_kbps: 0,
-                tx_mcs: 0,
-                rx_mcs: 0,
                 tx_mode: RateMode::He,
                 rx_mode: RateMode::He,
-                tx_nss: 0,
-                rx_nss: 0,
-                tx_airtime_us: 0,
-                rx_airtime_us: 0,
-                inactive_ms: 0,
-                connected_s: 0,
-                vlan: 0,
+                ..Station::default()
             }],
-            config_sha256: None,
             clock_synced: true,
-            power_limits: Vec::new(),
-            auth: Vec::new(),
-            caps: Vec::new(),
-            offload_held: false,
+            ..Snapshot::default()
         }
     }
 

@@ -851,9 +851,7 @@ mod tests {
 
     use rustls::{ServerConfig, ServerConnection};
     use u6e_proto::guard::Request;
-    use u6e_proto::msg::{
-        Bss, Command, CommandKind, EventKind, RateMode, SpectrumFrame, Station, Temp,
-    };
+    use u6e_proto::msg::{Bss, Command, CommandKind, EventKind, SpectrumFrame, Station, Temp};
     use u6e_proto::version;
 
     use crate::apply::Worker;
@@ -897,47 +895,17 @@ mod tests {
         Snapshot {
             seq,
             uptime_s: seq as u32,
-            load_milli: 0,
-            mem_avail_kb: 0,
-            nss_load_pct: 0,
-            temps: Vec::new(),
-            radios: Vec::new(),
-            bsss: Vec::new(),
-            stations: Vec::new(),
-            config_sha256: None,
             clock_synced: true,
-            power_limits: Vec::new(),
-            auth: Vec::new(),
-            caps: Vec::new(),
-            offload_held: false,
+            ..Snapshot::default()
         }
     }
 
     fn station() -> Station {
         Station {
             mac: [2, 0, 0, 0, 0, 8],
-            bss: 0,
             signal: -50,
             signal_avg: -50,
-            rx_bytes: 0,
-            tx_bytes: 0,
-            rx_packets: 0,
-            tx_packets: 0,
-            tx_retries: 0,
-            tx_failed: 0,
-            tx_rate_kbps: 0,
-            rx_rate_kbps: 0,
-            tx_mcs: 0,
-            rx_mcs: 0,
-            tx_mode: RateMode::Legacy,
-            rx_mode: RateMode::Legacy,
-            tx_nss: 0,
-            rx_nss: 0,
-            tx_airtime_us: 0,
-            rx_airtime_us: 0,
-            inactive_ms: 0,
-            connected_s: 0,
-            vlan: 0,
+            ..Station::default()
         }
     }
 

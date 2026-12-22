@@ -62,15 +62,8 @@ mod tests {
     fn station(mac: u8, tx: Rate, rx: Rate) -> Station {
         Station {
             mac: [2, 0, 0, 0, 0, mac],
-            bss: 0,
             signal: -50,
             signal_avg: -50,
-            rx_bytes: 0,
-            tx_bytes: 0,
-            rx_packets: 0,
-            tx_packets: 0,
-            tx_retries: 0,
-            tx_failed: 0,
             tx_rate_kbps: tx.0,
             rx_rate_kbps: rx.0,
             tx_mcs: tx.2,
@@ -79,11 +72,8 @@ mod tests {
             rx_mode: rx.1,
             tx_nss: tx.3,
             rx_nss: rx.3,
-            tx_airtime_us: 0,
-            rx_airtime_us: 0,
-            inactive_ms: 0,
-            connected_s: 0,
             vlan: 42,
+            ..Station::default()
         }
     }
 
