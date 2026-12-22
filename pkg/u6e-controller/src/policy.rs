@@ -371,9 +371,10 @@ pub fn load(path: &Path) -> io::Result<Policy> {
     })
 }
 
-/// Replaces the decisions at `path` with `policy` (`u6e_proto::file`).
+/// Replaces the decisions at `path` with `policy` (`u6e_proto::file`); 0600,
+/// as it names people and their devices.
 pub fn save(path: &Path, policy: &Policy) -> io::Result<()> {
-    file::replace(path, &encode(policy)?, 0o644)
+    file::replace(path, &encode(policy)?, 0o600)
 }
 
 /// The file's text for `policy`.
@@ -432,6 +433,7 @@ fn encode(policy: &Policy) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use u6e_proto::testing::TestDir;
 
     fn blocked(lasts: &[u8]) -> Policy {
@@ -477,6 +479,8 @@ mod tests {
         p.next_rollout = 7;
         save(&path, &p).unwrap();
         assert_eq!(load(&path).unwrap(), p);
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
         let text = fs::read_to_string(&path).unwrap();
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(

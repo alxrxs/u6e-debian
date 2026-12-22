@@ -40,7 +40,7 @@ Every file is written whole beside the old one and renamed over it, so a crash l
 
 | Setting | Default | Mode | Content |
 |---|---|---|---|
-| `policy_path` | `/var/lib/wifi-controller/policy.json` | | Blocks, admins' rate limits, each access point's acknowledged configuration (hash and sequence number only), the images each runs, recent rollouts |
+| `policy_path` | `/var/lib/wifi-controller/policy.json` | 0600 | Blocks, admins' rate limits, each access point's acknowledged configuration (hash and sequence number only), the images each runs, recent rollouts |
 | `history_path` | `/var/lib/wifi-controller/history` | 0600 | Clients' sessions and timelines; saved every 5 minutes when changed, and on SIGTERM |
 | `traffic_path` | `/var/lib/wifi-controller/traffic` | 0600 | Clients' traffic; saved every 5 minutes when changed, and on SIGTERM |
 | `captures_path` | `/var/lib/wifi-controller/captures` | 0600 files | Client captures, `<id>.pcapng` |
