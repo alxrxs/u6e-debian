@@ -10,61 +10,67 @@ use u6e_proto::msg::{CLIENT_LIMITS_MAX, Rate, SSID_LIMITS_MAX, check_ssid};
 use u6e_proto::netdev::{port_of, vap, vlan};
 use u6e_proto::shaper::Spec;
 
-/// The most VLAN netdevs, and ports of an SSID, a spec names.
+/// The most VLAN netdevs, and ports of an SSID, a spec names: far more than
+/// an AP has, to bound the ruleset and what is run for them.
 const VLANS_MAX: usize = 64;
 const PORTS_MAX: usize = 128;
 
-/// An SSID's own limit may be none at all (only its clients are limited).
-fn rate_ok(r: &Rate) -> bool {
-    *r == Rate::default() || r.check().is_ok()
+/// `len` things of a kind, unless past `max`.
+fn at_most(max: usize, len: usize, what: &str) -> Result<(), String> {
+    if len > max {
+        return Err(format!("{len} {what}, more than {max}"));
+    }
+    Ok(())
 }
 
 /// Why `spec` is refused, if it is.
 pub fn check(spec: &Spec) -> Result<(), String> {
-    if spec.ssids.len() > SSID_LIMITS_MAX || spec.clients.len() > CLIENT_LIMITS_MAX {
-        return Err("too many SSIDs or clients".into());
-    }
-    if spec.vlans.len() > VLANS_MAX || !spec.vlans.iter().all(|v| vlan(&v.name)) {
-        return Err("a VLAN netdev that is none of the AP's".into());
+    at_most(SSID_LIMITS_MAX, spec.ssids.len(), "SSIDs")?;
+    at_most(CLIENT_LIMITS_MAX, spec.clients.len(), "clients")?;
+    at_most(VLANS_MAX, spec.vlans.len(), "VLANs")?;
+    if let Some(v) = spec.vlans.iter().find(|v| !vlan(&v.name)) {
+        return Err(format!("{:?} is no client VLAN's netdev", v.name));
     }
     let (mut names, mut vaps) = (BTreeSet::new(), BTreeSet::new());
     for s in &spec.ssids {
+        let why = |e: &str| format!("{:?}: {e}", s.ssid);
         check_ssid(&s.ssid)?;
         if !names.insert(&s.ssid) {
-            return Err(format!("{:?}: listed twice", s.ssid));
+            return Err(why("listed twice"));
         }
-        if !rate_ok(&s.rate) {
-            return Err(format!("{:?}: a rate out of range", s.ssid));
+        // It may have no limit of its own (only its clients are limited).
+        if s.rate != Rate::default() {
+            s.rate.check().map_err(|e| why(&e))?;
         }
-        if s.vaps.is_empty() || s.ports.len() > PORTS_MAX {
-            return Err(format!("{:?}: no BSS, or too many ports", s.ssid));
+        if s.vaps.is_empty() {
+            return Err(why("no BSS"));
         }
+        at_most(PORTS_MAX, s.ports.len(), "ports").map_err(|e| why(&e))?;
         for v in &s.vaps {
-            if !vap(&v.name) || !vaps.insert(&v.name) {
-                return Err(format!(
-                    "{:?}: {:?} is no BSS of the AP's, or another SSID's",
-                    s.ssid, v.name
-                ));
+            if !vap(&v.name) {
+                return Err(why(&format!("{:?} is no BSS of the AP's", v.name)));
+            }
+            if !vaps.insert(&v.name) {
+                return Err(why(&format!("{:?} is listed before", v.name)));
             }
         }
         let own = |p: &str| s.vaps.iter().any(|v| port_of(p, &v.name));
         if let Some(p) = s.ports.iter().find(|p| !own(&p.name)) {
-            return Err(format!("{:?}: {:?} is no port of its BSSs", s.ssid, p.name));
+            return Err(why(&format!("{:?} is no port of its BSSs", p.name)));
         }
     }
     let mut macs = BTreeSet::new();
     for c in &spec.clients {
-        if !mac::is_station(c.mac) || !macs.insert(c.mac) {
-            return Err(format!(
-                "{} is no station's address, or listed twice",
-                mac::format(c.mac)
-            ));
+        let why = |e: &str| format!("{}: {e}", mac::format(c.mac));
+        if !mac::is_station(c.mac) {
+            return Err(why("no station's address"));
         }
-        if c.rate.check().is_err() || c.ssid >= spec.ssids.len() {
-            return Err(format!(
-                "{}: a rate out of range, or no such SSID",
-                mac::format(c.mac)
-            ));
+        if !macs.insert(c.mac) {
+            return Err(why("listed twice"));
+        }
+        c.rate.check().map_err(|e| why(&e))?;
+        if c.ssid >= spec.ssids.len() {
+            return Err(why("on an SSID that is not listed"));
         }
     }
     Ok(())

@@ -1,18 +1,11 @@
 //! A sync: the shaping in place made the spec's, one limit at a time, and
-//! never half of one. The trees come first, each built whole or not at all
-//! (the firmware refuses one past its interface shapers); a limit whose tree
-//! was refused is refused with the firmware's reason, and so is one whose
-//! class it refuses, its own classes taken back. Classes no limit wants go
-//! before any is added (they free the firmware's nodes), trees no limit in
-//! place uses go last, with them their classes. Then the packets' tags, as
-//! one nftables transaction, and the connections whose tags changed are
-//! decelerated, so ECM accelerates them again with the new ones.
+//! never half of one, in the order the README gives ("Applying a sync").
 //!
 //! A tree is built only where none is: an existing tree's classes change in
 //! place, which leaves its other classes' traffic alone. A netdev made again
 //! (a new index) has lost its tree, so it is built again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use u6e_proto::ecm::{DEFUNCT_BY_IFACE, DEFUNCT_BY_MAC};
@@ -24,7 +17,7 @@ use u6e_proto::shaper::{Netdev, Outcome, Spec};
 use crate::check;
 use crate::host::Host;
 use crate::plan::{
-    self, Class, DEFAULT, DOWN, LINE_KBIT, Slots, TOP, Tags, TargetPlan, Tree, UP, UPLINK,
+    self, Class, DEFAULT, DOWN, LINE_KBIT, Slots, TOP, Tags, TargetPlan, Tree, UP, UPLINK, class_id,
 };
 
 /// What is in place, as the last sync left it.
@@ -50,22 +43,19 @@ pub struct Synced {
 /// Why a limit waits when the agent has no controller to confirm with.
 pub const UPLINK_WAITS: &str = "the uplink's tree waits for the controller's link";
 
-/// A class's rate arguments: rate and ceiling the same (a hard limit), the
-/// burst 10 ms of it, between 4 and 64 KiB.
-fn rate_args(kbit: u32) -> Vec<String> {
-    let burst = (u64::from(kbit) * 1000 / 8 / 100).clamp(4096, 65_536);
-    let (r, b) = (format!("{kbit}kbit"), burst.to_string());
-    ["rate", &r, "burst", &b, "crate", &r, "cburst", &b]
-        .map(String::from)
-        .to_vec()
-}
+/// The leaves' queues, with CoDel's own defaults (RFC 8289) for a target and
+/// an interval, and tc's for a length.
+const DEFAULT_LEAF: &str = "nssfq_codel target 5ms interval 100ms set_default accel_mode 0";
+const LIMIT_LEAF: &str = "nsscodel target 5ms interval 100ms limit 1000 accel_mode 0";
+/// A class's burst is 10 ms of its rate, within these: the slowest passes
+/// two full frames at once, the fastest no more than 64 KiB.
+const BURST_MIN: u64 = 4096;
+const BURST_MAX: u64 = 65_536;
 
-fn argv(parts: &[&str]) -> Vec<String> {
-    parts.iter().map(|s| (*s).to_owned()).collect()
-}
-
-fn id(major: u16, minor: u16) -> String {
-    format!("{major:x}:{minor:x}")
+/// A class's rate arguments: rate and ceiling the same, a hard limit.
+fn rate_args(kbit: u32) -> String {
+    let burst = (u64::from(kbit) * 1000 / 8 / 100).clamp(BURST_MIN, BURST_MAX);
+    format!("rate {kbit}kbit burst {burst} crate {kbit}kbit cburst {burst}")
 }
 
 /// The leaf's handle under class `minor` of tree `major`: the default's
@@ -78,53 +68,6 @@ fn leaf(major: u16, minor: u16) -> String {
     }
 }
 
-fn add_class<H: Host>(
-    h: &mut H,
-    dev: &str,
-    major: u16,
-    parent: &str,
-    minor: u16,
-    kbit: u32,
-) -> Result<(), String> {
-    let mut a = argv(&[
-        "class",
-        "add",
-        "dev",
-        dev,
-        "parent",
-        parent,
-        "classid",
-        &id(major, minor),
-        "nsshtb",
-    ]);
-    a.extend(rate_args(kbit));
-    h.tc(&a)?;
-    // The line-rate class holds classes, so it has no leaf.
-    if minor == TOP {
-        return Ok(());
-    }
-    let qdisc = if minor == DEFAULT {
-        "nssfq_codel target 5ms interval 100ms set_default accel_mode 0"
-    } else {
-        "nsscodel target 5ms interval 100ms limit 1000 accel_mode 0"
-    };
-    let mut q = argv(&[
-        "qdisc",
-        "add",
-        "dev",
-        dev,
-        "parent",
-        &id(major, minor),
-        "handle",
-        &leaf(major, minor),
-    ]);
-    q.extend(qdisc.split(' ').map(String::from));
-    h.tc(&q).map(drop).map_err(|e| {
-        let class = ["class", "del", "dev", dev, "classid", &id(major, minor)];
-        taken_back(e, h.tc(&argv(&class)))
-    })
-}
-
 /// `why` a step failed, with what taking back the ones before it left.
 fn taken_back<T>(why: String, undone: Result<T, String>) -> String {
     match undone {
@@ -133,20 +76,45 @@ fn taken_back<T>(why: String, undone: Result<T, String>) -> String {
     }
 }
 
+/// Logs why `what` was left as it was, if it was.
+fn logged(what: &str, done: Result<(), String>) {
+    if let Err(e) = done {
+        eprintln!("u6e-shaper: {what}: {e}");
+    }
+}
+
+/// Makes a class under its tree's line-rate class, with its leaf; the
+/// line-rate class itself is under the root, and holds classes, so no leaf.
+fn add_class<H: Host>(h: &mut H, c: &Class) -> Result<(), String> {
+    let (dev, id) = (&c.dev, class_id(c.major, c.minor));
+    let parent = if c.minor == TOP {
+        format!("{:x}:", c.major)
+    } else {
+        class_id(c.major, TOP)
+    };
+    let rate = rate_args(c.kbit);
+    h.tc(&format!(
+        "class add dev {dev} parent {parent} classid {id} nsshtb {rate}"
+    ))?;
+    let qdisc = match c.minor {
+        TOP => return Ok(()),
+        DEFAULT => DEFAULT_LEAF,
+        _ => LIMIT_LEAF,
+    };
+    let handle = leaf(c.major, c.minor);
+    h.tc(&format!(
+        "qdisc add dev {dev} parent {id} handle {handle} {qdisc}"
+    ))
+    .map(drop)
+    .map_err(|e| taken_back(e, h.tc(&format!("class del dev {dev} classid {id}"))))
+}
+
 fn del_class<H: Host>(h: &mut H, c: &Class) -> Result<(), String> {
-    let cid = id(c.major, c.minor);
-    let leaf = h.tc(&argv(&[
-        "qdisc",
-        "del",
-        "dev",
-        &c.dev,
-        "parent",
-        &cid,
-        "handle",
-        &leaf(c.major, c.minor),
-    ]));
+    let (dev, id) = (&c.dev, class_id(c.major, c.minor));
+    let handle = leaf(c.major, c.minor);
+    let leaf = h.tc(&format!("qdisc del dev {dev} parent {id} handle {handle}"));
     // A leaf an earlier try took is no reason to keep the class.
-    h.tc(&argv(&["class", "del", "dev", &c.dev, "classid", &cid]))
+    h.tc(&format!("class del dev {dev} classid {id}"))
         .map(drop)
         .map_err(|e| leaf.err().unwrap_or(e))
 }
@@ -155,10 +123,11 @@ fn del_class<H: Host>(h: &mut H, c: &Class) -> Result<(), String> {
 /// `classes`, what is in place, and so is tried again by the next sync.
 fn del_classes<H: Host>(h: &mut H, gone: Vec<Class>, classes: &mut Vec<Class>) {
     for c in gone {
-        if let Err(e) = del_class(h, &c) {
-            eprintln!("u6e-shaper: {} class {}: {e}", c.dev, id(c.major, c.minor));
-            classes.push(c);
+        let done = del_class(h, &c);
+        if done.is_err() {
+            classes.push(c.clone());
         }
+        logged(&format!("{} class {:x}", c.dev, c.minor), done);
     }
 }
 
@@ -169,84 +138,97 @@ fn change_class<H: Host>(
     minor: u16,
     kbit: u32,
 ) -> Result<(), String> {
-    let mut a = argv(&[
-        "class",
-        "change",
-        "dev",
-        dev,
-        "parent",
-        &id(major, TOP),
-        "classid",
-        &id(major, minor),
-        "nsshtb",
-    ]);
-    a.extend(rate_args(kbit));
-    h.tc(&a).map(drop)
+    let (top, id, rate) = (
+        class_id(major, TOP),
+        class_id(major, minor),
+        rate_args(kbit),
+    );
+    h.tc(&format!(
+        "class change dev {dev} parent {top} classid {id} nsshtb {rate}"
+    ))
+    .map(drop)
+}
+
+/// Gives the class `c`, which is in place, the rate `kbit`.
+fn set_rate<H: Host>(h: &mut H, c: &mut Class, kbit: u32) -> Result<(), String> {
+    if c.kbit != kbit {
+        change_class(h, &c.dev, c.major, c.minor, kbit)
+            .map_err(|e| format!("the NSS firmware refused a class on {}: {e}", c.dev))?;
+        c.kbit = kbit;
+    }
+    Ok(())
+}
+
+/// Gives the default class of `t` the rate `kbit`.
+fn set_default<H: Host>(h: &mut H, t: &mut Tree, kbit: u32) -> Result<(), String> {
+    if t.default_kbit != kbit {
+        let dev = &t.dev.name;
+        change_class(h, dev, t.major, DEFAULT, kbit)
+            .map_err(|e| format!("the NSS firmware refused {dev}'s default class: {e}"))?;
+        t.default_kbit = kbit;
+    }
+    Ok(())
 }
 
 fn del_root<H: Host>(h: &mut H, dev: &str) -> Result<(), String> {
-    h.tc(&argv(&["qdisc", "del", "dev", dev, "root"])).map(drop)
+    h.tc(&format!("qdisc del dev {dev} root")).map(drop)
 }
 
 /// Whether `dev`'s root is an NSS qdisc.
 fn nss_root<H: Host>(h: &mut H, dev: &str) -> bool {
-    h.tc(&argv(&["qdisc", "show", "dev", dev, "root"]))
+    h.tc(&format!("qdisc show dev {dev} root"))
         .is_ok_and(|out| out.starts_with("qdisc nss"))
 }
 
 /// Builds the tree `major:` on `dev` whole: root, line-rate class, default
 /// class and its leaf; nothing of it stays when a step is refused.
-fn build<H: Host>(h: &mut H, dev: &str, major: u16) -> Result<(), String> {
+fn build<H: Host>(h: &mut H, dev: &Netdev, major: u16) -> Result<Tree, String> {
     if let Some(why) = h.held_off() {
         return Err(why.into());
     }
-    if nss_root(h, dev) {
+    let name = &dev.name;
+    if nss_root(h, name) {
         // A tree no state knows of (the state's file was lost): made afresh.
-        del_root(h, dev)?;
+        del_root(h, name)?;
     }
-    let root = argv(&[
-        "qdisc",
-        "add",
-        "dev",
-        dev,
-        "root",
-        "handle",
-        &format!("{major:x}:"),
-        "nsshtb",
-        "accel_mode",
-        "0",
-    ]);
-    h.tc(&root).map_err(|e| {
+    h.tc(&format!(
+        "qdisc add dev {name} root handle {major:x}: nsshtb accel_mode 0"
+    ))
+    .map_err(|e| {
         format!(
-            "the NSS firmware took no shaper on {dev} ({e}); it has one interface shaper \
+            "the NSS firmware took no shaper on {name} ({e}); it has one interface shaper \
              unless the image gives it memory for more (NSS_SHAPERS)"
         )
     })?;
-    let rest = add_class(h, dev, major, &format!("{major:x}:"), TOP, LINE_KBIT)
-        .and_then(|()| add_class(h, dev, major, &id(major, TOP), DEFAULT, LINE_KBIT));
-    if let Err(e) = rest {
-        let e = taken_back(e, del_root(h, dev));
-        return Err(format!("the NSS firmware refused {dev}'s tree: {e}"));
+    for minor in [TOP, DEFAULT] {
+        let class = Class {
+            dev: name.clone(),
+            major,
+            minor,
+            kbit: LINE_KBIT,
+        };
+        if let Err(e) = add_class(h, &class) {
+            let e = taken_back(e, del_root(h, name));
+            return Err(format!("the NSS firmware refused {name}'s tree: {e}"));
+        }
     }
-    Ok(())
+    Ok(Tree {
+        dev: dev.clone(),
+        major,
+        default_kbit: LINE_KBIT,
+    })
 }
 
 /// The bytes `tc` counted for class `major:minor` of `dev`; 0 when it shows
 /// none, which the agent then says is not enforced.
 fn class_bytes<H: Host>(h: &mut H, dev: &str, major: u16, minor: u16) -> u64 {
-    let out = h.tc(&argv(&[
-        "-s",
-        "class",
-        "show",
-        "dev",
-        dev,
-        "classid",
-        &id(major, minor),
-    ]));
-    let out = out.unwrap_or_else(|e| {
-        eprintln!("u6e-shaper: {dev} class {}: {e}", id(major, minor));
-        String::new()
-    });
+    let id = class_id(major, minor);
+    let out = h
+        .tc(&format!("-s class show dev {dev} classid {id}"))
+        .unwrap_or_else(|e| {
+            eprintln!("u6e-shaper: {dev} class {id}: {e}");
+            String::new()
+        });
     let sent = out.split("Sent ").nth(1).and_then(|r| r.split(' ').next());
     sent.and_then(|n| n.parse().ok()).unwrap_or(0)
 }
@@ -287,8 +269,7 @@ fn counted<H: Host>(h: &mut H, p: &TargetPlan) -> (u64, u64) {
 
 /// Each limit's outcome, its bytes counted again.
 pub fn counters<H: Host>(h: &mut H, state: &State) -> Vec<Outcome> {
-    let uplink = uplink(h);
-    let plans = plan::targets(&state.spec, &state.slots, &uplink);
+    let plans = plan::targets(&state.spec, &state.slots, &uplink(&h.netdevs()));
     let mut out = state.outcomes.clone();
     for o in out.iter_mut().filter(|o| o.ok) {
         if let Some(p) = plans.iter().find(|p| p.target == o.target) {
@@ -298,8 +279,9 @@ pub fn counters<H: Host>(h: &mut H, state: &State) -> Vec<Outcome> {
     out
 }
 
-fn uplink<H: Host>(h: &mut H) -> Netdev {
-    let found = h.netdevs().into_iter().find(|d| d.name == UPLINK);
+/// The uplink among `devs`; without it, one no netdev is.
+fn uplink(devs: &[Netdev]) -> Netdev {
+    let found = devs.iter().find(|d| d.name == UPLINK).cloned();
     found.unwrap_or(Netdev {
         name: UPLINK.into(),
         ifindex: 0,
@@ -310,82 +292,82 @@ fn same(a: &Class, b: &Class) -> bool {
     a.dev == b.dev && a.major == b.major && a.minor == b.minor
 }
 
-/// One limit's classes and default rates put in place, or none of them.
+/// Whether the class `c` is one of the tree `t`'s.
+fn on_tree(c: &Class, t: &Tree) -> bool {
+    t.dev.name == c.dev && t.major == c.major
+}
+
+/// One limit's classes and default rates put in place, or none of them: what
+/// the firmware will not take back stays in `classes` and `trees` as it is.
 fn place<H: Host>(
     h: &mut H,
     p: &TargetPlan,
     classes: &mut Vec<Class>,
     trees: &mut [Tree],
 ) -> Result<(), String> {
-    let mut added: Vec<Class> = Vec::new();
-    let mut changed: Vec<(usize, u32)> = Vec::new();
-    let mut defaults: Vec<(usize, u32)> = Vec::new();
-    let mut result = Ok(());
-    for c in &p.classes {
-        let step = match classes.iter().position(|x| same(x, c)) {
-            Some(i) if classes[i].kbit == c.kbit => Ok(()),
-            Some(i) => change_class(h, &c.dev, c.major, c.minor, c.kbit).map(|()| {
-                changed.push((i, classes[i].kbit));
-                classes[i].kbit = c.kbit;
-            }),
-            None => add_class(h, &c.dev, c.major, &id(c.major, TOP), c.minor, c.kbit)
-                .map(|()| added.push(c.clone())),
-        };
-        if let Err(e) = step {
-            result = Err(format!(
-                "the NSS firmware refused a class on {}: {e}",
-                c.dev
-            ));
-            break;
+    let before = classes.clone();
+    let defaults: Vec<u32> = trees.iter().map(|t| t.default_kbit).collect();
+    let placed = put(h, p, classes, trees);
+    if placed.is_err() {
+        let added = classes.split_off(before.len());
+        for (c, was) in classes.iter_mut().zip(&before) {
+            logged("putting a rate back", set_rate(h, c, was.kbit));
         }
-    }
-    if result.is_ok() {
-        for (dev, kbit) in &p.defaults {
-            let Some(i) = trees
-                .iter()
-                .position(|t| t.dev.name == *dev && t.major == DOWN)
-            else {
-                continue;
-            };
-            if trees[i].default_kbit == *kbit {
-                continue;
-            }
-            if let Err(e) = change_class(h, dev, DOWN, DEFAULT, *kbit) {
-                result = Err(format!(
-                    "the NSS firmware refused {dev}'s default class: {e}"
-                ));
-                break;
-            }
-            defaults.push((i, trees[i].default_kbit));
-            trees[i].default_kbit = *kbit;
-        }
-    }
-    if result.is_err() {
-        // A rate that will not go back stays in the state as it is.
-        for (i, kbit) in changed {
-            let c = &mut classes[i];
-            match change_class(h, &c.dev, c.major, c.minor, kbit) {
-                Ok(()) => c.kbit = kbit,
-                Err(e) => eprintln!("u6e-shaper: {} class {}: {e}", c.dev, id(c.major, c.minor)),
-            }
-        }
-        for (i, kbit) in defaults {
-            let t = &mut trees[i];
-            match change_class(h, &t.dev.name, DOWN, DEFAULT, kbit) {
-                Ok(()) => t.default_kbit = kbit,
-                Err(e) => eprintln!("u6e-shaper: {}'s default class: {e}", t.dev.name),
-            }
+        for (t, was) in trees.iter_mut().zip(defaults) {
+            logged("putting a rate back", set_default(h, t, was));
         }
         del_classes(h, added, classes);
-    } else {
-        classes.extend(added);
     }
-    result
+    placed
 }
 
-/// Makes the shaping `spec`'s, from `cur`.
-/// Makes the shaping `spec`'s; `away`, the agent has no controller to
-/// confirm with, so the uplink's tree is not built (its limits wait).
+/// [`place`] up to the first step refused.
+fn put<H: Host>(
+    h: &mut H,
+    p: &TargetPlan,
+    classes: &mut Vec<Class>,
+    trees: &mut [Tree],
+) -> Result<(), String> {
+    for c in &p.classes {
+        if let Some(x) = classes.iter_mut().find(|x| same(x, c)) {
+            set_rate(h, x, c.kbit)?;
+        } else {
+            add_class(h, c)
+                .map_err(|e| format!("the NSS firmware refused a class on {}: {e}", c.dev))?;
+            classes.push(c.clone());
+        }
+    }
+    for (dev, kbit) in &p.defaults {
+        let mut on = trees.iter_mut().filter(|t| t.major == DOWN);
+        if let Some(t) = on.find(|t| t.dev.name == *dev) {
+            set_default(h, t, *kbit)?;
+        }
+    }
+    Ok(())
+}
+
+/// The limits a sync refused so far, each with its first reason.
+#[derive(Default)]
+struct Refused(BTreeMap<LimitTarget, String>);
+
+impl Refused {
+    fn add(&mut self, p: &TargetPlan, why: &str) {
+        self.0
+            .entry(p.target.clone())
+            .or_insert_with(|| why.to_owned());
+    }
+
+    /// Those of `plans` it does not hold.
+    fn others<'a>(&self, plans: &'a [TargetPlan]) -> Vec<&'a TargetPlan> {
+        let mut others = plans.iter().collect::<Vec<_>>();
+        others.retain(|p| !self.0.contains_key(&p.target));
+        others
+    }
+}
+
+/// Makes the shaping `spec`'s, from `cur`; `away`, the agent has no
+/// controller to confirm with, so the uplink's tree is not built (its limits
+/// wait).
 pub fn sync<H: Host>(h: &mut H, cur: &State, spec: &Spec, away: bool) -> Result<Synced, String> {
     check::check(spec)?;
     let devs = h.netdevs();
@@ -393,230 +375,146 @@ pub fn sync<H: Host>(h: &mut H, cur: &State, spec: &Spec, away: bool) -> Result<
     // Ports and VLANs that went since the agent looked are left out.
     let mut spec = spec.clone();
     for s in &mut spec.ssids {
-        s.ports.retain(|p| exists(p));
+        s.ports.retain(exists);
     }
-    spec.vlans.retain(|v| exists(v));
+    spec.vlans.retain(exists);
     let slots = cur.slots.assign(&spec);
-    let uplink = devs.iter().find(|d| d.name == UPLINK).cloned();
-    let uplink = uplink.unwrap_or(Netdev {
-        name: UPLINK.into(),
-        ifindex: 0,
-    });
-    let plans = plan::targets(&spec, &slots, &uplink);
-    let mut refused: BTreeMap<LimitTarget, String> = BTreeMap::new();
+    let plans = plan::targets(&spec, &slots, &uplink(&devs));
+    let mut refused = Refused::default();
     for p in &plans {
         if let Some((d, _)) = p.trees.iter().find(|(d, _)| !exists(d)) {
-            refused.insert(p.target.clone(), format!("{} is not on the AP", d.name));
+            refused.add(p, &format!("{} is not on the AP", d.name));
         }
     }
 
     // The trees, those in place kept.
-    let mut wanted: Vec<(Netdev, u16)> = Vec::new();
-    for p in plans.iter().filter(|p| !refused.contains_key(&p.target)) {
-        for t in &p.trees {
-            if !wanted.contains(t) {
-                wanted.push(t.clone());
-            }
+    let mut wanted: Vec<&(Netdev, u16)> = Vec::new();
+    for t in refused.others(&plans).iter().flat_map(|p| &p.trees) {
+        if !wanted.contains(&t) {
+            wanted.push(t);
         }
     }
     let mut trees: Vec<Tree> = Vec::new();
-    let mut built: Vec<(String, u16)> = Vec::new();
-    for (dev, major) in wanted {
-        if let Some(t) = cur.trees.iter().find(|t| t.is(&dev, major)) {
-            trees.push(t.clone());
+    let mut built = false;
+    for t in wanted {
+        let (dev, major) = t;
+        if let Some(there) = cur.trees.iter().find(|k| k.is(dev, *major)) {
+            trees.push(there.clone());
             continue;
         }
-        if away && dev.name == UPLINK {
-            for p in plans
-                .iter()
-                .filter(|p| p.trees.contains(&(dev.clone(), major)))
-            {
-                refused
-                    .entry(p.target.clone())
-                    .or_insert_with(|| UPLINK_WAITS.into());
+        let made = if away && dev.name == UPLINK {
+            Err(UPLINK_WAITS.into())
+        } else {
+            build(h, dev, *major)
+        };
+        match made {
+            Ok(tree) => {
+                built |= dev.name == UPLINK;
+                trees.push(tree);
             }
-            continue;
-        }
-        match build(h, &dev.name, major) {
-            Ok(()) => {
-                built.push((dev.name.clone(), major));
-                trees.push(Tree {
-                    dev,
-                    major,
-                    default_kbit: LINE_KBIT,
-                });
-            }
-            Err(e) => {
-                for p in plans
-                    .iter()
-                    .filter(|p| p.trees.contains(&(dev.clone(), major)))
-                {
-                    refused.entry(p.target.clone()).or_insert_with(|| e.clone());
+            Err(why) => {
+                for p in plans.iter().filter(|p| p.trees.contains(t)) {
+                    refused.add(p, &why);
                 }
             }
         }
     }
 
     // The classes of the trees kept; those no limit wants go first.
-    let on_tree = |c: &Class, trees: &[Tree]| {
-        trees
-            .iter()
-            .any(|t| t.dev.name == c.dev && t.major == c.major)
+    let kept = |c: &&Class| {
+        let mut on = trees.iter().filter(|t| on_tree(c, t));
+        on.any(|t| cur.trees.contains(t))
     };
-    let kept: Vec<Tree> = trees
-        .iter()
-        .filter(|t| cur.trees.contains(t))
-        .cloned()
-        .collect();
-    let want: Vec<&Class> = plans
-        .iter()
-        .filter(|p| !refused.contains_key(&p.target))
-        .flat_map(|p| &p.classes)
-        .collect();
-    let (mut classes, stale): (Vec<Class>, Vec<Class>) = cur
-        .classes
-        .iter()
-        .filter(|c| on_tree(c, &kept))
-        .cloned()
-        .partition(|c| want.iter().any(|w| same(w, c)));
+    let placed = refused.others(&plans);
+    let want = |c: &Class| placed.iter().any(|p| p.classes.iter().any(|w| same(w, c)));
+    let (mut classes, stale): (Vec<Class>, Vec<Class>) =
+        cur.classes.iter().filter(kept).cloned().partition(want);
     del_classes(h, stale, &mut classes);
-    for p in &plans {
-        if !refused.contains_key(&p.target)
-            && let Err(e) = place(h, p, &mut classes, &mut trees)
-        {
-            refused.insert(p.target.clone(), e);
+    for p in placed {
+        if let Err(e) = place(h, p, &mut classes, &mut trees) {
+            refused.add(p, &e);
         }
     }
     // A default class no SSID in place limits runs at the line's rate again.
-    let limited: Vec<String> = plans
-        .iter()
-        .filter(|p| !refused.contains_key(&p.target))
-        .flat_map(|p| p.defaults.iter().map(|(d, _)| d.clone()))
-        .collect();
-    for t in trees
-        .iter_mut()
-        .filter(|t| t.major == DOWN && t.default_kbit != LINE_KBIT)
-    {
-        if !limited.contains(&t.dev.name) {
-            match change_class(h, &t.dev.name, DOWN, DEFAULT, LINE_KBIT) {
-                Ok(()) => t.default_kbit = LINE_KBIT,
-                Err(e) => eprintln!("u6e-shaper: {}'s default class: {e}", t.dev.name),
-            }
+    let placed = refused.others(&plans);
+    for t in trees.iter_mut().filter(|t| t.major == DOWN) {
+        let mut defaults = placed.iter().flat_map(|p| &p.defaults);
+        if !defaults.any(|(dev, _)| *dev == t.dev.name) {
+            logged("lifting a limit", set_default(h, t, LINE_KBIT));
         }
     }
 
     // The packets' tags.
-    let ok = |t: &LimitTarget| !refused.contains_key(t);
-    let mut tags = plan::tags(&spec, &slots, ok);
+    let mut tags = plan::tags(&spec, &slots, |t| !refused.0.contains_key(t));
     if tags != cur.tags
         && let Err(e) = h.nft(&plan::ruleset(&tags))
     {
-        let why = format!("the tags were refused: {e}");
         for p in &plans {
-            refused
-                .entry(p.target.clone())
-                .or_insert_with(|| why.clone());
+            refused.add(p, &format!("the tags were refused: {e}"));
         }
         tags = cur.tags.clone();
     }
 
-    // Trees no limit in place uses, those of before that went too.
-    let used: Vec<(String, u16)> = plans
-        .iter()
-        .filter(|p| !refused.contains_key(&p.target))
-        .flat_map(|p| p.trees.iter().map(|(d, m)| (d.name.clone(), *m)))
-        .collect();
-    let gone: Vec<Tree> = trees
-        .iter()
-        .filter(|t| !used.contains(&(t.dev.name.clone(), t.major)))
-        .cloned()
-        .chain(
-            cur.trees
-                .iter()
-                .filter(|t| exists(&t.dev) && !trees.iter().any(|k| k.is(&t.dev, t.major)))
-                .cloned(),
-        )
-        .collect();
-    for t in &gone {
-        if let Err(e) = del_root(h, &t.dev.name) {
-            eprintln!("u6e-shaper: {}'s tree: {e}", t.dev.name);
-        }
+    // Trees no limit in place uses go last, those of before that went too.
+    let placed = refused.others(&plans);
+    let used = |t: &Tree| {
+        let mut on = placed.iter().flat_map(|p| &p.trees);
+        on.any(|(dev, major)| t.is(dev, *major))
+    };
+    let (trees, unused): (Vec<Tree>, Vec<Tree>) = trees.into_iter().partition(used);
+    let before = cur.trees.iter().filter(|t| {
+        let mut now = trees.iter().chain(&unused);
+        exists(&t.dev) && !now.any(|k| k.is(&t.dev, t.major))
+    });
+    for t in unused.iter().chain(before) {
+        logged(&format!("{}'s tree", t.dev.name), del_root(h, &t.dev.name));
     }
-    trees.retain(|t| used.contains(&(t.dev.name.clone(), t.major)));
-    classes.retain(|c| on_tree(c, &trees));
-    built.retain(|b| trees.iter().any(|t| (t.dev.name.clone(), t.major) == *b));
+    classes.retain(|c| trees.iter().any(|t| on_tree(c, t)));
 
     decelerate(h, &cur.tags, &tags);
 
-    let mut outcomes = Vec::new();
-    for p in &plans {
-        let o = match refused.get(&p.target) {
-            Some(why) => Outcome {
-                target: p.target.clone(),
-                ok: false,
-                detail: why.clone(),
-                down_bytes: 0,
-                up_bytes: 0,
-            },
-            None => {
-                let (down_bytes, up_bytes) = counted(h, p);
-                Outcome {
-                    target: p.target.clone(),
-                    ok: true,
-                    detail: where_(p),
-                    down_bytes,
-                    up_bytes,
-                }
-            }
-        };
-        outcomes.push(o);
-    }
-    let state = State {
-        spec,
-        slots,
-        trees,
-        classes,
-        tags,
-        outcomes,
+    let outcome = |p: &TargetPlan| {
+        let why = refused.0.get(&p.target);
+        let (down_bytes, up_bytes) = why.map_or_else(|| counted(h, p), |_| (0, 0));
+        Outcome {
+            target: p.target.clone(),
+            ok: why.is_none(),
+            detail: why.map_or_else(|| where_(p), String::clone),
+            down_bytes,
+            up_bytes,
+        }
     };
+    let outcomes = plans.iter().map(outcome).collect();
     Ok(Synced {
-        state,
-        built: built.iter().any(|(d, _)| d == UPLINK),
+        built: built && trees.iter().any(|t| t.dev.name == UPLINK),
+        state: State {
+            spec,
+            slots,
+            trees,
+            classes,
+            tags,
+            outcomes,
+        },
     })
 }
 
 /// Decelerates the connections whose tags changed from `old` to `new`: a
 /// client's by its MAC, an SSID's by each of its ports.
 fn decelerate<H: Host>(h: &mut H, old: &Tags, new: &Tags) {
-    let mut macs: Vec<[u8; 6]> = Vec::new();
-    for (m, down, up) in &new.clients {
-        if !old.clients.contains(&(*m, *down, *up)) {
-            macs.push(*m);
-        }
-    }
-    for (m, ..) in &old.clients {
-        if !new.clients.iter().any(|(n, ..)| n == m) {
-            macs.push(*m);
-        }
-    }
-    let mut ports: Vec<&String> = Vec::new();
-    for (name, up, p) in &new.ssids {
-        if !old.ssids.iter().any(|(n, u, _)| n == name && u == up) {
-            ports.extend(p);
-        }
-    }
-    for (name, _, p) in &old.ssids {
-        if !new.ssids.iter().any(|(n, ..)| n == name) {
-            ports.extend(p);
+    let mut macs: BTreeSet<[u8; 6]> = BTreeSet::new();
+    let mut ports: BTreeSet<&String> = BTreeSet::new();
+    for (these, others) in [(new, old), (old, new)] {
+        let clients = these.clients.iter().filter(|c| !others.clients.contains(c));
+        macs.extend(clients.map(|(m, ..)| *m));
+        for (name, up, on) in &these.ssids {
+            if !others.ssids.iter().any(|(n, u, _)| n == name && u == up) {
+                ports.extend(on);
+            }
         }
     }
     for m in macs {
-        if let Err(e) = h.decelerate(DEFUNCT_BY_MAC, &mac::format(m)) {
-            eprintln!("u6e-shaper: {e}");
-        }
+        logged("a client", h.decelerate(DEFUNCT_BY_MAC, &mac::format(m)));
     }
-    ports.sort();
-    ports.dedup();
     for p in ports {
         // A port that went has no connection left to decelerate.
         let _ = h.decelerate(DEFUNCT_BY_IFACE, p);
@@ -626,16 +524,11 @@ fn decelerate<H: Host>(h: &mut H, old: &Tags, new: &Tags) {
 /// Takes every shaper and tag down, whatever any state says: the NSS roots
 /// of the uplink and of every BSS, and the table.
 pub fn teardown<H: Host>(h: &mut H) {
-    let script = plan::ruleset(&Tags::default());
-    if let Err(e) = h.nft(&script) {
-        eprintln!("u6e-shaper: the tags' table: {e}");
-    }
+    logged("the tags' table", h.nft(&plan::ruleset(&Tags::default())));
     let devs = h.netdevs();
     for d in devs.iter().filter(|d| d.name == UPLINK || vap(&d.name)) {
-        if nss_root(h, &d.name)
-            && let Err(e) = del_root(h, &d.name)
-        {
-            eprintln!("u6e-shaper: {}'s tree: {e}", d.name);
+        if nss_root(h, &d.name) {
+            logged(&format!("{}'s tree", d.name), del_root(h, &d.name));
         }
     }
 }
@@ -713,9 +606,9 @@ pub mod tests {
             None
         }
 
-        fn tc(&mut self, a: &[String]) -> Result<String, String> {
-            self.log.push(a.join(" "));
-            let s: Vec<&str> = a.iter().map(String::as_str).collect();
+        fn tc(&mut self, args: &str) -> Result<String, String> {
+            self.log.push(args.to_owned());
+            let s: Vec<&str> = args.split(' ').collect();
             match s[..] {
                 ["qdisc", "show", "dev", d, "root"] => Ok(if self.roots.contains(d) {
                     "qdisc nsshtb 1: root refcnt 2 \n".to_owned()

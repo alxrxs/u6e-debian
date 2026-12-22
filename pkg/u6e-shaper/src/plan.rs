@@ -1,33 +1,19 @@
 //! The shaping a spec asks for, worked out without touching anything.
 //!
-//! Download is shaped on each BSS's netdev (an AP/VLAN netdev takes no
-//! shaper: its firmware node refuses one), upload on the uplink, by NSS
-//! `nsshtb` trees of the shape the firmware was seen to take: a root (`1:`
-//! on a BSS, `2:` on the uplink), a line-rate class (`x:1`), and under it
-//! the default class (`x:ffff`, with the `set_default` leaf the unlimited
-//! traffic goes to) and one class per limit, each with its own leaf. A
-//! client's own limit replaces its SSID's, direction by direction: on a BSS
-//! the SSID's download limit is the default class's rate, which only the
-//! clients without one of their own share; on the uplink the SSID's upload
-//! has a class of its own (`2:100+k`), and a client's own a class beside it
-//! (`1:1000+n`, `2:1000+n`), its slot `n` kept as long as it is limited so
-//! that the classes its connections are tagged with stay.
-//!
-//! The NSS takes a connection's class from its QoS tag, which ECM takes
-//! from the first packet of each direction (`skb->priority`, our ECM patch
-//! 903): the nftables `netdev` table tags the limited clients' packets as
-//! they come in from the Wi-Fi ports (upload) and the VLAN netdevs
-//! (download), both directions, an unlimited direction with its tree's
-//! default, so every connection of the client opts in by its first packet;
-//! and the ports of an SSID with an upload limit with its class.
+//! The trees, their classes and how packets are tagged with them are in the
+//! README ("How limits are shaped"); the shape is the one the firmware was
+//! seen to take.
 
 use serde::{Deserialize, Serialize};
 use u6e_proto::msg::{CLIENT_LIMITS_MAX, LimitTarget, SSID_LIMITS_MAX};
 use u6e_proto::shaper::{Netdev, Spec};
 use u6e_proto::{mac, nft};
 
+/// The major numbers: a BSS's tree, for download, and the uplink's.
 pub const DOWN: u16 = 1;
 pub const UP: u16 = 2;
+/// The minor numbers every tree has: the line-rate class's, over all others,
+/// and the default class's, where unlimited traffic goes.
 pub const TOP: u16 = 1;
 pub const DEFAULT: u16 = 0xffff;
 /// Faster than any port of the AP: the line-rate classes'.
@@ -202,6 +188,11 @@ pub fn targets(spec: &Spec, slots: &Slots, uplink: &Netdev) -> Vec<TargetPlan> {
     out
 }
 
+/// A class as `tc` and nftables name it.
+pub fn class_id(major: u16, minor: u16) -> String {
+    format!("{major:x}:{minor:x}")
+}
+
 /// A class as a QoS tag (`skb->priority`).
 pub fn tag(major: u16, minor: u16) -> u32 {
     u32::from(major) << 16 | u32::from(minor)
@@ -270,8 +261,9 @@ pub fn tags(spec: &Spec, slots: &Slots, ok: impl Fn(&LimitTarget) -> bool) -> Ta
 /// The table's name, its family's.
 pub const TABLE: &str = "netdev u6e-shaper";
 
-fn classid(t: u32) -> String {
-    format!("{:x}:{:x}", t >> 16, t & 0xffff)
+/// The class whose tag is `t`.
+fn tagged(t: u32) -> String {
+    class_id((t >> 16) as u16, t as u16)
 }
 
 /// The nftables script that makes the table `t` (or no table, without a
@@ -283,7 +275,7 @@ pub fn ruleset(t: &Tags) -> String {
     let (mut up, mut down) = (String::new(), String::new());
     for (m, to, from) in &t.clients {
         let m = mac::format(*m);
-        let tag = |t| format!("meta priority set {} accept", classid(t));
+        let tag = |t| format!("meta priority set {} accept", tagged(t));
         up += &format!("\t\tether saddr {m} {}\n", tag(*from));
         down += &format!("\t\tether daddr {m} {}\n", tag(*to));
     }
@@ -291,7 +283,7 @@ pub fn ruleset(t: &Tags) -> String {
         let ports = nft::devices(ports);
         up += &format!(
             "\t\tiifname {{ {ports} }} meta priority set {}\n",
-            classid(*tag)
+            tagged(*tag)
         );
     }
     let s = nft::chain("up", &t.up_devs, 0, &up) + &nft::chain("down", &t.down_devs, 0, &down);

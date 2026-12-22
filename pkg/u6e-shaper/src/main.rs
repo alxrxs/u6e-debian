@@ -8,14 +8,10 @@
 //!
 //! `serve` answers one request on the connection systemd passes as stdin
 //! (`u6e_proto::shaper`), a member of the agent's group's only. A sync keeps
-//! the state before it in a pending file until it is done; one that built
-//! the uplink's tree is done only once the agent confirms it within 20 s (its
-//! link to the controller still flows through the uplink), and is undone
-//! otherwise; a sync while the agent has no controller builds no tree there.
-//! `revert`, the unit's last step whatever ended it, undoes a sync the helper
-//! died in. Undoing is a rebuild: every tree and the tags are taken down and
-//! the state before is synced again from its spec (`apply::revert`). The
-//! state lives in /run: a reboot clears it, and the NSS with it.
+//! the state before it in a pending file until it is done, or confirmed when
+//! it built the uplink's tree; `revert`, the unit's last step whatever ended
+//! it, undoes one the helper died in. The state lives in /run: a reboot
+//! clears it, and the NSS with it.
 
 mod apply;
 mod check;
@@ -43,11 +39,11 @@ use host::{Host, System};
 const REQUEST_WAIT: Duration = Duration::from_secs(10);
 /// The helper's lock, beside its socket: one request at a time.
 const LOCK: &str = "lock";
+/// The state before the sync under way, beside it too.
+const PENDING: &str = "pending";
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    // The helper's directory: its socket, its lock, its state and a sync's
-    // pending state.
     let dir = Path::new(SOCKET).with_file_name("");
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["serve"] => serve(&dir),
@@ -84,17 +80,17 @@ fn handle<H: Host>(h: &mut H, dir: &Path, conn: &mut UnixStream, req: Request) -
     let away = matches!(req, Request::SyncAway(_));
     match req {
         Request::Sync(spec) | Request::SyncAway(spec) => {
-            store(&dir.join("pending"), &cur)?;
+            store(&dir.join(PENDING), &cur)?;
             let synced = match apply::sync(h, &cur, &spec, away) {
                 Ok(s) => s,
                 Err(why) => {
-                    remove(&dir.join("pending"))?;
+                    remove(&dir.join(PENDING))?;
                     return write_frame(conn, &Reply::Refused(why));
                 }
             };
             store(&dir.join(STATE), &synced.state)?;
             if !synced.built {
-                remove(&dir.join("pending"))?;
+                remove(&dir.join(PENDING))?;
             }
             let outcomes = synced.state.outcomes.clone();
             let reply = Reply::Synced {
@@ -106,7 +102,7 @@ fn handle<H: Host>(h: &mut H, dir: &Path, conn: &mut UnixStream, req: Request) -
                 conn.set_read_timeout(Some(Duration::from_secs(CONFIRM_SECS)))?;
                 match read_frame::<_, Request>(conn) {
                     Ok(Request::Confirm) => {
-                        remove(&dir.join("pending"))?;
+                        remove(&dir.join(PENDING))?;
                         write_frame(conn, &Reply::Done)?;
                     }
                     other => {
@@ -127,12 +123,12 @@ fn handle<H: Host>(h: &mut H, dir: &Path, conn: &mut UnixStream, req: Request) -
 
 /// Puts back the state a sync left pending, if one did.
 fn revert_pending<H: Host>(h: &mut H, dir: &Path) -> io::Result<()> {
-    let Some(prev) = load::<State>(&dir.join("pending"))? else {
+    let Some(prev) = load::<State>(&dir.join(PENDING))? else {
         return Ok(());
     };
     let back = apply::revert(h, &prev);
     store(&dir.join(STATE), &back)?;
-    remove(&dir.join("pending"))?;
+    remove(&dir.join(PENDING))?;
     let held = |s: &State| s.outcomes.iter().filter(|o| o.ok).count();
     let (now, before) = (held(&back), held(&prev));
     eprintln!("u6e-shaper: the last sync is undone: {now} of the {before} limits before it hold");
@@ -208,7 +204,7 @@ mod tests {
         assert!(matches!(&got[0], Reply::Synced { confirm: true, .. }));
         assert_eq!(got[1], Reply::Done);
         assert!(h.roots.contains("lan"));
-        assert!(!d.path().join("pending").exists());
+        assert!(!d.path().join(PENDING).exists());
         let state: State = load(&d.path().join(STATE)).unwrap().unwrap();
         assert_eq!(state.trees.len(), 3);
     }
@@ -223,7 +219,7 @@ mod tests {
         });
         assert!(matches!(&got[0], Reply::Synced { confirm: true, .. }));
         assert!(h.roots.is_empty() && h.classes.is_empty() && h.table.is_none());
-        assert!(!d.path().join("pending").exists());
+        assert!(!d.path().join(PENDING).exists());
         let state: State = load(&d.path().join(STATE)).unwrap().unwrap();
         assert_eq!(state, apply::revert(&mut Fake::new(), &State::default()));
     }
@@ -235,7 +231,7 @@ mod tests {
         let got = exchange(&mut h, d.path(), Request::Sync(Spec::default()), replies);
         assert_eq!(got.len(), 1);
         assert!(matches!(&got[0], Reply::Synced { confirm: false, .. }));
-        assert!(!d.path().join("pending").exists());
+        assert!(!d.path().join(PENDING).exists());
     }
 
     #[test]
@@ -245,14 +241,14 @@ mod tests {
         let before = apply::sync(&mut h, &State::default(), &Spec::default(), false)
             .unwrap()
             .state;
-        store(&d.path().join("pending"), &before).unwrap();
+        store(&d.path().join(PENDING), &before).unwrap();
         // What the dead sync built.
         let dead = apply::sync(&mut h, &before, &spec(), false).unwrap().state;
         store(&d.path().join(STATE), &dead).unwrap();
         assert!(!h.roots.is_empty());
         revert_pending(&mut h, d.path()).unwrap();
         assert!(h.roots.is_empty() && h.table.is_none());
-        assert!(!d.path().join("pending").exists());
+        assert!(!d.path().join(PENDING).exists());
         // Nothing pending: nothing to do.
         h.log.clear();
         revert_pending(&mut h, d.path()).unwrap();
@@ -291,6 +287,6 @@ mod tests {
         s.clients[0].mac = [0xff; 6];
         let got = exchange(&mut h, d.path(), Request::Sync(s), replies);
         assert!(matches!(&got[..], [Reply::Refused(_)]));
-        assert!(!d.path().join("pending").exists() && h.log.is_empty());
+        assert!(!d.path().join(PENDING).exists() && h.log.is_empty());
     }
 }

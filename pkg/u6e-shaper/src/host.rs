@@ -1,6 +1,6 @@
 //! What the shaper does to the AP, behind one trait the tests fake: `tc` and
-//! `nft` run by argument vector (never a shell), ECM's
-//! deceleration, and the AP's netdevs as sysfs lists them.
+//! `nft` run by argument vector (never a shell), ECM's deceleration, and the
+//! AP's netdevs as sysfs lists them.
 
 use std::path::PathBuf;
 
@@ -16,9 +16,9 @@ const HELD_OFF: Option<&str> =
 pub trait Host {
     /// Why no shaper tree may be built, if none may.
     fn held_off(&self) -> Option<&'static str>;
-    /// Runs `tc` with `args`: what it printed, or the first line of its
-    /// complaint.
-    fn tc(&mut self, args: &[String]) -> Result<String, String>;
+    /// Runs `tc` with `args`, one space between each two (no name it is given
+    /// has one): what it printed, or the first line of its complaint.
+    fn tc(&mut self, args: &str) -> Result<String, String>;
     /// Runs the nftables script `script` as one transaction.
     fn nft(&mut self, script: &str) -> Result<(), String>;
     /// Writes `what` to ECM's deceleration file `file`.
@@ -49,9 +49,8 @@ impl Host for System {
         HELD_OFF
     }
 
-    fn tc(&mut self, args: &[String]) -> Result<String, String> {
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        cmd::run(&self.tc, &args, "")
+    fn tc(&mut self, args: &str) -> Result<String, String> {
+        cmd::run(&self.tc, &args.split(' ').collect::<Vec<_>>(), "")
     }
 
     fn nft(&mut self, script: &str) -> Result<(), String> {
