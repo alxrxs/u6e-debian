@@ -15,6 +15,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Sleep, sleep};
 
+use crate::accept_failed;
+
 /// A listener whose connections end at a write stalled for `stall`.
 pub struct Listener {
     inner: TcpListener,
@@ -42,11 +44,7 @@ impl axum::serve::Listener for Listener {
                     };
                     return (io, addr);
                 }
-                // Out of descriptors, most likely: let connections end first.
-                Err(e) => {
-                    eprintln!("u6e-controller: http accept: {e}");
-                    sleep(Duration::from_millis(100)).await;
-                }
+                Err(e) => accept_failed("http", e).await,
             }
         }
     }

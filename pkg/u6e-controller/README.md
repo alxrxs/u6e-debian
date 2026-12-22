@@ -173,7 +173,7 @@ The web listener is reached only through a reverse proxy that signs users in. It
 
 | Aspect | Behaviour |
 |---|---|
-| Admission | The TLS handshake admits only the keys of configured access points; the key says which access point the peer is. |
+| Admission | The TLS handshake admits only the keys of configured access points; the key says which access point the peer is. At most 64 handshakes run at once, each for at most 10 s; more connections wait. |
 | Identity | An agent that names itself by another host name than its access point's, in its Hello or later, is turned away and counted (`wifi_agent_identity_refused_total`). |
 | Protocol | Each end sends its version frame first. An agent of another protocol is turned away, logged once and shown as a protocol mismatch in the metrics and the UI. |
 | Tick | Every 2 s while a UI watches the access point, otherwise every 15 s. |

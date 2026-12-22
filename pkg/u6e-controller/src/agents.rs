@@ -35,7 +35,8 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::{Instant, interval_at, sleep, sleep_until, timeout};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, interval_at, sleep_until, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use u6e_proto::config::INSTALL_MAX;
@@ -48,7 +49,7 @@ use crate::names::{self, Lookups};
 use crate::policy::Store;
 use crate::spectrum::Limits;
 use crate::state::{FLOWS_WATCHED, Registration, Shared, TICK_WATCHED};
-use crate::{captures, clean, macauth, speedtest};
+use crate::{HANDSHAKES_MAX, accept_failed, captures, clean, macauth, speedtest};
 
 /// Longest a handshake, or a write to a stalled peer, may take.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -121,22 +122,19 @@ pub struct Listener {
 
 /// Accepts agents for the life of the process.
 pub async fn serve(listener: TcpListener, l: Listener) {
-    loop {
+    let handshakes = Arc::new(Semaphore::new(HANDSHAKES_MAX));
+    while let Ok(permit) = Arc::clone(&handshakes).acquire_owned().await {
         match listener.accept().await {
             Ok((sock, peer)) => {
-                tokio::spawn(connection(l.clone(), sock, peer));
+                tokio::spawn(connection(l.clone(), sock, peer, permit));
             }
-            Err(e) => {
-                // Out of descriptors, most likely: let sessions end first.
-                eprintln!("u6e-controller: accept: {e}");
-                sleep(Duration::from_millis(100)).await;
-            }
+            Err(e) => accept_failed("agents", e).await,
         }
     }
 }
 
-/// Serves one connection from the handshake to its end.
-async fn connection(l: Listener, sock: TcpStream, peer: SocketAddr) {
+/// Serves one connection from the handshake, `permit`'s, to its end.
+async fn connection(l: Listener, sock: TcpStream, peer: SocketAddr, permit: OwnedSemaphorePermit) {
     // Each tick is one small record; Nagle would hold the answers back.
     let _ = sock.set_nodelay(true);
     let sock = Counted {
@@ -154,6 +152,7 @@ async fn connection(l: Listener, sock: TcpStream, peer: SocketAddr) {
             return;
         }
     };
+    drop(permit);
     let Some(key) = tls::peer_key(tls.get_ref().1) else {
         return;
     };
@@ -246,7 +245,6 @@ impl Conn {
                 .await
                 .map_err(|_| io::Error::new(ErrorKind::TimedOut, format!("no {what}")))??;
             self.take(&chunk[..n])?;
-            zeroize(&mut chunk[..n]);
         }
     }
 

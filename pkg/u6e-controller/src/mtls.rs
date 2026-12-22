@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
-use tokio::time::{sleep, timeout};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::client::danger::HandshakeSignatureValid;
 use tokio_rustls::rustls::client::verify_server_name;
@@ -39,6 +39,7 @@ use tokio_rustls::server::TlsStream;
 pub use crate::fetch::Failure;
 use crate::fetch::{self, Server};
 use crate::state::Shared;
+use crate::{HANDSHAKES_MAX, accept_failed};
 
 /// The longest a scraper's handshake may take.
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(10);
@@ -289,18 +290,19 @@ async fn accept(
     state: Shared,
     tx: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
 ) {
-    loop {
+    let handshakes = Arc::new(Semaphore::new(HANDSHAKES_MAX));
+    while let Ok(permit) = Arc::clone(&handshakes).acquire_owned().await {
         let (sock, peer) = match tcp.accept().await {
             Ok(c) => c,
-            // Out of descriptors, most likely: let connections end first.
             Err(e) => {
-                eprintln!("u6e-controller: metrics accept: {e}");
-                sleep(Duration::from_millis(100)).await;
+                accept_failed("metrics", e).await;
                 continue;
             }
         };
         let (settings, state, tx) = (Arc::clone(&settings), state.clone(), tx.clone());
         tokio::spawn(async move {
+            // Until the HTTP server has it.
+            let _permit = permit;
             match handshake(&settings, sock).await {
                 Ok(tls) => {
                     let _ = tx.send((tls, peer)).await;

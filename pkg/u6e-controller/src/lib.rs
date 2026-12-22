@@ -80,11 +80,11 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, RwLock};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::Router;
 use tokio::net::{TcpListener, UnixListener};
-use tokio::time::interval;
+use tokio::time::{interval, sleep};
 use tokio_rustls::TlsAcceptor;
 use u6e_proto::tls::{self, AllowedKeys, Identity};
 
@@ -314,11 +314,7 @@ pub async fn start(
     };
     let web = http::router(state.clone(), access);
     let web_listener = stall::Listener::new(http, timing.ui_stall);
-    tokio::spawn(async move {
-        if let Err(e) = axum::serve(web_listener, web).await {
-            eprintln!("u6e-controller: http listener: {e}");
-        }
-    });
+    tokio::spawn(serve_http("http", web_listener, web));
     tokio::spawn(spectrum::supervise(state.clone()));
     let scraped = metrics::router(state.clone());
     match config
@@ -335,6 +331,19 @@ pub async fn start(
         }
     }
     Ok(controller)
+}
+
+/// The TLS handshakes a listener has under way at once: every AP of a site
+/// that dials again as the controller restarts, a few times over. Each holds a
+/// descriptor for as long as it may take, whoever began it; past the bound a
+/// connection waits to be accepted.
+const HANDSHAKES_MAX: usize = 64;
+
+/// What a listener does about a connection it could not accept, for want of
+/// descriptors most likely: it says so, and lets some connections end first.
+pub(crate) async fn accept_failed(listener: &str, e: io::Error) {
+    eprintln!("u6e-controller: {listener}: accept: {e}");
+    sleep(Duration::from_millis(100)).await;
 }
 
 /// The local socket, its owner's alone.

@@ -20,6 +20,7 @@ use u6e_proto::config::config_sha256;
 use u6e_proto::mac;
 use u6e_proto::msg::{ConfigApplied, RadioConfig};
 
+use crate::accept_failed;
 use crate::frames;
 use crate::images::{self, MANIFEST_MAX, image_name};
 use crate::policy::Store;
@@ -94,10 +95,7 @@ pub async fn serve(local: Local, listener: UnixListener) {
             Ok((conn, _)) => {
                 tokio::spawn(caller(local.clone(), conn, ours));
             }
-            Err(e) => {
-                eprintln!("u6e-controller: local socket: {e}");
-                sleep(Duration::from_millis(100)).await;
-            }
+            Err(e) => accept_failed("local socket", e).await,
         }
     }
 }
