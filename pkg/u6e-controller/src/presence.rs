@@ -551,23 +551,17 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
-    use tokio_rustls::TlsAcceptor;
-    use tokio_rustls::rustls::pki_types::pem::PemObject;
-    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    use tokio_rustls::rustls::{ServerConfig, crypto, version};
     use u6e_proto::msg::{Band, Bss, Event, EventKind};
 
+    use crate::fetch::https::{TLS, acceptor, request};
     use crate::state::{Naming, State};
     use u6e_proto::testing::TestDir;
 
     const MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
     const T0: u64 = 1_800_000_000_000;
     const MIN: u64 = 60_000;
-    /// The test certificates (tests/fixtures/tls): a CA, a server
-    /// certificate for 127.0.0.1, one for another name, one of another CA.
-    const TLS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls");
 
     fn naming() -> Naming {
         Naming {
@@ -809,23 +803,11 @@ mod tests {
         body: String,
     }
 
-    /// A Home Assistant on loopback serving `cert`, answering each request
-    /// with the next of `answers` (the last one again once they run out);
-    /// the requests it took.
-    async fn fake_ha(cert: &str, answers: Vec<u16>) -> (SocketAddr, Arc<Mutex<Vec<Request>>>) {
-        let certs = CertificateDer::pem_file_iter(format!("{TLS}/{cert}.pem"))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let key = PrivateKeyDer::from_pem_file(format!("{TLS}/{cert}.key")).unwrap();
-        let config =
-            ServerConfig::builder_with_provider(Arc::new(crypto::aws_lc_rs::default_provider()))
-                .with_protocol_versions(&[&version::TLS13])
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-                .unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(config));
+    /// A Home Assistant on loopback answering each request with the next of
+    /// `answers` (the last one again once they run out); the requests it
+    /// took.
+    async fn fake_ha(answers: Vec<u16>) -> (SocketAddr, Arc<Mutex<Vec<Request>>>) {
+        let acceptor = acceptor("server").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -837,22 +819,7 @@ mod tests {
                 let Ok(mut tls) = acceptor.accept(sock).await else {
                     continue;
                 };
-                let mut got = Vec::new();
-                let mut chunk = [0; 4096];
-                let (head, body) = loop {
-                    let n = tls.read(&mut chunk).await.unwrap();
-                    got.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&got).into_owned();
-                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
-                        let len = head
-                            .lines()
-                            .find_map(|l| l.strip_prefix("Content-Length: "))
-                            .map_or(0, |v| v.parse().unwrap());
-                        if body.len() >= len {
-                            break (head.to_owned(), body.to_owned());
-                        }
-                    }
-                };
+                let (head, body) = request(&mut tls).await.unwrap();
                 log.lock().unwrap().push(Request { head, body });
                 let status = if answers.len() > 1 {
                     answers.next().unwrap()
@@ -867,55 +834,6 @@ mod tests {
             }
         });
         (addr, seen)
-    }
-
-    /// What a request to `port` comes to, trusting the test CA.
-    async fn ask(port: u16) -> Result<u16, String> {
-        let server = Server {
-            host: "127.0.0.1".into(),
-            port,
-        };
-        let ask = fetch::Request {
-            target: "/x",
-            auth: Some(("Authorization: Bearer ", &Secret::concat(&["tok"]))),
-            json: Some("{}"),
-            max: 64,
-            wait: Duration::from_secs(5),
-        };
-        let tls = fetch::tls_client(format!("{TLS}/ca.pem").as_ref()).unwrap();
-        let answer = fetch::ask(&server, Some(tls), ask).await;
-        answer.map(|a| a.status).map_err(|e| e.to_string())
-    }
-
-    async fn post(cert: &str) -> Result<u16, String> {
-        let (addr, _) = fake_ha(cert, vec![200]).await;
-        ask(addr.port()).await
-    }
-
-    #[tokio::test]
-    async fn only_a_server_the_bundle_vouches_for_by_its_name_is_sent_to() {
-        assert_eq!(post("server").await, Ok(200));
-        let e = post("other-name").await.unwrap_err();
-        assert!(
-            e.contains("certificate not valid for name \"127.0.0.1\""),
-            "{e}"
-        );
-        let e = post("other-ca").await.unwrap_err();
-        assert!(e.contains("UnknownIssuer"), "{e}");
-        // A server that speaks no TLS.
-        let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = plain.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let (mut s, _) = plain.accept().await.unwrap();
-            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
-        });
-        let e = ask(port).await.unwrap_err();
-        assert!(e.starts_with("TLS: "), "{e}");
-        // A bundle with nothing to trust.
-        let dir = TestDir::new();
-        std::fs::write(dir.path().join("empty.pem"), "").unwrap();
-        let e = fetch::tls_client(&dir.path().join("empty.pem")).unwrap_err();
-        assert!(e.ends_with("no certificate"), "{e}");
     }
 
     /// A state with ap1 and the device listed, its presence sent to `port`
@@ -947,7 +865,7 @@ mod tests {
     async fn an_event_is_posted_with_the_token_and_retried_until_taken() {
         let dir = TestDir::new();
         std::fs::write(dir.path().join("token"), "tok-1\n").unwrap();
-        let (addr, seen) = fake_ha("server", vec![500, 200]).await;
+        let (addr, seen) = fake_ha(vec![500, 200]).await;
         let (state, set) = shared(dir.path(), addr.port());
         tokio::spawn(supervise(state.clone(), set));
         wait_for("the first look", || {
@@ -1037,7 +955,7 @@ mod tests {
     async fn a_refused_token_stops_the_events_until_it_changes() {
         let dir = TestDir::new();
         std::fs::write(dir.path().join("token"), "bad").unwrap();
-        let (addr, seen) = fake_ha("server", vec![401, 200]).await;
+        let (addr, seen) = fake_ha(vec![401, 200]).await;
         let (state, set) = shared(dir.path(), addr.port());
         tokio::spawn(supervise(state.clone(), set));
         wait_for("the first look", || {

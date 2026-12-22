@@ -50,6 +50,8 @@ use u6e_proto::{mac, speedtest, version};
 
 #[path = "common/bao.rs"]
 mod bao;
+#[path = "common/https.rs"]
+mod https;
 #[path = "common/keys.rs"]
 mod keys;
 
@@ -6258,7 +6260,7 @@ fn with_mapping(mapping: Option<Value>) -> (Running, Arc<Mutex<bao::Store>>, Run
         "[mac_auth]\nurl = \"https://127.0.0.1:{}\"\nca = \"{}/ca.pem\"\ntoken = \"{}\"\n\
          path = \"mac-auth\"\nvlans = [42, 43]\nssids = [\"iot\"]\n",
         addr.port(),
-        bao::TLS,
+        https::TLS,
         dir.path().join("bao-token").display()
     );
     let timing = Timing {

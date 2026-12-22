@@ -314,7 +314,14 @@ pub fn query_value(s: &str) -> String {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/https.rs"]
+pub(crate) mod https;
+
+#[cfg(test)]
 mod tests {
+    use tokio::net::TcpListener;
+    use u6e_proto::testing::TestDir;
+
     use super::*;
     use crate::secret;
 
@@ -440,5 +447,64 @@ mod tests {
             "%7Bjob%3D%22x%22%7D%20%7C~%20%22a%7Cb%22"
         );
         assert_eq!(query_value("a-Z_0.9~"), "a-Z_0.9~");
+    }
+
+    /// What a request to `port` comes to, trusting the test CA.
+    async fn ask_tls(port: u16) -> Result<u16, String> {
+        let server = Server {
+            host: "127.0.0.1".into(),
+            port,
+        };
+        let request = Request {
+            target: "/x",
+            auth: Some(("Authorization: Bearer ", &Secret::concat(&["tok"]))),
+            json: Some("{}"),
+            max: 64,
+            wait: Duration::from_secs(5),
+        };
+        let tls = tls_client(format!("{}/ca.pem", https::TLS).as_ref()).unwrap();
+        let answer = ask(&server, Some(tls), request).await;
+        answer.map(|a| a.status).map_err(|e| e.to_string())
+    }
+
+    async fn post(cert: &str) -> Result<u16, String> {
+        let acceptor = https::acceptor(cert).unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (sock, _) = l.accept().await.unwrap();
+            if let Ok(mut tls) = acceptor.accept(sock).await {
+                https::request(&mut tls).await.unwrap();
+                let _ = tls.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+                let _ = tls.shutdown().await;
+            }
+        });
+        ask_tls(port).await
+    }
+
+    #[tokio::test]
+    async fn only_a_server_the_bundle_vouches_for_by_its_name_is_sent_to() {
+        assert_eq!(post("server").await, Ok(200));
+        let e = post("other-name").await.unwrap_err();
+        assert!(
+            e.contains("certificate not valid for name \"127.0.0.1\""),
+            "{e}"
+        );
+        let e = post("other-ca").await.unwrap_err();
+        assert!(e.contains("UnknownIssuer"), "{e}");
+        // A server that speaks no TLS.
+        let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = plain.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = plain.accept().await.unwrap();
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+        });
+        let e = ask_tls(port).await.unwrap_err();
+        assert!(e.starts_with("TLS: "), "{e}");
+        // A bundle with nothing to trust.
+        let dir = TestDir::new();
+        std::fs::write(dir.path().join("empty.pem"), "").unwrap();
+        let e = tls_client(&dir.path().join("empty.pem")).unwrap_err();
+        assert!(e.ends_with("no certificate"), "{e}");
     }
 }

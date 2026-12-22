@@ -12,15 +12,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::pki_types::pem::PemObject;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio_rustls::rustls::{ServerConfig, crypto, version};
 
-/// The test certificates.
-pub const TLS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls");
+use crate::https::{acceptor, request};
 
 /// One secret: its versions' data, the newest last.
 #[derive(Debug, Default)]
@@ -45,20 +40,7 @@ pub struct Store {
 
 /// Serves `store` until the process ends; its address.
 pub async fn serve(store: Arc<Mutex<Store>>) -> io::Result<SocketAddr> {
-    let certs = CertificateDer::pem_file_iter(format!("{TLS}/server.pem"))
-        .map_err(io::Error::other)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(io::Error::other)?;
-    let key =
-        PrivateKeyDer::from_pem_file(format!("{TLS}/server.key")).map_err(io::Error::other)?;
-    let config =
-        ServerConfig::builder_with_provider(Arc::new(crypto::aws_lc_rs::default_provider()))
-            .with_protocol_versions(&[&version::TLS13])
-            .map_err(io::Error::other)?
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(io::Error::other)?;
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let acceptor = acceptor("server")?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
@@ -87,31 +69,6 @@ pub async fn serve(store: Arc<Mutex<Store>>) -> io::Result<SocketAddr> {
         }
     });
     Ok(addr)
-}
-
-/// A request's head and body, once its body of the length it says has come.
-async fn request<S: AsyncReadExt + Unpin>(tls: &mut S) -> Option<(String, String)> {
-    let mut got = Vec::new();
-    let mut chunk = [0; 4096];
-    loop {
-        let n = tls.read(&mut chunk).await.ok()?;
-        if n == 0 {
-            return None;
-        }
-        got.extend_from_slice(&chunk[..n]);
-        let text = String::from_utf8_lossy(&got);
-        let Some((head, body)) = text.split_once("\r\n\r\n") else {
-            continue;
-        };
-        let len = head
-            .lines()
-            .find_map(|l| l.strip_prefix("Content-Length: "))
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        if body.len() >= len {
-            return Some((head.to_owned(), body.to_owned()));
-        }
-    }
 }
 
 /// KV-v2's answer to one request; none when it is lost.

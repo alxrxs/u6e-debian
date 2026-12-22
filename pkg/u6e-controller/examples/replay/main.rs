@@ -78,6 +78,8 @@
 mod bao;
 mod flows;
 mod ha;
+#[path = "../../tests/common/https.rs"]
+mod https;
 #[path = "../../tests/common/keys.rs"]
 mod keys;
 mod manage;
@@ -1707,12 +1709,12 @@ async fn main() -> io::Result<()> {
         exporter()?,
         radius::serve(Arc::clone(&world))?,
         ha::serve(ha_down).await?.port(),
-        ha::TLS,
+        https::TLS,
         token.display(),
         mac::format(World::mac(7)),
         mac::format(World::mac(10)),
         bao::serve(mapping).await?.port(),
-        bao::TLS,
+        https::TLS,
         bao_token.display(),
         vlans::VLANS.map(|v| v.to_string()).join(", "),
         vlans::SSID,
