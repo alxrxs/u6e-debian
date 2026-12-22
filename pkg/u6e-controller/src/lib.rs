@@ -80,6 +80,7 @@ use std::fs::{self, Permissions};
 use std::io;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -115,6 +116,28 @@ pub struct Controller {
     pub access: Access,
 }
 
+/// What makes an I/O error say that it is of `path`.
+pub(crate) fn at(path: &Path) -> impl Fn(io::Error) -> io::Error + '_ {
+    move |e| io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+}
+
+/// What `load` makes of the file `path`, which holds `what`; one it had to
+/// set aside, with the name it has now, is told of.
+fn kept<T>(
+    path: &Path,
+    what: &str,
+    load: impl FnOnce(&Path) -> io::Result<(T, Option<String>)>,
+) -> io::Result<T> {
+    let (kept, aside) = load(path).map_err(at(path))?;
+    if let Some(aside) = aside {
+        eprintln!(
+            "u6e-controller: {}: not {what} this controller reads, set aside as {aside}",
+            path.display()
+        );
+    }
+    Ok(kept)
+}
+
 /// The signer of `[configs]`, with the files it set aside.
 fn signer(config: &Config, identity: &Identity) -> io::Result<Option<(Signer, SetAside)>> {
     let Some(settings) = &config.configs else {
@@ -141,8 +164,7 @@ pub async fn start(
     stager: Option<Arc<dyn Stage>>,
 ) -> io::Result<Controller> {
     let path = &config.policy_path;
-    let saved = policy::load(path)
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    let saved = policy::load(path).map_err(at(path))?;
     // ssh refuses a key others may read, and would say so only at the first
     // push or staging: the controller refuses to start with one instead.
     let rf_key = config
@@ -165,24 +187,9 @@ pub async fn start(
             "u6e-controller: [guards] enforce needs [leases]: the APs' client guards only report"
         );
     }
-    let history = &config.history_path;
-    let (sessions, aside) = Sessions::load(history)
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", history.display())))?;
-    if let Some(aside) = aside {
-        eprintln!(
-            "u6e-controller: {}: not a history this controller reads, set aside as {aside}",
-            history.display()
-        );
-    }
-    let traffic_path = &config.traffic_path;
-    let (traffic, aside) = Traffic::load(traffic_path)
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", traffic_path.display())))?;
-    if let Some(aside) = aside {
-        eprintln!(
-            "u6e-controller: {}: not traffic this controller reads, set aside as {aside}",
-            traffic_path.display()
-        );
-    }
+    let sessions = kept(&config.history_path, "a history", Sessions::load)?;
+    let traffic = kept(&config.traffic_path, "traffic", Traffic::load)?;
+    let captures = &config.captures_path;
     let mut state = State::new(config.hostnames.clone())
         .with_policy(saved)
         .with_sessions(sessions)
@@ -195,9 +202,7 @@ pub async fn start(
         .with_tls(config.tls_endpoints())
         .with_guards(config.guards.clone())
         .with_site_limits(config.limits.clone())
-        .with_captures(Captures::open(&config.captures_path).map_err(|e| {
-            io::Error::new(e.kind(), format!("{}: {e}", config.captures_path.display()))
-        })?);
+        .with_captures(Captures::open(captures).map_err(at(captures))?);
     let mut set_aside = Vec::new();
     if let Some((s, aside)) = signer(config, identity)? {
         state = state.with_signer(s);
@@ -206,7 +211,7 @@ pub async fn start(
     let images = match &config.rollouts {
         Some(r) => {
             let images = Images::open(&r.images)?;
-            state = state.with_rollouts(images.index()?);
+            state = state.with_rollouts(images.index().map_err(at(&r.images))?);
             Some(images)
         }
         None => None,
@@ -295,8 +300,8 @@ pub async fn start(
         tokio::spawn(presence::supervise(state.clone(), settings.clone()));
     }
     tokio::spawn(macauth::supervise(state.clone()));
-    tokio::spawn(sessions::keep(state.clone(), history.clone()));
-    tokio::spawn(traffic::keep(state.clone(), traffic_path.clone()));
+    tokio::spawn(sessions::keep(state.clone(), config.history_path.clone()));
+    tokio::spawn(traffic::keep(state.clone(), config.traffic_path.clone()));
     let mut access = Access::new(config, &timing, store, lookups);
     if let Some(e) = &engine {
         e.resume();
@@ -351,12 +356,11 @@ pub(crate) async fn accept_failed(listener: &str, e: io::Error) {
 fn bind_local(config: &Config) -> io::Result<UnixListener> {
     let socket = &config.socket;
     match fs::remove_file(socket) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(at(socket)(e)),
         _ => {}
     }
-    let listener = UnixListener::bind(socket)
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", socket.display())))?;
-    fs::set_permissions(socket, Permissions::from_mode(0o600))?;
+    let listener = UnixListener::bind(socket).map_err(at(socket))?;
+    fs::set_permissions(socket, Permissions::from_mode(0o600)).map_err(at(socket))?;
     Ok(listener)
 }
 

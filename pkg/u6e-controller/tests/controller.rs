@@ -4214,7 +4214,13 @@ fn a_step_that_cannot_be_saved_is_not_taken() {
 }
 
 fn hold(r: &Running, ap: &str, reason: Option<&str>) -> Result<String, String> {
-    r._rt.block_on(local::hold(&r.dir.join("sock"), ap, reason))
+    let socket = r.dir.join("sock");
+    r._rt.block_on(async {
+        match reason {
+            Some(reason) => local::hold(&socket, ap, reason).await,
+            None => local::release(&socket, ap).await,
+        }
+    })
 }
 
 /// Root's hold, before something else reboots an AP: no rollout of any AP

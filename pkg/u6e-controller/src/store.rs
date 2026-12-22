@@ -2,8 +2,8 @@
 //! of its own (`[configs] state`, 0700): the latest one for each AP, which
 //! holds the site's secrets, so every file is 0600. Each file is its format
 //! ([`FORMAT`]) and one frame (`u6e_proto::frame`), written beside the old one
-//! and renamed over it (`u6e_proto::file`), so a crash leaves either; the bytes of each frame are
-//! wiped once used. A file of another format, or that does not decode, is
+//! and renamed over it (`u6e_proto::file`), so a crash leaves either; the
+//! bytes of each frame are wiped once used. A file of another format, or that does not decode, is
 //! not read: the controller sets it aside as `<name>.corrupt-<ms>` and goes
 //! on without it, and says so until someone removes it.
 
@@ -17,6 +17,7 @@ use serde::de::DeserializeOwned;
 use u6e_proto::file::{replace, sync_dir};
 use u6e_proto::frame::{read_frame, write_frame, zeroize};
 
+use crate::at;
 use crate::time::now_ms;
 
 /// What every file starts with: a mark, and the format of what follows,
@@ -38,7 +39,7 @@ impl Store {
             .recursive(true)
             .mode(0o700)
             .create(dir)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
+            .map_err(at(dir))?;
         Ok(Store { dir: dir.into() })
     }
 
@@ -49,10 +50,7 @@ impl Store {
         let mut bytes = match fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                let e = io::Error::new(e.kind(), format!("{}: {e}", path.display()));
-                return Err(Unreadable::Io(e));
-            }
+            Err(e) => return Err(Unreadable::Io(at(&path)(e))),
         };
         let v = match bytes.split_first_chunk::<6>() {
             Some((head, body)) if &head[..4] == MARK => {

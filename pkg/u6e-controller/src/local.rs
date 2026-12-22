@@ -1,12 +1,12 @@
-//! The controller's local socket (`socket`, 0600, its own user's): what
-//! root's commands on the controller's host ask of it: applying a rendered
-//! Wi-Fi configuration to an AP (`u6e-controller apply`), adding an image to
-//! the kept ones (`u6e-controller image add`), and holding an AP while
-//! something else reboots it, or releasing it (`u6e-controller hold`,
-//! `release`; `State::hold`). Only
-//! root and the controller's own user are served, by the peer's credentials:
-//! whoever may ask holds the site's configuration anyway. A connection
-//! carries one request, answered with a last word.
+//! The controller's local socket (`socket`, 0600, its own user's): what root's
+//! commands on the controller's host ask of it. They apply a rendered Wi-Fi
+//! configuration to an AP (`u6e-controller apply`), add an image to the kept
+//! ones (`image add`), and hold an AP while something else reboots it, or
+//! release it (`hold`, `release`; `State::hold`).
+//!
+//! Only root and the controller's own user are served, by the peer's
+//! credentials: whoever may ask holds the site's configuration anyway. A
+//! connection carries one request, answered with a last word.
 
 use std::fs;
 use std::io;
@@ -222,6 +222,24 @@ async fn connect(socket: &Path) -> Result<UnixStream, String> {
         .map_err(|e| format!("{}: {e}", socket.display()))
 }
 
+/// What the controller at the other end of `conn` answers `req` with.
+async fn ask(conn: &mut UnixStream, req: &Request) -> Result<Reply, String> {
+    let answer = async {
+        frames::write(conn, req).await?;
+        frames::read(conn).await
+    };
+    answer.await.map_err(|e| format!("the controller: {e}"))
+}
+
+/// The controller's last word: what it did, or why it did not.
+fn last_word(reply: Reply) -> Result<String, String> {
+    match reply {
+        Reply::Done { ok: true, detail } => Ok(detail),
+        Reply::Done { detail, .. } => Err(detail),
+        Reply::Applied(_) | Reply::Send => Err("the controller answered out of turn".into()),
+    }
+}
+
 /// Has the controller on `socket` apply `radios` to `ap`; what the AP did,
 /// or why it did not take exactly these.
 pub async fn apply(socket: &Path, ap: &str, radios: Vec<RadioConfig>) -> Result<String, String> {
@@ -230,56 +248,46 @@ pub async fn apply(socket: &Path, ap: &str, radios: Vec<RadioConfig>) -> Result<
         ap: ap.into(),
         radios,
     };
-    let mut conn = connect(socket).await?;
-    let reply = async {
-        frames::write(&mut conn, &req).await?;
-        frames::read(&mut conn).await
+    let c = match ask(&mut connect(socket).await?, &req).await? {
+        Reply::Applied(c) => c,
+        other => return last_word(other),
     };
-    match reply.await.map_err(|e| format!("the controller: {e}"))? {
-        Reply::Applied(c) if c.sha256 != sha256 => Err(format!(
+    if c.sha256 != sha256 {
+        return Err(format!(
             "{ap} answered for another configuration ({}, not {})",
             mac::hex(&c.sha256),
             mac::hex(&sha256)
-        )),
-        Reply::Applied(c) if !c.ok => Err(format!("{ap}: {}", c.detail)),
-        Reply::Applied(c) => {
-            let how: Vec<String> = c
-                .radios
-                .iter()
-                .map(|r| format!("{} GHz {}", band(r.radio), mechanism_name(r.mechanism)))
-                .collect();
-            Ok(format!(
-                "{ap}: {} ({}): {}",
-                mac::hex(&sha256),
-                how.join(", "),
-                c.detail
-            ))
-        }
-        Reply::Done { detail, .. } => Err(detail),
-        Reply::Send => Err("the controller answered out of turn".into()),
+        ));
     }
+    if !c.ok {
+        return Err(format!("{ap}: {}", c.detail));
+    }
+    let how: Vec<String> = c
+        .radios
+        .iter()
+        .map(|r| format!("{} GHz {}", band(r.radio), mechanism_name(r.mechanism)))
+        .collect();
+    Ok(format!(
+        "{ap}: {} ({}): {}",
+        mac::hex(&sha256),
+        how.join(", "),
+        c.detail
+    ))
 }
 
-/// Has the controller on `socket` hold `ap` for `reason`, or release it
-/// with `None`; what it said.
-pub async fn hold(socket: &Path, ap: &str, reason: Option<&str>) -> Result<String, String> {
-    let req = match reason {
-        Some(reason) => Request::Hold {
-            ap: ap.into(),
-            reason: reason.into(),
-        },
-        None => Request::Release { ap: ap.into() },
+/// Has the controller on `socket` hold `ap` for `reason`; what it said.
+pub async fn hold(socket: &Path, ap: &str, reason: &str) -> Result<String, String> {
+    let req = Request::Hold {
+        ap: ap.into(),
+        reason: reason.into(),
     };
-    let mut conn = connect(socket).await?;
-    let reply = async {
-        frames::write(&mut conn, &req).await?;
-        frames::read(&mut conn).await
-    };
-    match reply.await.map_err(|e| format!("the controller: {e}"))? {
-        Reply::Done { ok: true, detail } => Ok(detail),
-        Reply::Done { detail, .. } => Err(detail),
-        other => Err(format!("the controller answered {other:?}")),
-    }
+    last_word(ask(&mut connect(socket).await?, &req).await?)
+}
+
+/// Has the controller on `socket` release `ap`; what it said.
+pub async fn release(socket: &Path, ap: &str) -> Result<String, String> {
+    let req = Request::Release { ap: ap.into() };
+    last_word(ask(&mut connect(socket).await?, &req).await?)
 }
 
 /// Has the controller on `socket` keep the image in `dir` (its `MANIFEST`
@@ -294,17 +302,13 @@ pub async fn add_image(socket: &Path, dir: &Path) -> Result<String, String> {
     let manifest = images::read_manifest(manifest)?;
     let files = images::listed(&manifest)?;
     let mut conn = connect(socket).await?;
-    let fail = |e: io::Error| format!("the controller: {e}");
     let req = Request::AddImage {
         id: id.into(),
         manifest,
     };
-    frames::write(&mut conn, &req).await.map_err(fail)?;
-    match frames::read(&mut conn).await.map_err(fail)? {
+    match ask(&mut conn, &req).await? {
         Reply::Send => {}
-        Reply::Done { ok: true, detail } => return Ok(detail),
-        Reply::Done { detail, .. } => return Err(detail),
-        Reply::Applied(_) => return Err("the controller answered out of turn".into()),
+        other => return last_word(other),
     }
     let mut buf = vec![0; CHUNK_MAX];
     'files: for (name, _) in &files {
@@ -321,11 +325,8 @@ pub async fn add_image(socket: &Path, dir: &Path) -> Result<String, String> {
             }
         }
     }
-    match frames::read(&mut conn).await.map_err(fail)? {
-        Reply::Done { ok: true, detail } => Ok(detail),
-        Reply::Done { detail, .. } => Err(detail),
-        other => Err(format!("the controller answered {other:?}")),
-    }
+    let reply = frames::read(&mut conn).await;
+    last_word(reply.map_err(|e| format!("the controller: {e}"))?)
 }
 
 #[cfg(test)]

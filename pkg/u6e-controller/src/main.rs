@@ -62,11 +62,14 @@ fn load(path: &str) -> Result<Config, String> {
     Config::parse(&text).map_err(|e| format!("{path}: {e}"))
 }
 
-fn runtime() -> Result<tokio::runtime::Runtime, String> {
-    tokio::runtime::Builder::new_current_thread()
+/// Prints what the controller answers `asked`.
+fn say(asked: impl Future<Output = Result<String, String>>) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| format!("runtime: {e}"))
+        .map_err(|e| format!("runtime: {e}"))?;
+    println!("{}", runtime.block_on(asked)?);
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -75,20 +78,20 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    if !matches!(
-        words.as_slice(),
-        [] | ["apply", _] | ["image", "add", _] | ["hold", _, _] | ["release", _]
-    ) {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    }
-    let r = load(&path).and_then(|config| match words.as_slice() {
-        ["apply", ap] => apply(&config, ap),
-        ["image", "add", dir] => image_add(&config, Path::new(dir)),
-        ["hold", ap, reason] => hold(&config, ap, Some(reason)),
-        ["release", ap] => hold(&config, ap, None),
-        _ => run(&config),
-    });
+    let load = || load(&path);
+    let r = match words.as_slice() {
+        [] => load().and_then(|c| run(&c)),
+        ["apply", ap] => load().and_then(|c| apply(&c, ap)),
+        ["image", "add", dir] => {
+            load().and_then(|c| say(local::add_image(&c.socket, Path::new(dir))))
+        }
+        ["hold", ap, reason] => load().and_then(|c| say(local::hold(&c.socket, ap, reason))),
+        ["release", ap] => load().and_then(|c| say(local::release(&c.socket, ap))),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -142,21 +145,5 @@ fn run(config: &Config) -> Result<(), String> {
 fn apply(config: &Config, ap: &str) -> Result<(), String> {
     let text = Secret::read(io::stdin(), SCRIPT_MAX).map_err(|e| format!("stdin: {e}"))?;
     let radios = script::radios(text.as_str())?;
-    let done = runtime()?.block_on(local::apply(&config.socket, ap, radios))?;
-    println!("{done}");
-    Ok(())
-}
-
-/// Holds `ap` for `reason`, or releases it.
-fn hold(config: &Config, ap: &str, reason: Option<&str>) -> Result<(), String> {
-    let done = runtime()?.block_on(local::hold(&config.socket, ap, reason))?;
-    println!("{done}");
-    Ok(())
-}
-
-/// Hands the controller the image in `dir`.
-fn image_add(config: &Config, dir: &Path) -> Result<(), String> {
-    let done = runtime()?.block_on(local::add_image(&config.socket, dir))?;
-    println!("{done}");
-    Ok(())
+    say(local::apply(&config.socket, ap, radios))
 }

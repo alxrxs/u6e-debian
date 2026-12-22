@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use aws_lc_rs::digest;
 use u6e_proto::mac;
 
+use crate::at;
+
 /// The files a staging boots, in the order it stages them.
 pub const PAYLOADS: [&str; 4] = ["shim.bin", "u6e.dtb", "u6e.initrd", "Image"];
 /// The largest `MANIFEST` read: a real one is a few kB.
@@ -149,7 +151,7 @@ impl Images {
             .recursive(true)
             .mode(0o700)
             .create(dir)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
+            .map_err(at(dir))?;
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             if !entry.file_name().to_string_lossy().starts_with('.') {
