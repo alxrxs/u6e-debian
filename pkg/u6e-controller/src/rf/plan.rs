@@ -43,9 +43,10 @@ use std::collections::BTreeMap;
 
 use u6e_proto::msg::{Band, PowerLimit, Radio, Snapshot};
 
-use super::channels::{self, BANDS};
+use super::channels::{self, index};
 use super::history::{self, History, Hour, RSSI_BINS};
 use super::site::{Setting, Site, SiteRadio};
+use crate::view;
 
 /// A range of a band's channels a country allows, and whether they need a
 /// radar check.
@@ -63,7 +64,7 @@ pub struct Rules {
     pub dfs: bool,
     /// The power a client is taken to send at, dBm.
     pub client_dbm: i32,
-    /// The widths per band, in `BANDS`' order.
+    /// The widths per band, by `channels::index`.
     pub widths: [Vec<u16>; 3],
     /// Per country, its channels per band.
     pub countries: BTreeMap<String, [Vec<Allowed>; 3]>,
@@ -107,18 +108,6 @@ const CAP_BITS: f64 = 8.3;
 /// A transmit power the radio reports this far from the file's is not yet
 /// the file's, dB.
 pub(crate) const POWER_SLACK: i32 = 2;
-
-fn band_index(b: Band) -> usize {
-    BANDS.iter().position(|x| *x == b).expect("a band")
-}
-
-pub fn band_name(b: Band) -> &'static str {
-    match b {
-        Band::B24 => "2.4 GHz",
-        Band::B5 => "5 GHz",
-        Band::B6 => "6 GHz",
-    }
-}
 
 /// What the window measured of one radio on one channel and width.
 #[derive(Debug, Clone, PartialEq)]
@@ -174,7 +163,7 @@ type Spectrum = [BTreeMap<u16, (f64, f64)>; 3];
 fn spectrum(history: &History) -> Spectrum {
     let mut s: Spectrum = Default::default();
     for (_, radio) in history.all() {
-        let b = band_index(radio.band);
+        let b = index(radio.band);
         for h in &radio.hours {
             let Some(chans) = channels::block(radio.band, h.channel, h.width) else {
                 continue;
@@ -194,7 +183,7 @@ fn spectrum(history: &History) -> Spectrum {
 /// them was measured.
 fn foreign_of(s: &Spectrum, band: Band, chans: &[u16]) -> Option<f64> {
     let per = chans.iter().map(|c| {
-        let (f, a) = s[band_index(band)].get(c)?;
+        let (f, a) = s[index(band)].get(c)?;
         (*a > 0.0).then(|| f * 100.0 / a)
     });
     per.collect::<Option<Vec<f64>>>()?
@@ -264,7 +253,7 @@ fn score(
 pub struct Proposal {
     pub ap: String,
     /// The radio's name, as its AP names it (`radio5`).
-    pub radio: String,
+    pub radio: &'static str,
     pub band: Band,
     /// As the site file states it.
     pub current: Setting,
@@ -363,7 +352,7 @@ impl Ctx<'_> {
         };
         let mut dfs = false;
         for c in chans {
-            let range = table[band_index(band)]
+            let range = table[index(band)]
                 .iter()
                 .find(|r| (r.lo..=r.hi).contains(c));
             let Some(r) = range else {
@@ -392,7 +381,7 @@ impl Ctx<'_> {
 
     /// Where the radio of `ap` may be at `primary` and `width`, or why not.
     fn allowed(&self, ap: &str, band: Band, primary: u16, width: u16) -> Result<Place, String> {
-        if !self.rules.widths[band_index(band)].contains(&width) {
+        if !self.rules.widths[index(band)].contains(&width) {
             return Err(format!("{width} MHz not allowed"));
         }
         let chans = channels::block(band, primary, width)
@@ -531,7 +520,7 @@ pub fn plan(inputs: &Inputs) -> Plan {
             let whole = match (snap, radio) {
                 (None, _) => Some("not this controller's AP".into()),
                 (Some(None), _) => Some("AP offline".into()),
-                (_, None) => Some(format!("AP reports no {} radio", band_name(sr.band))),
+                (_, None) => Some(format!("AP reports no {} GHz radio", view::band(sr.band))),
                 (_, Some(r)) if !r.up => Some("radio down".into()),
                 _ if sr.width.is_none() => Some("width not handled by the planner".into()),
                 (_, Some(r)) if (r.channel, r.width_mhz) != (sr.channel, width) => {
@@ -578,7 +567,7 @@ pub fn plan(inputs: &Inputs) -> Plan {
     // What stays takes its spectrum first; then the busiest radios choose.
     let clients_of = |i: &Item| i.measure.as_ref().map_or(0.0, |m| m.clients);
     items.sort_by(|a, b| {
-        let (ba, bb) = (band_index(a.site.band), band_index(b.site.band));
+        let (ba, bb) = (index(a.site.band), index(b.site.band));
         (a.kept.is_none().cmp(&b.kept.is_none()))
             .then(clients_of(b).total_cmp(&clients_of(a)))
             .then((a.ap, ba).cmp(&(b.ap, bb)))
@@ -592,7 +581,7 @@ pub fn plan(inputs: &Inputs) -> Plan {
         radios.push(p);
     }
     group(&mut radios);
-    radios.sort_by(|a, b| (&a.ap, band_index(a.band)).cmp(&(&b.ap, band_index(b.band))));
+    radios.sort_by(|a, b| (&a.ap, index(a.band)).cmp(&(&b.ap, index(b.band))));
     Plan { radios, notes }
 }
 
@@ -668,8 +657,8 @@ pub fn clash(site: &Site, chosen: &[(String, Band, Setting)]) -> Option<String> 
                 && channels::overlap(*band, &block_of(*band, s), &block_of(*band, t));
             if shared {
                 return Some(format!(
-                    "{a} {} ch {} overlaps {b} ch {}",
-                    band_name(*band),
+                    "{a} {} GHz ch {} overlaps {b} ch {}",
+                    view::band(*band),
                     s.channel,
                     t.channel
                 ));
@@ -758,7 +747,7 @@ fn choose(ctx: &Ctx, item: &Item, clients: &[(f64, f64)]) -> (Option<Candidate>,
         why.extend(here.err().map(|e| format!("but {e}")));
         return (stay, why);
     }
-    let widths = &ctx.rules.widths[band_index(sr.band)];
+    let widths = &ctx.rules.widths[index(sr.band)];
     // `no_pri_sec_switch` keeps the primary: only the width may change.
     let primaries: Vec<u16> = if sr.pins.primary {
         vec![sr.channel]
@@ -813,16 +802,12 @@ fn decide(ctx: &Ctx, item: &Item) -> Proposal {
     let m = item.measure.as_ref();
     let clients = clients(m);
     let (chosen, mut why) = choose(ctx, item, &clients);
-    let radio = item.live.map_or_else(
-        || format!("radio{}", channels::site_key(sr.band)),
-        |r| r.phy.clone(),
-    );
     let client = ctx.rules.client_dbm;
     let limit = ctx.power_limit(item.ap, sr.band, sr.channel);
     let p_now = sr.power.map(|p| capped(p, limit));
     let mut p = Proposal {
         ap: item.ap.to_owned(),
-        radio,
+        radio: channels::radio(sr.band),
         band: sr.band,
         current,
         proposed: current,
@@ -1004,12 +989,12 @@ mod tests {
             let mut bsss = Vec::new();
             let mut list = Vec::new();
             for (i, r) in radios.iter().enumerate() {
-                let phy = format!("radio{}", channels::site_key(r.band));
+                let phy = channels::radio(r.band);
                 bsss.push(Bss {
                     ifname: format!("wlan{i}"),
                     bssid: [2, 0, 0, 0, 1, i as u8],
                     ssid: "ssid-a".into(),
-                    phy: phy.clone(),
+                    phy: phy.into(),
                     vlan: 0,
                 });
                 for (j, s) in r.signals.iter().enumerate() {
@@ -1017,7 +1002,7 @@ mod tests {
                 }
                 let ms = minute * 60_000;
                 list.push(Radio {
-                    phy,
+                    phy: phy.into(),
                     band: r.band,
                     channel: r.channel,
                     width_mhz: r.width,

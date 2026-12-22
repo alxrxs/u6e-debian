@@ -42,7 +42,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::spawn_blocking;
-use u6e_proto::msg::Band;
+use u6e_proto::msg::{Band, RADIOS};
 
 use crate::actions::{self, Via, Web};
 use crate::http::{error, json_response};
@@ -355,7 +355,7 @@ fn known(state: &State, key: &str) -> bool {
     let Some((ap, radio)) = key.split_once('/') else {
         return false;
     };
-    state.ap(ap).is_some() && ["radio24", "radio5", "radio6"].contains(&radio)
+    state.ap(ap).is_some() && RADIOS.contains(&radio)
 }
 
 /// A setting in words.
@@ -693,7 +693,7 @@ mod tests {
         };
         Proposal {
             ap: ap.into(),
-            radio: "radio6".into(),
+            radio: "radio6",
             band: Band::B6,
             current: at(from),
             proposed: at(to),

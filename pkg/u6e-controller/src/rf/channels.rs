@@ -6,7 +6,7 @@
 
 use u6e_proto::channel::mhz;
 pub use u6e_proto::channel::{WIDTHS, block, centre, exists};
-use u6e_proto::msg::Band;
+use u6e_proto::msg::{Band, RADIOS};
 
 /// The band as the site file keys it (`"24"`, `"5"`, `"6"`).
 pub fn site_key(band: Band) -> &'static str {
@@ -18,15 +18,28 @@ pub fn site_key(band: Band) -> &'static str {
 }
 
 pub fn from_site_key(key: &str) -> Option<Band> {
-    match key {
-        "24" => Some(Band::B24),
-        "5" => Some(Band::B5),
-        "6" => Some(Band::B6),
-        _ => None,
-    }
+    BANDS.into_iter().find(|b| site_key(*b) == key)
 }
 
 pub const BANDS: [Band; 3] = [Band::B24, Band::B5, Band::B6];
+
+/// The place of `band` in what is kept per band, in the order of [`BANDS`].
+pub fn index(band: Band) -> usize {
+    BANDS.iter().position(|b| *b == band).expect("a band")
+}
+
+/// The name of an AP's radio of `band`.
+pub fn radio(band: Band) -> &'static str {
+    RADIOS[index(band)]
+}
+
+/// The widths a radio of `band` may run: 2.4 GHz has 20 MHz blocks alone.
+pub fn widths(band: Band) -> &'static [u16] {
+    match band {
+        Band::B24 => &WIDTHS[..1],
+        Band::B5 | Band::B6 => &WIDTHS,
+    }
+}
 
 /// Every 20 MHz channel of `band`, lowest first.
 pub fn all(band: Band) -> impl Iterator<Item = u16> {

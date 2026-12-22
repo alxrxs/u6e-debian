@@ -39,9 +39,11 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use u6e_git::Remote;
+use u6e_proto::msg::Band;
 
-use super::channels::{self, BANDS, WIDTHS};
+use super::channels::{self, BANDS};
 use super::git::Repo;
+use super::history;
 use super::plan::{Allowed, Rules};
 
 #[derive(Debug, Deserialize)]
@@ -89,15 +91,19 @@ fn default_email() -> String {
 }
 
 fn default_window() -> u64 {
-    24
+    history::WINDOW
 }
 
 fn default_client() -> i32 {
     15
 }
 
-/// The longest window: a week of hours.
+/// The longest window: a week, so that a plan rests on every day's habits
+/// once and on nothing older.
 const MAX_WINDOW: u64 = 168;
+/// The most power a client is taken to send at, dBm: what a phone's radio
+/// can.
+const CLIENT_MAX: i32 = 30;
 
 /// The planner's checked configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,23 +112,20 @@ pub struct Settings {
     pub rules: Rules,
 }
 
-/// The default widths per band: 2.4 GHz at 20 MHz only, its 40 MHz channels
-/// overlapping every other one.
-fn default_widths(band: usize) -> Vec<u16> {
-    match band {
-        0 => vec![20],
-        1 => vec![20, 40, 80],
-        _ => WIDTHS.to_vec(),
-    }
+/// The default widths of `band`: all it has, but for the 160 MHz of 5 GHz,
+/// which are few and partly DFS.
+fn default_widths(band: Band) -> Vec<u16> {
+    let all = channels::widths(band).iter();
+    all.copied()
+        .filter(|w| band != Band::B5 || *w < 160)
+        .collect()
 }
 
-fn band_index(key: &str) -> Result<usize, String> {
-    let band = channels::from_site_key(key)
-        .ok_or_else(|| format!("no band {key:?} (\"24\", \"5\" or \"6\")"))?;
-    Ok(BANDS.iter().position(|b| *b == band).expect("a band"))
+fn band_of(key: &str) -> Result<Band, String> {
+    channels::from_site_key(key).ok_or_else(|| format!("no band {key:?} (\"24\", \"5\" or \"6\")"))
 }
 
-fn range(band: usize, r: &RangeFile) -> Result<Allowed, String> {
+fn range(band: Band, r: &RangeFile) -> Result<Allowed, String> {
     let bad = || {
         format!(
             "channels {:?} is not <first>-<last> or <channel>",
@@ -139,8 +142,7 @@ fn range(band: usize, r: &RangeFile) -> Result<Allowed, String> {
             (c, c)
         }
     };
-    let b = BANDS[band];
-    if lo > hi || !(lo..=hi).any(|c| channels::exists(b, c)) {
+    if lo > hi || !(lo..=hi).any(|c| channels::exists(band, c)) {
         return Err(format!("{:?} holds no channel of its band", r.channels));
     }
     Ok(Allowed { lo, hi, dfs: r.dfs })
@@ -154,8 +156,8 @@ impl File {
         if self.author_email.trim().is_empty() || self.remote.trim().is_empty() {
             return Err("remote and author_email may not be empty".into());
         }
-        if !(0..=30).contains(&self.client_dbm) {
-            return Err("client_dbm is not 0 to 30".into());
+        if !(0..=CLIENT_MAX).contains(&self.client_dbm) {
+            return Err(format!("client_dbm is not 0 to {CLIENT_MAX}"));
         }
         let remote = Remote {
             url: self.remote,
@@ -163,28 +165,23 @@ impl File {
             known_hosts: self.known_hosts,
         };
         remote.check()?;
-        let mut widths: [Vec<u16>; 3] = [0, 1, 2].map(default_widths);
+        let mut widths = BANDS.map(default_widths);
         for (key, list) in &self.widths {
-            let i = band_index(key)?;
-            if list.is_empty()
-                || list
-                    .iter()
-                    .any(|w| !WIDTHS.contains(w) || (i == 0 && *w != 20))
-            {
-                return Err(format!(
-                    "widths.{key:?} must list widths of 20, 40, 80 or 160 (2.4 GHz: 20)"
-                ));
+            let band = band_of(key)?;
+            let has = channels::widths(band);
+            if list.is_empty() || !list.iter().all(|w| has.contains(w)) {
+                return Err(format!("widths.{key:?} must list widths of {has:?}"));
             }
-            widths[i] = list.clone();
+            widths[channels::index(band)] = list.clone();
         }
         let mut countries = BTreeMap::new();
         for (country, bands) in &self.channels {
             let mut table: [Vec<Allowed>; 3] = Default::default();
             for (key, ranges) in bands {
-                let i = band_index(key)?;
-                table[i] = ranges
+                let band = band_of(key)?;
+                table[channels::index(band)] = ranges
                     .iter()
-                    .map(|r| range(i, r))
+                    .map(|r| range(band, r))
                     .collect::<Result<_, _>>()?;
             }
             countries.insert(country.clone(), table);
