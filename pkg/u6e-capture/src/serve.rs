@@ -24,6 +24,7 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use u6e_proto::frame::{read_frame, write_frame};
+use u6e_proto::local::{poll, pollfd};
 use u6e_proto::mac;
 use u6e_proto::msg::{
     AgentMsg, CHUNK_MAX, CaptureChunk, CaptureFilter, CaptureMechanism, CaptureRequest,
@@ -345,7 +346,6 @@ impl Capture {
             let wake = deadline
                 .min(flushed + FLUSH_EVERY)
                 .min(scanned + RESCAN_EVERY);
-            let ms = wake.saturating_duration_since(now).as_millis().min(1000) as i32;
             let out = if self.out.is_empty() {
                 0
             } else {
@@ -359,13 +359,7 @@ impl Capture {
             if let Some(m) = &self.mirror {
                 fds.push(pollfd(m.fd(), libc::POLLIN));
             }
-            // SAFETY: `fds` is a valid array of pollfds for the call.
-            let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == ErrorKind::Interrupted {
-                    continue;
-                }
+            if let Err(e) = poll(&mut fds, wake.saturating_duration_since(now)) {
                 return format!("poll: {e}");
             }
             if fds[0].revents != 0 {
@@ -566,13 +560,5 @@ impl Capture {
         }
         write_frame(&mut last, &AgentMsg::Capture(self.state(false, &reason)))?;
         self.conn.write_all(&last)
-    }
-}
-
-fn pollfd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
-    libc::pollfd {
-        fd,
-        events,
-        revents: 0,
     }
 }

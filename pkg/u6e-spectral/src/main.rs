@@ -20,19 +20,16 @@ mod radio;
 mod sample;
 mod serve;
 
-use std::fs;
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{env, mem, process};
+use std::{env, process};
 
 use u6e_proto::frame::write_frame;
-use u6e_proto::local;
+use u6e_proto::local::{self, cpu, readable};
 use u6e_proto::msg::AgentMsg;
 
-/// The group whose members are served: the agent's.
-const AGENT_GROUP: &str = "u6e-agent";
 /// The longest `record`.
 const RECORD_MAX: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(10);
@@ -64,37 +61,12 @@ fn usage() -> ! {
 
 fn serve() -> io::Result<()> {
     let stop = local::signals()?;
-    let gid = local::group_id(&fs::read_to_string("/etc/group")?, AGENT_GROUP)
-        .ok_or_else(|| io::Error::other(format!("no group {AGENT_GROUP}")))?;
     let cfg = serve::Config {
         root: radio::DEBUGFS.into(),
-        gid,
+        gid: local::agent_gid()?,
         idle: IDLE,
     };
     serve::run(local::listener()?, &cfg, stop.as_raw_fd())
-}
-
-/// Waits up to `wait` for `fd`; true when it became readable.
-fn readable(fd: RawFd, wait: Duration) -> bool {
-    let mut p = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: `p` is a valid pollfd for the call.
-    unsafe { libc::poll(&mut p, 1, wait.as_millis() as i32) > 0 }
-}
-
-/// The CPU time this process has used, the kernel's on its behalf included.
-fn cpu() -> Duration {
-    // SAFETY: a zeroed rusage is a valid one for getrusage to fill.
-    let mut u: libc::rusage = unsafe { mem::zeroed() };
-    // SAFETY: `u` is a valid rusage for the call.
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
-    let d = |t: libc::timeval| {
-        Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64)
-    };
-    d(u.ru_utime) + d(u.ru_stime)
 }
 
 /// Scans `radio` for `secs` as `serve` would, the raw samples to stdout.
@@ -108,7 +80,7 @@ fn record(radio: &'static str, secs: Duration) -> io::Result<()> {
     let (mut raw, mut frames, mut frame_max) = (0usize, 0u32, 0usize);
     let mut seen = Seen::default();
     let mut last = None;
-    while start.elapsed() < secs && !readable(stop.as_raw_fd(), serve::PERIOD) {
+    while start.elapsed() < secs && !readable(&stop, serve::PERIOD) {
         let mut put = |b: &[u8]| {
             raw += b.len();
             // A closed stdout ends nothing but the fixture.

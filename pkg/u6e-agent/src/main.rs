@@ -57,15 +57,14 @@ mod wificonf;
 
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::fd::FromRawFd;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use std::{env, mem, process, thread};
+use std::{env, process, thread};
 
 use u6e_proto::frame::write_frame;
+use u6e_proto::local::{self, cpu};
 use u6e_proto::mac;
 use u6e_proto::msg::AgentMsg;
 use u6e_proto::tls::Identity;
@@ -213,20 +212,10 @@ fn config_helper() -> ! {
             process::exit(2);
         }
     };
-    let gid = fs::read_to_string("/etc/group")
-        .ok()
-        .and_then(|g| u6e_proto::local::group_id(&g, "u6e-agent"));
-    let Some(gid) = gid else {
-        eprintln!("u6e-agent: no group u6e-agent");
+    let mut conn = local::agent_connection().unwrap_or_else(|e| {
+        eprintln!("u6e-agent: config helper: {e}");
         process::exit(1);
-    };
-    // SAFETY: systemd passes the accepted connection as stdin, which nothing
-    // else here uses.
-    let mut conn = unsafe { UnixStream::from_raw_fd(0) };
-    if !helper::peer_allowed(&conn, gid) {
-        eprintln!("u6e-agent: config helper: a peer outside the agent's group");
-        process::exit(1);
-    }
+    });
     let hello = link::local_hello();
     let floor = hello.built_ms();
     let server = helper::Server::new(signer, hello.ap, floor);
@@ -244,19 +233,6 @@ fn spawn_or_log(name: &str, f: impl FnOnce() + Send + 'static) {
     if let Err(e) = thread::Builder::new().name(name.into()).spawn(f) {
         eprintln!("u6e-agent: {name}: {e}; carrying on without it");
     }
-}
-
-/// The CPU time this process has used, the kernel's on its behalf included
-/// (the kernel splits the two by sampling, so only their sum is exact).
-fn cpu() -> Duration {
-    // SAFETY: a zeroed rusage is a valid one for getrusage to fill.
-    let mut u: libc::rusage = unsafe { mem::zeroed() };
-    // SAFETY: `u` is a valid rusage for the call.
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
-    let d = |t: libc::timeval| {
-        Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64)
-    };
-    d(u.ru_utime) + d(u.ru_stime)
 }
 
 /// Prints the flows of this AP's stations as the link would send them, and

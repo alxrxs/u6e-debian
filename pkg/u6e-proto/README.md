@@ -114,7 +114,7 @@ The spectrum helper speaks a line-based request and answers with `AgentMsg` fram
 
 | Module | What it holds |
 |---|---|
-| `local` | systemd's listening socket, the agent's group, the check that a peer is in it, the signals that end the helpers gracefully |
+| `local` | The socket or connection systemd passes a helper, the agent's group and the check that a peer is in it, the signals that end a process gracefully, the wait on descriptors, the CPU time used |
 | `bpf` | The classic BPF opcodes the helpers use, an assembler that resolves labels into forward jumps, and an interpreter of that subset for their tests |
 | `ecm` | ECM's control files as the helpers write them and the agent reads them, and the mark (`0x75360000`) that keeps a connection off the NSS |
 | `netdev` | The access point's own interface names as the helpers accept them: a BSS (`wlan5-1`), its per-VLAN interface (`wlan5-1.20`) and a client VLAN (`vlan20`). A name that passes is safe in an argument vector and an nftables ruleset as it is. |

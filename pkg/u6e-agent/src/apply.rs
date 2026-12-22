@@ -1355,13 +1355,7 @@ mod tests {
         );
         assert!(w.take().is_empty());
         go.send(()).unwrap();
-        let mut p = libc::pollfd {
-            fd: w.fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd.
-        assert_eq!(unsafe { libc::poll(&mut p, 1, 5000) }, 1);
+        assert!(u6e_proto::local::readable(&w.fd(), Duration::from_secs(5)));
         let done = w.take();
         assert_eq!((done.len(), done[0].sha256, done[0].ok), (1, sha, true));
         assert!(w.take().is_empty());

@@ -1,15 +1,19 @@
-//! What the AP's root helpers (`u6e-spectral`, `u6e-guard`, `u6e-qos`) share
-//! about the sockets they serve on: the listening socket systemd passes, the
-//! agent's group, the checks of who a client is, and the signals that end
-//! them gracefully.
+//! What the agent and the AP's root helpers share of the system calls they
+//! make: the socket or connection systemd passes a helper, the agent's group
+//! and the checks of who a client is, the signals that end a process
+//! gracefully, the wait on descriptors, and the CPU time used.
 
-use std::env;
-use std::io;
-use std::mem;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::net::UnixListener;
-use std::process;
-use std::ptr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::Duration;
+use std::{env, fs, io, mem, process, ptr};
+
+/// The agent's group, whose members alone the helpers serve; hostapd's
+/// control sockets are its too.
+pub const AGENT_GROUP: &str = "u6e-agent";
+/// The groups of a peer looked at: an AP's image gives no user more than a
+/// few. A peer of more is no member.
+const GROUPS_MAX: usize = 64;
 
 /// The one socket systemd passes (`LISTEN_FDS`, from fd 3).
 pub fn listener() -> io::Result<UnixListener> {
@@ -21,8 +25,27 @@ pub fn listener() -> io::Result<UnixListener> {
     Ok(unsafe { UnixListener::from_raw_fd(3) })
 }
 
+/// The connection systemd passes a helper it starts for each one, as stdin,
+/// when a member of the agent's group is at its other end.
+pub fn agent_connection() -> io::Result<UnixStream> {
+    let gid = agent_gid()?;
+    // SAFETY: systemd passed the accepted connection as stdin to this
+    // process, which reads it nowhere else.
+    let conn = unsafe { UnixStream::from_raw_fd(0) };
+    if !member(&conn, gid) {
+        return Err(io::Error::other("a peer outside the agent's group"));
+    }
+    Ok(conn)
+}
+
+/// The id of the agent's group on this system.
+pub fn agent_gid() -> io::Result<u32> {
+    group_id(&fs::read_to_string("/etc/group")?, AGENT_GROUP)
+        .ok_or_else(|| io::Error::other(format!("no group {AGENT_GROUP}")))
+}
+
 /// The id of group `name` in an /etc/group.
-pub fn group_id(etc_group: &str, name: &str) -> Option<u32> {
+fn group_id(etc_group: &str, name: &str) -> Option<u32> {
     etc_group.lines().find_map(|l| {
         let mut f = l.split(':');
         (f.next() == Some(name)).then(|| f.nth(1)?.parse().ok())?
@@ -62,7 +85,7 @@ pub fn member(sock: &impl AsRawFd, gid: u32) -> bool {
     if cred.gid == gid {
         return true;
     }
-    let mut groups = [0 as libc::gid_t; 64];
+    let mut groups = [0 as libc::gid_t; GROUPS_MAX];
     let mut len = mem::size_of_val(&groups) as libc::socklen_t;
     // SAFETY: `groups` and `len` describe a buffer of the size the call takes.
     let r = unsafe {
@@ -100,10 +123,57 @@ pub fn signals() -> io::Result<OwnedFd> {
     }
 }
 
+/// `fd` to wait on for `events` (`POLLIN`, `POLLOUT`); a negative one is
+/// never ready.
+pub fn pollfd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    }
+}
+
+/// Waits at most `wait`, rounded up to a millisecond, until one of `fds` is
+/// ready, each then telling so in its `revents`. A signal ends the wait
+/// early with none ready.
+pub fn poll(fds: &mut [libc::pollfd], wait: Duration) -> io::Result<()> {
+    let ms = i32::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
+    // SAFETY: `fds` is a valid array of pollfds of that length.
+    if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) } < 0 {
+        // What the call left there says nothing.
+        fds.iter_mut().for_each(|f| f.revents = 0);
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `fd` becomes readable (or its other end closes) within `wait`.
+pub fn readable(fd: &impl AsRawFd, wait: Duration) -> bool {
+    let mut p = [pollfd(fd.as_raw_fd(), libc::POLLIN)];
+    poll(&mut p, wait).is_ok() && p[0].revents != 0
+}
+
+/// The CPU time this process has used, the kernel's on its behalf included
+/// (the kernel splits the two by sampling, so only their sum is exact).
+pub fn cpu() -> Duration {
+    // SAFETY: a zeroed rusage is a valid one for getrusage to fill.
+    let mut u: libc::rusage = unsafe { mem::zeroed() };
+    // SAFETY: `u` is a valid rusage for the call.
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+    let d = |t: libc::timeval| {
+        Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64)
+    };
+    d(u.ru_utime) + d(u.ru_stime)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixStream;
+    use std::io::Write;
+    use std::time::Instant;
 
     #[test]
     fn the_group_is_found_by_name() {
@@ -127,5 +197,20 @@ mod tests {
         let (a, _b) = UnixStream::pair().unwrap();
         // SAFETY: getuid cannot fail.
         assert_eq!(peer_uid(&a), Some(unsafe { libc::getuid() }));
+    }
+    #[test]
+    fn a_wait_ends_when_a_descriptor_is_ready_or_its_time_is_up() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let start = Instant::now();
+        assert!(!readable(&a, Duration::from_millis(20)));
+        assert!(start.elapsed() >= Duration::from_millis(20));
+        b.write_all(b"x").unwrap();
+        let mut fds = [
+            pollfd(-1, libc::POLLIN),
+            pollfd(a.as_raw_fd(), libc::POLLIN),
+        ];
+        poll(&mut fds, Duration::from_secs(60)).unwrap();
+        assert_eq!((fds[0].revents, fds[1].revents), (0, libc::POLLIN));
+        assert!(start.elapsed() < Duration::from_secs(60));
     }
 }

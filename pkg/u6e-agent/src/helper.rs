@@ -414,27 +414,6 @@ fn run(argv: &[&str]) -> Result<(), String> {
     ))
 }
 
-/// Whether the peer of the connection on `fd` is root or of group `gid`.
-pub fn peer_allowed(fd: &impl AsRawFd, gid: u32) -> bool {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: u32::MAX,
-        gid: u32::MAX,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `cred` and `len` are valid for SO_PEERCRED to fill.
-    let r = unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut cred).cast(),
-            &mut len,
-        )
-    };
-    r == 0 && (cred.uid == 0 || cred.gid == gid)
-}
-
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -934,10 +913,7 @@ pub mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         let served = Arc::clone(&r);
         thread::spawn(move || {
-            for conn in listener.incoming().flatten().take(1) {
-                let mut conn = conn;
-                // SAFETY: getegid has no preconditions.
-                assert!(peer_allowed(&conn, unsafe { libc::getegid() }));
+            for mut conn in listener.incoming().flatten().take(1) {
                 served.lock().unwrap().server.serve(&mut conn).unwrap();
             }
         });

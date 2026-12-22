@@ -10,13 +10,13 @@ pub const ROUND_SECS: u64 = 10;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{fs, thread};
 
+use u6e_proto::local::readable;
 use u6e_proto::mac;
 
 use crate::clientsock::{self, ClientSocket};
@@ -167,18 +167,6 @@ impl Hostapd {
     pub fn request(&mut self, iface: &str, cmd: &str) -> String {
         self.try_request(iface, cmd).unwrap_or_default()
     }
-}
-
-/// Whether `fd` becomes readable within `wait`.
-fn readable(fd: &impl AsRawFd, wait: Duration) -> bool {
-    let mut p = libc::pollfd {
-        fd: fd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let ms = i32::try_from(wait.as_millis()).unwrap_or(i32::MAX);
-    // SAFETY: one valid pollfd for the call.
-    unsafe { libc::poll(&mut p, 1, ms) > 0 }
 }
 
 /// Whether a radio's STATUS says it is serving.

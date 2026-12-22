@@ -34,7 +34,6 @@ mod rules;
 mod serve;
 mod services;
 
-use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -43,8 +42,6 @@ use std::{env, process};
 
 use u6e_proto::{cmd, local};
 
-/// The group whose members are served: the agent's.
-const AGENT_GROUP: &str = "u6e-agent";
 const NET: &str = "/sys/class/net";
 /// How often the ports are looked at again: a new per-VLAN interface of a
 /// client is watched within this.
@@ -68,10 +65,8 @@ fn main() {
 
 fn serve() -> io::Result<()> {
     let stop = local::signals()?;
-    let gid = local::group_id(&fs::read_to_string("/etc/group")?, AGENT_GROUP)
-        .ok_or_else(|| io::Error::other(format!("no group {AGENT_GROUP}")))?;
     let cfg = serve::Config {
-        gid,
+        gid: local::agent_gid()?,
         net: PathBuf::from(NET),
         tc: PathBuf::from(cmd::TC),
         rescan: RESCAN,

@@ -24,7 +24,7 @@ mod plan;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -40,8 +40,6 @@ use u6e_proto::shaper::{CONFIRM_SECS, Reply, Request};
 use apply::State;
 use host::{Host, System};
 
-/// The group whose members are served: the agent's.
-const AGENT_GROUP: &str = "u6e-agent";
 /// The helper's directory: its lock, its state and a sync's pending state.
 const DIR: &str = "/run/u6e-shaper";
 /// How long the agent may take to send its request.
@@ -68,14 +66,7 @@ fn main() {
 }
 
 fn serve(dir: &Path) -> io::Result<()> {
-    let gid = local::group_id(&fs::read_to_string("/etc/group")?, AGENT_GROUP)
-        .ok_or_else(|| io::Error::other(format!("no group {AGENT_GROUP}")))?;
-    // SAFETY: systemd passes the accepted connection as stdin, which nothing
-    // else here uses.
-    let mut conn = unsafe { UnixStream::from_raw_fd(0) };
-    if !local::member(&conn, gid) {
-        return Err(io::Error::other("a peer outside the agent's group"));
-    }
+    let mut conn = local::agent_connection()?;
     conn.set_read_timeout(Some(REQUEST_WAIT))?;
     let req: Request = read_frame(&mut conn)?;
     let _lock = lock(dir)?;

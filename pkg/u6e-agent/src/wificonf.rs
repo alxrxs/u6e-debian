@@ -20,6 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use u6e_proto::config::config_sha256;
 use u6e_proto::frame::zeroize;
+use u6e_proto::local;
 use u6e_proto::mac;
 use u6e_proto::msg::{Band, RadioConfig};
 
@@ -36,10 +37,8 @@ pub const HASH: &str = "sha256";
 pub const ASKED: &str = "txpower";
 /// The last sequence number installed, in [`DIR`].
 const SEQ: &str = "seq";
-/// hostapd's control sockets and the group they belong to, as every
-/// configuration must say.
+/// hostapd's control sockets, as every configuration must say.
 const CTRL_INTERFACE: &str = "/run/hostapd";
-const CTRL_GROUP: &str = "u6e-agent";
 /// The only directory a configuration may name files in: u6e-wifi's.
 const FILES: &str = "/run/hostapd-u6e/";
 /// The socket hostapd hands each client's MSCS and SCS classification to:
@@ -212,7 +211,7 @@ pub fn parse(band: Band, text: &str) -> Result<Conf, String> {
 fn allowed(bss: &str, k: &str, v: &str) -> bool {
     match k {
         "ctrl_interface" => v == CTRL_INTERFACE,
-        "ctrl_interface_group" => v == CTRL_GROUP,
+        "ctrl_interface_group" => v == local::AGENT_GROUP,
         "qos_mgmt_socket" => v == QOS_MGMT_SOCKET,
         "vlan_file" => v == format!("{FILES}{bss}.vlan"),
         "bridge" | "ft_iface" => v.strip_prefix("br").is_some_and(digits),

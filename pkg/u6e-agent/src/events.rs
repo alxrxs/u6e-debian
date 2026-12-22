@@ -14,6 +14,7 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use u6e_proto::local::{poll, pollfd};
 use u6e_proto::mac;
 use u6e_proto::msg::{Event, EventKind};
 
@@ -23,7 +24,7 @@ use crate::kmsg::{self, Kmsg};
 
 /// How often the set of hostapd sockets and the kernel log are looked at when
 /// nothing arrives.
-const RESCAN_MS: i32 = 1000;
+const RESCAN: Duration = Duration::from_secs(1);
 /// How long hostapd has to confirm an ATTACH. A BSS that does not is tried
 /// again after a wait that doubles up to `RETRY_MAX`, so a hung hostapd's
 /// queue does not fill with them.
@@ -141,13 +142,9 @@ fn run(tx: &SyncSender<Event>, paths: &Paths) {
 
         let mut fds: Vec<libc::pollfd> = attached
             .values()
-            .map(|a| libc::pollfd {
-                fd: a.sock.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            })
+            .map(|a| pollfd(a.sock.as_raw_fd(), libc::POLLIN))
             .collect();
-        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, RESCAN_MS) };
+        let _ = poll(&mut fds, RESCAN);
 
         let mut events = Vec::new();
         for ((name, a), fd) in attached.iter_mut().zip(&fds) {

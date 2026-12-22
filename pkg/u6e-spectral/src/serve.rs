@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use u6e_proto::frame::write_frame;
-use u6e_proto::local;
+use u6e_proto::local::{self, poll, pollfd};
 use u6e_proto::msg::AgentMsg;
 
 use crate::hold::Hold;
@@ -87,25 +87,12 @@ pub fn run(listener: UnixListener, cfg: &Config, stop: RawFd) -> io::Result<()> 
             let out = if c.out.is_empty() { 0 } else { libc::POLLOUT };
             fds.push(pollfd(c.sock.as_raw_fd(), libc::POLLIN | out));
         }
-        let now = Instant::now();
         let deadline = if s.running.is_empty() {
             idle_since + cfg.idle
         } else {
             tick
         };
-        let ms = deadline
-            .saturating_duration_since(now)
-            .as_millis()
-            .min(60_000) as i32;
-        // SAFETY: `fds` is a valid array of pollfds for the call.
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e);
-        }
+        poll(&mut fds, deadline.saturating_duration_since(Instant::now()))?;
         if fds[0].revents != 0 {
             return Ok(());
         }
@@ -129,14 +116,6 @@ pub fn run(listener: UnixListener, cfg: &Config, stop: RawFd) -> io::Result<()> 
         } else if idle_since.elapsed() >= cfg.idle {
             return Ok(());
         }
-    }
-}
-
-fn pollfd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
-    libc::pollfd {
-        fd,
-        events,
-        revents: 0,
     }
 }
 

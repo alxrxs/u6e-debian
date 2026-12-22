@@ -46,6 +46,7 @@ use std::{fs, mem, thread};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
 use u6e_proto::frame::{decode_frame, frame_body, write_frame, zeroize};
+use u6e_proto::local::{poll, pollfd};
 use u6e_proto::msg::{
     AgentMsg, Command, CommandKind, CommandResult, ConfigApplied, CtlMsg, Event, Flows, Hello,
     SignedConfig, Snapshot,
@@ -651,23 +652,16 @@ impl Session {
         for d in others.into_iter().flatten() {
             deadline = deadline.min(d);
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        let ms = i32::try_from(left.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
         // poll skips a negative fd: without a ring, the socket alone.
         let wake = ring.map_or(-1, |r| r.wake_rx.as_raw_fd());
         let mut fds: Vec<libc::pollfd> = [self.sock.as_raw_fd(), wake, applied]
             .into_iter()
             .chain(self.spectrum.fds())
             .chain(self.captures.fd())
-            .map(|fd| libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            })
+            .map(|fd| pollfd(fd, libc::POLLIN))
             .collect();
-        // SAFETY: `fds` is a valid array of pollfds of that length.
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
-        n > 0 && fds[0].revents != 0
+        let left = deadline.saturating_duration_since(Instant::now());
+        poll(&mut fds, left).is_ok() && fds[0].revents != 0
     }
 
     /// Writes `buf` through TLS and waits until the socket took it, within

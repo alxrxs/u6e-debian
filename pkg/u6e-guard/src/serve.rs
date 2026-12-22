@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use u6e_proto::frame::{read_frame, write_frame};
 use u6e_proto::guard::{Reply, Request};
-use u6e_proto::local;
+use u6e_proto::local::{self, poll, pollfd};
 use u6e_proto::msg::{Binding, Guard, GuardConfig};
 
 use crate::bindings::Clock;
@@ -102,7 +102,10 @@ pub fn run(cfg: &Config, listener: UnixListener, capture: Capture, stop: RawFd) 
             next_drops = Instant::now() + DROPS_EVERY;
         }
         let wait = next_scan.saturating_duration_since(Instant::now());
-        let [frames, asked, stopped] = ready([s.capture.fd(), listener.as_raw_fd(), stop], wait);
+        let mut fds =
+            [s.capture.fd(), listener.as_raw_fd(), stop].map(|fd| pollfd(fd, libc::POLLIN));
+        poll(&mut fds, wait)?;
+        let [frames, asked, stopped] = fds.map(|fd| fd.revents != 0);
         if stopped {
             // The unit's last step clears too, however it ended.
             return enforce::clear(&cfg.tc);
@@ -117,19 +120,6 @@ pub fn run(cfg: &Config, listener: UnixListener, capture: Capture, stop: RawFd) 
         }
         s.enforce();
     }
-}
-
-/// Which of `fds` are readable within `wait`.
-fn ready(fds: [RawFd; 3], wait: Duration) -> [bool; 3] {
-    let mut p = fds.map(|fd| libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    });
-    let ms = i32::try_from(wait.as_millis()).unwrap_or(i32::MAX);
-    // SAFETY: `p` is a valid array of pollfds of that length.
-    let n = unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, ms) };
-    p.map(|p| n > 0 && p.revents != 0)
 }
 
 impl Server<'_> {

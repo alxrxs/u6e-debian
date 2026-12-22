@@ -22,18 +22,13 @@ mod serve;
 mod sock;
 
 use std::ffi::CStr;
-use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::net::UnixStream;
+use std::os::fd::AsRawFd;
 use std::{env, process};
 
 use u6e_proto::{cmd, local};
 
 use offload::Paths;
-
-/// The group whose members are served: the agent's.
-const AGENT_GROUP: &str = "u6e-agent";
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -57,14 +52,7 @@ fn main() {
 
 fn serve(paths: Paths) -> io::Result<()> {
     let stop = local::signals()?;
-    let gid = local::group_id(&fs::read_to_string("/etc/group")?, AGENT_GROUP)
-        .ok_or_else(|| io::Error::other(format!("no group {AGENT_GROUP}")))?;
-    // SAFETY: systemd passes the accepted connection as stdin, which nothing
-    // else here uses.
-    let conn = unsafe { UnixStream::from_raw_fd(0) };
-    if !local::member(&conn, gid) {
-        return Err(io::Error::other("a peer outside the agent's group"));
-    }
+    let conn = local::agent_connection()?;
     let cfg = serve::Config {
         paths,
         host: host_name(),
@@ -101,6 +89,7 @@ mod tests {
     use super::*;
     use crate::offload::tests::{ap, nft_log, pending, read};
     use crate::offload::{Devs, take};
+    use std::fs;
     use u6e_proto::capture::RESTORE;
     use u6e_proto::ecm::DEFUNCT_BY_MAC;
     use u6e_proto::msg::CaptureMechanism;
