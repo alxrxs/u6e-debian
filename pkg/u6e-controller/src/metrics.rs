@@ -60,12 +60,13 @@ use u6e_proto::msg::{Radio, Snapshot, Station, radio};
 use crate::experience::{self, PARTS};
 use crate::limits;
 use crate::mtls;
+use crate::policy::Outcome;
 use crate::roaming::{Answer, Kind};
 use crate::services::Table;
 use crate::sessions::Totals;
 use crate::spectrum::Scan;
 use crate::speedtest;
-use crate::state::{ACTIONS, Ap, OUTCOMES, RESULTS, Shared, State, is_failure};
+use crate::state::{ACTIONS, Ap, RESULTS, Shared, State};
 use crate::time::{now_ms, unix};
 use crate::view::{band, guard_name};
 
@@ -1118,16 +1119,14 @@ fn rollouts(m: &mut Text, state: &State) {
         COUNTER,
         "Image rollouts ended, by outcome.",
     );
-    for (_, outcome) in OUTCOMES {
+    for outcome in Outcome::ALL.map(Outcome::name) {
         let n = state.rollout_counts.get(outcome).copied();
         m.sample(&[("outcome", outcome)], n.unwrap_or(0) as f64);
     }
     // From the rollouts the policy file keeps, so a restart loses no alert.
-    let failed = state.rollouts.iter().filter_map(|r| {
-        let (outcome, _) = r.result.as_ref()?;
-        is_failure(*outcome).then_some(r.ended?)
-    });
-    if let Some(last) = failed.max() {
+    let ended = state.rollouts.iter().filter_map(|r| r.result.as_ref());
+    let failed = ended.filter(|e| e.outcome != Outcome::Done);
+    if let Some(last) = failed.map(|e| e.at).max() {
         m.family(
             "wifi_rollout_last_failure_timestamp_seconds",
             GAUGE,

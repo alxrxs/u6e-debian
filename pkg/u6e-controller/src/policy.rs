@@ -1,30 +1,35 @@
 //! The operator's decisions that outlive the controller: the clients it
-//! blocked, the rate limits admins set, and the Wi-Fi configuration each AP
-//! last acknowledged, by its hash and sequence number (never its text).
-//! `policy.json` is `{"blocked": ["02:00:00:00:00:01", ...], "limits":
-//! {"clients": {"02:00:00:00:00:01": {"down_kbit": 20000, "up_kbit": null}},
-//! "ssids": {"guest": {...}}}, "configs": {"ap1": {"sha256": "<64 hex>",
-//! "seq": 1792929600000}}, "images": {"ap1": {"running": "<id>"}},
-//! "rollouts": [...], "next_rollout": 7}`. An AP keeps its blocks in RAM
-//! only, and its limits until it restarts, so this file is what every AP is
-//! given again when it connects. The
-//! image each AP runs is kept (and, after a rollout that failed part way, the
-//! other one it may run), which is what a rollout of it rolls back to; and
-//! the recent rollouts, each with the step it is at, its gate's verdict and
-//! its result, so a restart neither loses one nor numbers a new one as an old
-//! one: one not over goes on from its step, and a failed one's time still
-//! raises its alert.
+//! blocked, the rate limits admins set, the Wi-Fi configuration each AP last
+//! acknowledged, by its hash and sequence number (never its text), the image
+//! each AP runs, the recent rollouts and the holds.
+//!
+//! ```json
+//! {"blocked": ["02:00:00:00:00:01"],
+//!  "limits": {"clients": {"02:00:00:00:00:01": {"down_kbit": 20000, "up_kbit": null}},
+//!             "ssids": {"guest": {"down_kbit": 50000, "up_kbit": 10000}}},
+//!  "configs": {"ap1": {"sha256": "<64 hex>", "seq": 1792929600000, "signed_ms": 1792929600000}},
+//!  "images": {"ap1": {"running": "<id>"}},
+//!  "rollouts": [{"id": 7, ...}], "next_rollout": 7,
+//!  "holds": {"ap2": {"reason": "...", "until_ms": 1792929600000}}}
+//! ```
+//!
+//! Every key but `blocked` may be absent, for none. An AP keeps its blocks in
+//! RAM only, and its limits until it restarts, so this file is what every AP
+//! is given again when it connects. The image an AP runs is what a rollout of
+//! it rolls back to; after one that failed part way, the other image it may
+//! run is kept too. A rollout not over goes on from its step in a restarted
+//! controller, and a failed one's time still raises its alert.
 //!
 //! A save replaces the whole file through `u6e_proto::file`: a crash at any
 //! point leaves either the old file or the new one, never a part of either.
 //! [`Store`] makes it one save at a time.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -34,6 +39,7 @@ use u6e_proto::{file, mac};
 
 use crate::limits::RateLimits;
 use crate::state::{Shared, State};
+use crate::time;
 
 /// The clients blocked, by MAC.
 pub type Blocked = BTreeSet<[u8; 6]>;
@@ -60,9 +66,9 @@ pub struct Policy {
     /// The images each AP runs, by AP.
     pub images: BTreeMap<String, ApImages>,
     /// The recent rollouts, oldest first.
-    pub rollouts: Vec<SavedRollout>,
+    pub rollouts: Vec<Rollout>,
     /// The id the last rollout was given.
-    pub next_rollout: u64,
+    pub last_rollout: u64,
     /// The holds on APs, by AP.
     pub holds: BTreeMap<String, Hold>,
 }
@@ -104,25 +110,98 @@ pub enum Phase {
     RollingBack { why: String },
 }
 
-/// A rollout as it outlives the controller.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SavedRollout {
+/// One image rollout, from an admin's request to its end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rollout {
     pub id: u64,
     pub ap: String,
     pub image_id: String,
+    /// What the AP ran when it was asked, which a failed gate rolls back to.
     pub previous: String,
     pub user: String,
+    #[serde(with = "time::ms")]
     pub at: SystemTime,
     /// The step it is at, or ended at.
     pub phase: Phase,
-    /// The radios up on the AP and the site's clients when it was asked.
+    /// The radios the AP had up and the clients on every AP when it was
+    /// asked: the gate wants as many radios up, and the site's clients back
+    /// (on any AP: those that roamed away during the reboot count).
     pub radios: usize,
     pub clients: usize,
-    /// The gate's verdict, once it was given: healthy, and what was seen.
-    pub gate: Option<(bool, String)>,
-    /// How it ended, once it did: the outcome as the metrics name it, why,
-    /// and when.
-    pub result: Option<(String, String, SystemTime)>,
+    /// The gate's verdict, once it was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<Verdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Ended>,
+    /// The AP's sessions numbered past this one are the AP coming back:
+    /// every one, to a restarted controller.
+    #[serde(skip)]
+    pub after: u64,
+    /// What this controller did of it.
+    #[serde(skip)]
+    pub log: VecDeque<String>,
+}
+
+impl Rollout {
+    pub fn is_open(&self) -> bool {
+        self.result.is_none()
+    }
+}
+
+/// What a rollout's health gate found, and what it saw.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Verdict {
+    pub healthy: bool,
+    pub detail: String,
+}
+
+/// How a rollout ended, why, and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ended {
+    pub outcome: Outcome,
+    pub detail: String,
+    #[serde(with = "time::ms")]
+    pub at: SystemTime,
+}
+
+/// How a rollout ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// Never begun: an image was not what its MANIFEST lists, or the AP
+    /// answered neither of its systems.
+    Refused,
+    /// The AP runs the image and passed the health gate.
+    Done,
+    /// The AP failed the health gate, or its staging failed, and runs its
+    /// previous image again.
+    RolledBack,
+    /// Neither the image nor the way back could be staged; what another
+    /// controller's file calls by a name not known here is taken for this.
+    #[serde(other)]
+    Failed,
+}
+
+impl Outcome {
+    pub const ALL: [Outcome; 4] = [
+        Outcome::Refused,
+        Outcome::Done,
+        Outcome::RolledBack,
+        Outcome::Failed,
+    ];
+
+    /// Its name in the API, the metrics and the policy file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Outcome::Refused => "refused",
+            Outcome::Done => "done",
+            Outcome::RolledBack => "rolled_back",
+            Outcome::Failed => "failed",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -131,16 +210,14 @@ struct PolicyFile {
     blocked: Vec<String>,
     #[serde(default, skip_serializing_if = "LimitsFile::is_empty")]
     limits: LimitsFile,
-    // None until an AP acknowledged a configuration, as in a file from
-    // before the controller relayed them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     configs: BTreeMap<String, ConfigFile>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     images: BTreeMap<String, ApImages>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    rollouts: Vec<RolloutFile>,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    next_rollout: u64,
+    rollouts: Vec<Rollout>,
+    #[serde(default, skip_serializing_if = "is_zero", rename = "next_rollout")]
+    last_rollout: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     holds: BTreeMap<String, Hold>,
 }
@@ -166,56 +243,10 @@ impl LimitsFile {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RolloutFile {
-    id: u64,
-    ap: String,
-    image_id: String,
-    previous: String,
-    user: String,
-    /// Milliseconds since the Unix epoch.
-    at: u64,
-    phase: Phase,
-    radios: usize,
-    clients: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    gate: Option<GateFile>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    result: Option<ResultFile>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResultFile {
-    outcome: String,
-    detail: String,
-    /// Milliseconds since the Unix epoch.
-    at: u64,
-}
-
-fn millis(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
-fn time(ms: u64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_millis(ms)
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GateFile {
-    healthy: bool,
-    detail: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ConfigFile {
     sha256: String,
     seq: u64,
-    // Absent in a file from before it was kept: the sequence number, which
-    // it was then.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Absent, it is `seq`.
     signed_ms: Option<u64>,
 }
 
@@ -350,26 +381,13 @@ pub fn load(path: &Path) -> io::Result<Policy> {
             ))
         })
         .collect::<io::Result<_>>()?;
-    let rollouts = file.rollouts.into_iter().map(|r| SavedRollout {
-        id: r.id,
-        ap: r.ap,
-        image_id: r.image_id,
-        previous: r.previous,
-        user: r.user,
-        at: time(r.at),
-        phase: r.phase,
-        radios: r.radios,
-        clients: r.clients,
-        gate: r.gate.map(|g| (g.healthy, g.detail)),
-        result: r.result.map(|e| (e.outcome, e.detail, time(e.at))),
-    });
     Ok(Policy {
         blocked,
         limits,
         configs,
         images: file.images,
-        rollouts: rollouts.collect(),
-        next_rollout: file.next_rollout,
+        rollouts: file.rollouts,
+        last_rollout: file.last_rollout,
         holds: file.holds,
     })
 }
@@ -390,26 +408,6 @@ fn encode(policy: &Policy) -> io::Result<Vec<u8>> {
         };
         (ap.clone(), file)
     });
-    let rollouts = policy.rollouts.iter().map(|r| RolloutFile {
-        id: r.id,
-        ap: r.ap.clone(),
-        image_id: r.image_id.clone(),
-        previous: r.previous.clone(),
-        user: r.user.clone(),
-        at: millis(r.at),
-        phase: r.phase.clone(),
-        radios: r.radios,
-        clients: r.clients,
-        gate: r
-            .gate
-            .clone()
-            .map(|(healthy, detail)| GateFile { healthy, detail }),
-        result: r.result.clone().map(|(outcome, detail, at)| ResultFile {
-            outcome,
-            detail,
-            at: millis(at),
-        }),
-    });
     let limits = LimitsFile {
         clients: policy
             .limits
@@ -424,8 +422,8 @@ fn encode(policy: &Policy) -> io::Result<Vec<u8>> {
         limits,
         configs: configs.collect(),
         images: policy.images.clone(),
-        rollouts: rollouts.collect(),
-        next_rollout: policy.next_rollout,
+        rollouts: policy.rollouts.clone(),
+        last_rollout: policy.last_rollout,
         holds: policy.holds.clone(),
     };
     let mut body = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
@@ -437,6 +435,7 @@ fn encode(policy: &Policy) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, UNIX_EPOCH};
     use u6e_proto::testing::TestDir;
 
     fn blocked(lasts: &[u8]) -> Policy {
@@ -464,7 +463,7 @@ mod tests {
             either: None,
         };
         p.images.insert("ap1".into(), images);
-        p.rollouts.push(SavedRollout {
+        p.rollouts.push(Rollout {
             id: 7,
             ap: "ap1".into(),
             image_id: "20261025-120000-abc-def-ap1".into(),
@@ -476,10 +475,19 @@ mod tests {
             },
             radios: 3,
             clients: 9,
-            gate: Some((true, "back".into())),
-            result: Some(("done".into(), "back".into(), time(1_792_929_700_000))),
+            gate: Some(Verdict {
+                healthy: true,
+                detail: "back".into(),
+            }),
+            result: Some(Ended {
+                outcome: Outcome::Done,
+                detail: "back".into(),
+                at: UNIX_EPOCH + Duration::from_millis(1_792_929_700_000),
+            }),
+            after: 0,
+            log: VecDeque::new(),
         });
-        p.next_rollout = 7;
+        p.last_rollout = 7;
         save(&path, &p).unwrap();
         assert_eq!(load(&path).unwrap(), p);
         let mode = fs::metadata(&path).unwrap().permissions().mode();
@@ -514,6 +522,19 @@ mod tests {
         );
         save(&path, &Policy::default()).unwrap();
         assert_eq!(load(&path).unwrap(), Policy::default());
+    }
+
+    #[test]
+    fn an_outcome_is_spelled_one_way() {
+        for o in Outcome::ALL {
+            assert_eq!(serde_json::to_value(o).unwrap(), o.name());
+            assert_eq!(
+                serde_json::from_value::<Outcome>(o.name().into()).unwrap(),
+                o
+            );
+        }
+        let unknown = serde_json::from_value::<Outcome>("aborted".into());
+        assert_eq!(unknown.unwrap(), Outcome::Failed);
     }
 
     #[test]
@@ -557,7 +578,6 @@ mod tests {
         }
     }
 
-    /// A file written before the controller relayed configurations.
     #[test]
     fn a_file_with_blocks_only_loads() {
         let dir = TestDir::new();
@@ -566,8 +586,8 @@ mod tests {
         assert_eq!(load(&path).unwrap(), blocked(&[1]));
     }
 
-    /// A file whose acknowledged configurations were written before their
-    /// first signing time was kept: that time is their sequence number.
+    /// Without the time its radios were first signed, a configuration's is its
+    /// sequence number.
     #[test]
     fn a_file_without_first_signing_times_loads() {
         let dir = TestDir::new();

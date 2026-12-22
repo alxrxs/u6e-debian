@@ -56,7 +56,9 @@ use crate::measure::{self, Measurements};
 use crate::mtls;
 use crate::names::{self, Name, Names};
 use crate::oui;
-use crate::policy::{ApImages, Blocked, ConfigId, Hold, Phase, Policy, SavedRollout};
+use crate::policy::{
+    ApImages, Blocked, ConfigId, Ended, Hold, Outcome, Phase, Policy, Rollout, Verdict,
+};
 use crate::presence::{self, Presence};
 use crate::radius::{self, Line};
 use crate::rf::history::{self, History};
@@ -192,54 +194,6 @@ struct Relay {
     since: Instant,
 }
 
-/// One image rollout, from an admin's request to its end.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Rollout {
-    pub id: u64,
-    pub ap: String,
-    pub image_id: String,
-    /// What the AP ran when it was asked, which a failed gate rolls back to.
-    pub previous: String,
-    pub user: String,
-    pub at: SystemTime,
-    /// The step it is at, or ended at.
-    pub phase: Phase,
-    /// The AP's sessions numbered past this one are the AP coming back.
-    after: u64,
-    /// The radios the AP had up and the clients on every AP when it was
-    /// asked: the gate wants as many radios up, and the site's clients back
-    /// (on any AP: those that roamed away during the reboot count).
-    radios: usize,
-    clients: usize,
-    /// The gate's verdict, once it was given: healthy, and what was seen.
-    pub gate: Option<(bool, String)>,
-    /// How it ended, and why.
-    pub result: Option<(RolloutOutcome, String)>,
-    pub ended: Option<SystemTime>,
-    pub log: VecDeque<String>,
-}
-
-impl Rollout {
-    pub fn is_open(&self) -> bool {
-        self.result.is_none()
-    }
-}
-
-/// How a rollout ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RolloutOutcome {
-    /// Never begun: an image was not what its MANIFEST lists, or the AP
-    /// answered neither of its systems.
-    Refused,
-    /// The AP runs the image and passed the health gate.
-    Done,
-    /// The AP failed the health gate, or its staging failed, and runs its
-    /// previous image again.
-    RolledBack,
-    /// Neither the image nor the way back could be staged.
-    Failed,
-}
-
 /// The name of a mechanism, as the API and the events spell it.
 pub fn mechanism_name(m: Mechanism) -> &'static str {
     match m {
@@ -249,35 +203,6 @@ pub fn mechanism_name(m: Mechanism) -> &'static str {
         Mechanism::Power => "power",
         Mechanism::Restart => "restart",
     }
-}
-
-/// The outcomes, by the names the API, the metrics and the policy file
-/// spell them.
-pub const OUTCOMES: [(RolloutOutcome, &str); 4] = [
-    (RolloutOutcome::Refused, "refused"),
-    (RolloutOutcome::Done, "done"),
-    (RolloutOutcome::RolledBack, "rolled_back"),
-    (RolloutOutcome::Failed, "failed"),
-];
-
-/// Whether `o` is a rollout's failure, which raises its alert: anything but done.
-pub fn is_failure(o: RolloutOutcome) -> bool {
-    o != RolloutOutcome::Done
-}
-
-/// The name of a rollout's outcome.
-pub fn outcome_name(o: RolloutOutcome) -> &'static str {
-    OUTCOMES
-        .iter()
-        .find(|(x, _)| *x == o)
-        .map_or("", |(_, n)| n)
-}
-
-/// The outcome of a name [`outcome_name`] gave; one it never gives (of an
-/// older controller's) as a failure.
-fn outcome_of(name: &str) -> RolloutOutcome {
-    let found = OUTCOMES.iter().find(|(_, n)| *n == name);
-    found.map_or(RolloutOutcome::Failed, |(o, _)| *o)
 }
 
 /// An answer that a configuration was not applied.
@@ -698,7 +623,7 @@ pub struct State {
     /// The holds on APs, as saved in the policy file; one past its time
     /// holds nothing.
     pub holds: BTreeMap<String, Hold>,
-    next_rollout: u64,
+    last_rollout: u64,
     /// The radios not as the site file plans them, by key (`ap/radio`).
     pub not_as_planned: BTreeMap<String, NotAsPlanned>,
     /// Configurations sent and rollouts ended, by result, for the metrics.
@@ -762,7 +687,7 @@ impl State {
             kept: None,
             images: BTreeMap::new(),
             rollouts: VecDeque::new(),
-            next_rollout: 0,
+            last_rollout: 0,
             holds: BTreeMap::new(),
             not_as_planned: BTreeMap::new(),
             apply_counts: BTreeMap::new(),
@@ -884,28 +809,6 @@ impl State {
                 ap.acked = Some(config);
             }
         }
-        let rollouts = policy.rollouts.into_iter().map(|r| {
-            let ended = r.result.as_ref().map(|(_, _, at)| *at);
-            let result = r
-                .result
-                .map(|(outcome, detail, _)| (outcome_of(&outcome), detail));
-            Rollout {
-                id: r.id,
-                ap: r.ap,
-                image_id: r.image_id,
-                previous: r.previous,
-                user: r.user,
-                at: r.at,
-                phase: r.phase,
-                after: 0,
-                radios: r.radios,
-                clients: r.clients,
-                gate: r.gate,
-                result,
-                ended,
-                log: VecDeque::new(),
-            }
-        });
         let mut images = policy.images;
         images.retain(|ap, _| self.aps.contains_key(ap));
         let mut holds = policy.holds;
@@ -915,8 +818,8 @@ impl State {
             limits: policy.limits,
             images,
             holds,
-            rollouts: rollouts.collect(),
-            next_rollout: policy.next_rollout,
+            rollouts: policy.rollouts.into(),
+            last_rollout: policy.last_rollout,
             ..self
         }
     }
@@ -946,30 +849,13 @@ impl State {
             .aps
             .iter()
             .filter_map(|(n, a)| Some((n.clone(), a.acked?)));
-        let rollouts = self.rollouts.iter().map(|r| SavedRollout {
-            id: r.id,
-            ap: r.ap.clone(),
-            image_id: r.image_id.clone(),
-            previous: r.previous.clone(),
-            user: r.user.clone(),
-            at: r.at,
-            phase: r.phase.clone(),
-            radios: r.radios,
-            clients: r.clients,
-            gate: r.gate.clone(),
-            result: r
-                .result
-                .clone()
-                .zip(r.ended)
-                .map(|((outcome, detail), at)| (outcome_name(outcome).to_owned(), detail, at)),
-        });
         Policy {
             blocked: self.blocked.clone(),
             limits: self.limits.clone(),
             configs: acked.collect(),
             images: self.images.clone(),
-            rollouts: rollouts.collect(),
-            next_rollout: self.next_rollout,
+            rollouts: self.rollouts.iter().cloned().collect(),
+            last_rollout: self.last_rollout,
             holds: self.holds.clone(),
         }
     }
@@ -1884,8 +1770,8 @@ impl State {
         let snap = entry.snapshot.as_ref();
         let radios = snap.map_or(0, |s| s.radios.iter().filter(|r| r.up).count());
         let clients = self.site_clients();
-        let id = self.next_rollout + 1;
-        self.next_rollout = id;
+        self.last_rollout += 1;
+        let id = self.last_rollout;
         if self.rollouts.len() == ROLLOUTS_CAP {
             self.rollouts.pop_front();
         }
@@ -1902,7 +1788,6 @@ impl State {
             clients,
             gate: None,
             result: None,
-            ended: None,
             log: VecDeque::new(),
         });
         self.policy_dirty = true;
@@ -1951,12 +1836,15 @@ impl State {
     /// Ends rollout `id`: what the AP runs is recorded (after a staging
     /// that failed part way, either image), and the AP is checked again for
     /// its configuration, which nothing was signed for during the rollout.
-    pub fn rollout_end(&mut self, id: u64, outcome: RolloutOutcome, detail: String) {
+    pub fn rollout_end(&mut self, id: u64, outcome: Outcome, detail: String) {
         let Some(r) = self.rollouts.iter_mut().find(|r| r.id == id && r.is_open()) else {
             return;
         };
-        r.result = Some((outcome, detail.clone()));
-        r.ended = Some(SystemTime::now());
+        r.result = Some(Ended {
+            outcome,
+            detail: detail.clone(),
+            at: SystemTime::now(),
+        });
         self.policy_dirty = true;
         let (ap, user, image, previous) = (
             r.ap.clone(),
@@ -1965,18 +1853,18 @@ impl State {
             r.previous.clone(),
         );
         let runs = match outcome {
-            RolloutOutcome::Done => Some((image.clone(), None)),
-            RolloutOutcome::RolledBack => Some((previous, None)),
-            RolloutOutcome::Failed => Some((previous, Some(image.clone()))),
-            RolloutOutcome::Refused => None,
+            Outcome::Done => Some((image.clone(), None)),
+            Outcome::RolledBack => Some((previous, None)),
+            Outcome::Failed => Some((previous, Some(image.clone()))),
+            Outcome::Refused => None,
         };
         if let Some((running, either)) = runs {
             let running = Some(running);
             self.images.insert(ap.clone(), ApImages { running, either });
         }
-        let name = outcome_name(outcome);
+        let name = outcome.name();
         *self.rollout_counts.entry(name).or_default() += 1;
-        let ok = outcome == RolloutOutcome::Done;
+        let ok = outcome == Outcome::Done;
         let detail = format!("{image}: {}: {detail}", name.replace('_', " "));
         self.record_deploy("rollout", Some(&ap), Some(user), ok, detail);
         self.notify(Change::Deploy);
@@ -2117,10 +2005,10 @@ impl State {
         {
             return;
         }
-        r.gate = Some((
-            true,
-            format!("back with {image}: {up} radios up, {clients} clients on the site"),
-        ));
+        r.gate = Some(Verdict {
+            healthy: true,
+            detail: format!("back with {image}: {up} radios up, {clients} clients on the site"),
+        });
         self.policy_dirty = true;
         self.notify(Change::Deploy);
     }
@@ -2130,7 +2018,10 @@ impl State {
         let Some(r) = self.gating(ap) else {
             return;
         };
-        r.gate = Some((false, why));
+        r.gate = Some(Verdict {
+            healthy: false,
+            detail: why,
+        });
         self.policy_dirty = true;
         self.notify(Change::Deploy);
     }

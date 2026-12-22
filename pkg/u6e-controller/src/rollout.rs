@@ -44,9 +44,9 @@ use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 
 use crate::images::{Adding, Images, Kept};
-use crate::policy::{Phase, Store};
+use crate::policy::{Outcome, Phase, Store, Verdict};
 use crate::stage::{Credentials, Stage, Staged, Target};
-use crate::state::{RolloutOutcome, Shared};
+use crate::state::Shared;
 use crate::time::now_ms;
 
 /// The longest gate.
@@ -162,7 +162,7 @@ fn phase_name(phase: &Phase) -> &'static str {
 /// What a rollout's step leads to.
 enum Next {
     Phase(Phase),
-    End(RolloutOutcome, String),
+    End(Outcome, String),
 }
 
 /// The rollouts and the kept images, shared by the web's upgrades, the local
@@ -227,7 +227,7 @@ impl Engine {
             self.0
                 .state
                 .write()
-                .rollout_end(id, RolloutOutcome::Refused, why.into());
+                .rollout_end(id, Outcome::Refused, why.into());
             return Err(why.into());
         }
         tokio::spawn(self.clone().run(id, false));
@@ -271,7 +271,7 @@ impl Engine {
                     let back = self.verified(&r.ap, &r.previous).await;
                     match (new, back) {
                         (Ok(_), Ok(_)) => Next::Phase(Phase::Staging),
-                        (Err(why), _) | (_, Err(why)) => Next::End(RolloutOutcome::Refused, why),
+                        (Err(why), _) | (_, Err(why)) => Next::End(Outcome::Refused, why),
                     }
                 }
                 Phase::Staging => {
@@ -299,9 +299,7 @@ impl Engine {
                             let deadline_ms = now_ms().saturating_add(gate);
                             Next::Phase(Phase::Gate { deadline_ms })
                         }
-                        Staged::Untouched(why) if !resumed => {
-                            Next::End(RolloutOutcome::Refused, why)
-                        }
+                        Staged::Untouched(why) if !resumed => Next::End(Outcome::Refused, why),
                         Staged::Untouched(why) | Staged::Failed(why) => {
                             Next::Phase(Phase::RollingBack {
                                 why: format!("the staging failed: {why}"),
@@ -324,9 +322,9 @@ impl Engine {
                         ),
                     );
                     match self.verdict(id, wait).await {
-                        Some((true, detail)) => Next::End(RolloutOutcome::Done, detail),
-                        Some((false, detail)) => Next::Phase(Phase::RollingBack {
-                            why: format!("unhealthy: {detail}"),
+                        Some(v) if v.healthy => Next::End(Outcome::Done, v.detail),
+                        Some(v) => Next::Phase(Phase::RollingBack {
+                            why: format!("unhealthy: {}", v.detail),
                         }),
                         None => Next::Phase(Phase::RollingBack {
                             why: format!("no healthy gate in {:?}", self.0.settings.gate),
@@ -339,11 +337,11 @@ impl Engine {
                     let wait = self.0.settings.gate;
                     match self.stage(id, &r.ap, &r.previous, wait).await {
                         Staged::Done => Next::End(
-                            RolloutOutcome::RolledBack,
+                            Outcome::RolledBack,
                             format!("{why}; {} is staged again", r.previous),
                         ),
                         Staged::Untouched(again) | Staged::Failed(again) => Next::End(
-                            RolloutOutcome::Failed,
+                            Outcome::Failed,
                             format!("{why}; staging {} again failed too: {again}", r.previous),
                         ),
                     }
@@ -358,9 +356,9 @@ impl Engine {
                         // Untaken, a step a restart would not know of.
                         self.0.state.write().set_phase(id, r.phase.clone());
                         let outcome = if r.phase == Phase::Checking {
-                            RolloutOutcome::Refused
+                            Outcome::Refused
                         } else {
-                            RolloutOutcome::Failed
+                            Outcome::Failed
                         };
                         let why = format!(
                             "the policy file could not be saved, so the {step} was not taken"
@@ -407,7 +405,7 @@ impl Engine {
     }
 
     /// The gate's verdict on rollout `id`, or `None` once `wait` is up.
-    async fn verdict(&self, id: u64, wait: Duration) -> Option<(bool, String)> {
+    async fn verdict(&self, id: u64, wait: Duration) -> Option<Verdict> {
         let state = &self.0.state;
         let gate = || state.read().rollout(id).and_then(|r| r.gate.clone());
         let looked = async {

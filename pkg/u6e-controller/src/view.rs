@@ -51,10 +51,10 @@ use u6e_proto::msg::{
 };
 
 use crate::experience;
-use crate::policy::{ConfigId, Phase};
+use crate::policy::{ConfigId, Phase, Rollout};
 use crate::services;
 use crate::sessions::Session;
-use crate::state::{Action, Ap, ClientView, Logged, Rollout, State, mechanism_name, outcome_name};
+use crate::state::{Action, Ap, ClientView, Logged, State, mechanism_name};
 use crate::time::{now_ms, unix_ms};
 use crate::timeline::{EapStep, End, Entry, Place, What};
 
@@ -234,11 +234,11 @@ fn rollout(r: &Rollout, log: usize) -> Value {
         "phase": phase(&r.phase),
         "log": r.log.iter().skip(skip).collect::<Vec<_>>(),
     });
-    if let Some((healthy, detail)) = &r.gate {
-        o["gate"] = json!({ "healthy": healthy, "detail": detail });
+    if let Some(v) = &r.gate {
+        o["gate"] = json!({ "healthy": v.healthy, "detail": v.detail });
     }
-    if let Some((outcome, detail)) = &r.result {
-        o["result"] = json!({ "outcome": outcome_name(*outcome), "detail": detail });
+    if let Some(e) = &r.result {
+        o["result"] = json!({ "outcome": e.outcome.name(), "detail": e.detail });
     }
     o
 }
