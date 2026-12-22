@@ -19,17 +19,23 @@ has deleted that PTK and discards the frame. Do not send it when there is
 no PTK or when the authentication (FT, EPPKE, IEEE 802.1X) has already
 replaced it, since the frame would then reach the new association.
 
+Clear WLAN_STA_PENDING_DISASSOC_CB first. It can be left from a
+disassociation after which the STA came back (e.g., when it roamed to
+another BSS of the same hostapd process and back with FT), and the TX
+status of this frame would then remove the entry of the new association
+from the driver.
+
 Assisted-by: Claude:claude-opus-5-6
 ---
- src/ap/ieee802_11.c        | 20 +++++++++++------
- tests/hwsim/test_ap_pmf.py | 44 ++++++++++++++++++++++++++++++++++++++
- 2 files changed, 58 insertions(+), 6 deletions(-)
+ src/ap/ieee802_11.c        | 25 ++++++++++----
+ tests/hwsim/test_ap_pmf.py | 69 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 88 insertions(+), 6 deletions(-)
 
 diff --git a/src/ap/ieee802_11.c b/src/ap/ieee802_11.c
-index a3016a6e9..a02acd9e1 100644
+index 15e83194d..42d3574bb 100644
 --- a/src/ap/ieee802_11.c
 +++ b/src/ap/ieee802_11.c
-@@ -8366,12 +8366,20 @@ static void handle_assoc(struct hostapd_data *hapd,
+@@ -8373,12 +8373,25 @@ static void handle_assoc(struct hostapd_data *hapd,
  	if ((sta->flags & WLAN_STA_MFP) && sta->sa_query_timed_out) {
  		wpa_printf(MSG_DEBUG, "Allowing %sassociation after timed out "
  			   "SA Query procedure", reassoc ? "re" : "");
@@ -49,21 +55,51 @@ index a3016a6e9..a02acd9e1 100644
 +		if (wpa_auth_pairwise_set(sta->wpa_sm) &&
 +		    sta->auth_alg != WLAN_AUTH_FT &&
 +		    sta->auth_alg != WLAN_AUTH_EPPKE &&
-+		    sta->auth_alg != WLAN_AUTH_802_1X)
++		    sta->auth_alg != WLAN_AUTH_802_1X) {
++			/* The TX status of this frame must not remove the STA:
++			 * the flag may be left from a disassociation before
++			 * the STA came back. */
++			sta->flags &= ~WLAN_STA_PENDING_DISASSOC_CB;
 +			hostapd_drv_sta_disassoc(
 +				hapd, sta->addr,
 +				WLAN_REASON_PREV_AUTH_NOT_VALID);
++		}
  
  		/* The STA no longer has the previous association, so end it
  		 * here: this association then gets a new driver STA entry and
 diff --git a/tests/hwsim/test_ap_pmf.py b/tests/hwsim/test_ap_pmf.py
-index 06e93d4d2..95d051db4 100644
+index 468f7a49f..f61885fe2 100644
 --- a/tests/hwsim/test_ap_pmf.py
 +++ b/tests/hwsim/test_ap_pmf.py
-@@ -1346,6 +1346,50 @@ def test_ap_pmf_sa_query_timeout(dev, apdev):
+@@ -1347,6 +1347,75 @@ def test_ap_pmf_sa_query_timeout(dev, apdev):
      if ev is not None:
          raise Exception("Unexpected disconnection after reconnection seen")
  
++def test_ap_pmf_assoc_comeback_ft(dev, apdev):
++    """FT-PSK AP with PMF association after SA Query timeout on an FT association"""
++    ssid = "assoc-comeback"
++    params = ft_params1(ssid=ssid, passphrase="12345678")
++    params["ieee80211w"] = "2"
++    hapd0 = hostapd.add_ap(apdev[0], params)
++    params = ft_params2(ssid=ssid, passphrase="12345678")
++    params["ieee80211w"] = "2"
++    hostapd.add_ap(apdev[1], params)
++    dev[0].connect(ssid, psk="12345678", ieee80211w="2",
++                   key_mgmt="FT-PSK", proto="WPA2", scan_freq="2412")
++    dev[0].roam(apdev[1]['bssid'])
++    dev[0].roam(apdev[0]['bssid'])
++    if "OK" not in dev[0].request("DROP_SA"):
++        raise Exception("DROP_SA failed")
++    dev[0].dump_monitor()
++    dev[0].request("REASSOCIATE")
++    ev = dev[0].wait_event(["CTRL-EVENT-CONNECTED",
++                            "CTRL-EVENT-ASSOC-REJECT"], timeout=10)
++    if ev is None:
++        raise Exception("Timeout on re-connection")
++    if "CTRL-EVENT-ASSOC-REJECT" in ev:
++        raise Exception("Association rejected: " + ev)
++    hwsim_utils.test_connectivity(dev[0], hapd0)
++
 +def test_ap_pmf_sa_query_timeout_disassoc(dev, apdev):
 +    """Protected Disassociation frame when allowing association after SA Query timeout"""
 +    ssid = "test-pmf-required"

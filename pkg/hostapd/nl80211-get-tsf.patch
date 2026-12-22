@@ -74,7 +74,7 @@ index 9485f1856..c80dfbb1d 100644
  	/**
  	 * driver_cmd - Execute driver-specific command
 diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
-index 7ee7abec4..2c7ce0d17 100644
+index 65d3775fb..45a7cb0c1 100644
 --- a/src/drivers/driver_nl80211.c
 +++ b/src/drivers/driver_nl80211.c
 @@ -21,6 +21,7 @@
@@ -149,7 +149,7 @@ index 7ee7abec4..2c7ce0d17 100644
 +	t->usec = (ns % 1000000000LL) / 1000;
 +	*tsf = r.tsf;
 +	/* One more microsecond for the two clock reads */
-+	*t_err_us = (r.boottime_err_ns + 999) / 1000 + 1;
++	*t_err_us = ((u64) r.boottime_err_ns + 999) / 1000 + 1;
 +	return 0;
 +}
 +
@@ -157,7 +157,7 @@ index 7ee7abec4..2c7ce0d17 100644
  static void wpa_driver_nl80211_event_receive(int sock, void *eloop_ctx,
  					     void *handle)
  {
-@@ -16937,6 +17003,7 @@ const struct wpa_driver_ops wpa_driver_nl80211_ops = {
+@@ -16919,6 +16985,7 @@ const struct wpa_driver_ops wpa_driver_nl80211_ops = {
  	.signal_poll = nl80211_signal_poll,
  	.mlo_signal_poll = nl80211_mlo_signal_poll,
  	.channel_info = nl80211_channel_info,

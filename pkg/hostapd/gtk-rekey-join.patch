@@ -1,34 +1,42 @@
-From fe43429a8535b6afe4e185699e07db42523eb46f Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrei-Alexandru Bleortu <me@andrei-z.com>
-Date: Fri, 16 Oct 2026 20:07:18 +0300
+Date: Wed, 23 Dec 2026 00:41:13 +0200
 Subject: [PATCH] AP: Give a STA joining during a group rekey the group keys in
  use
 
-During a group rekey the new GTK, IGTK and BIGTK are not installed until
-every STA has completed the Group Key Handshake (SETKEYS), but a STA that
-joined in that window got the new keys in EAPOL-Key msg 3/4, the FT
-Reassociation Response or the FILS/EPPKE Key Delivery. Group frames, and
-with beacon protection every Beacon frame, were protected with keys it
-did not have until the AP switched: a STA verifying Beacon frames saw
-none valid and disconnected, which is how a STA joining a BSS whose rekey
-waited on an unresponsive STA lost its connection seconds later.
+During a group rekey the new GTK, IGTK, and BIGTK are not configured to
+the driver until every STA has completed the Group Key Handshake
+(SETKEYS), but a STA that joined in that window got the new keys. Group
+frames, and with beacon protection every Beacon frame, were protected with
+keys it did not have until the AP switched: a STA verifying Beacon frames
+saw none valid and disconnected.
 
-Give a joining STA the keys in use (GM) during the rekey, and once it is
-in PTKINITDONE start the Group Key Handshake for it, like for the other
-STAs, whenever the keys it got are not the current ones. That also covers
-a STA whose keys a rekey replaced while it was still joining, which the
-rekey skips because it is not yet in PTKINITDONE.
+Give a joining STA the keys that were last configured to the driver, and
+once it is in PTKINITDONE start the Group Key Handshake for it, whenever
+the generation of the keys that it got is not the current one.
 
-Assisted-by: LLM
+A rekey that starts while another one still waits for STAs no longer swaps
+GN and GM: that wrote the new keys over the ones in use, here and in the
+STAs. It replaces the keys that were not yet in use.
+
+An MLD STA continues to get the new keys when it joins. An AP MLD no longer
+counts a STA twice when a rekey starts while another one waits for it: the
+group then never got to use new keys again.
+
+This is the v2 prepared for upstream as four patches, in one.
+
+Assisted-by: Claude:claude-opus-5-6
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 ---
- src/ap/wpa_auth.c    | 136 ++++++++++++++++++++++++++++++++++---------
- src/ap/wpa_auth_ft.c |  26 +++++----
- src/ap/wpa_auth_i.h  |   9 +++
- 3 files changed, 135 insertions(+), 36 deletions(-)
+ src/ap/wpa_auth.c          | 302 +++++++++++++++++++++++++++++--------
+ src/ap/wpa_auth_ft.c       |  25 +--
+ src/ap/wpa_auth_i.h        |  28 ++++
+ tests/hwsim/test_ap_pmf.py | 181 ++++++++++++++++++++++
+ tests/hwsim/test_eht.py    |  47 ++++++
+ 5 files changed, 511 insertions(+), 72 deletions(-)
 
 diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
-index 0a618041c..e2dd40d96 100644
+index 0a618041c..a6587caea 100644
 --- a/src/ap/wpa_auth.c
 +++ b/src/ap/wpa_auth.c
 @@ -70,7 +70,8 @@ static void wpa_group_put_vlan(struct wpa_authenticator *wpa_auth,
@@ -41,66 +49,141 @@ index 0a618041c..e2dd40d96 100644
  static int wpa_group_update_gtk(struct wpa_authenticator *wpa_auth,
  				struct wpa_group *group);
  
-@@ -128,6 +129,66 @@ static void wpa_gkeydone_sta(struct wpa_state_machine *sm)
+@@ -106,6 +107,30 @@ static const u8 * wpa_auth_get_spa(const struct wpa_state_machine *sm)
+ }
+ 
+ 
++/* Mark a STA for the Group Key Handshake; wpa_gkeydone_sta() is to be called
++ * for each STA marked with this. */
++static void wpa_gkeyupdate_sta(struct wpa_state_machine *sm)
++{
++#ifdef CONFIG_IEEE80211BE
++	int link_id;
++#endif /* CONFIG_IEEE80211BE */
++
++	sm->group->GKeyDoneStations++;
++	sm->GUpdateStationKeys = true;
++
++#ifdef CONFIG_IEEE80211BE
++	for_each_sm_auth(sm, link_id) {
++		struct wpa_authenticator *partner_auth =
++			sm->mld_links[link_id].wpa_auth;
++		struct wpa_group *partner_group =
++			wpa_select_vlan_wpa_group(partner_auth->group,
++						  sm->group->vlan_id);
++		partner_group->GKeyDoneStations++;
++	}
++#endif /* CONFIG_IEEE80211BE */
++}
++
++
+ static void wpa_gkeydone_sta(struct wpa_state_machine *sm)
+ {
+ #ifdef CONFIG_IEEE80211BE
+@@ -128,6 +153,110 @@ static void wpa_gkeydone_sta(struct wpa_state_machine *sm)
  }
  
  
 +/*
-+ * The group keys a STA gets when it joins (EAPOL-Key msg 3/4, FT, FILS) are
-+ * the ones in use. During a group rekey (SETKEYS) the new ones (GN) are not in
-+ * use until every STA has them, so a STA joining then gets the previous ones
-+ * (GM) and the new ones with the Group Key Handshake once it is in
-+ * PTKINITDONE, as does a STA whose keys a rekey replaced before then.
++ * The group keys that a STA gets when it joins (EAPOL-Key msg 3/4, FT, FILS,
++ * EPPKE, IEEE 802.1X in Authentication frames) are the ones in use, i.e.,
++ * configured to the driver. While a group rekey waits for other STAs, those
++ * are not the new ones (GN), which the STA then gets with the Group Key
++ * Handshake once it is in PTKINITDONE.
++ *
++ * This does not cover MLO: an MLD STA gets the keys with GN of all its links.
 + */
-+static bool wpa_group_rekeying(struct wpa_group *gsm)
++static bool wpa_auth_join_keys_in_use(const struct wpa_state_machine *sm)
 +{
-+	return gsm->wpa_group_state == WPA_GROUP_SETKEYS;
++#ifdef CONFIG_IEEE80211BE
++	return sm->mld_assoc_link_id < 0;
++#else /* CONFIG_IEEE80211BE */
++	return true;
++#endif /* CONFIG_IEEE80211BE */
 +}
 +
 +
-+int wpa_auth_join_gtk_idx(struct wpa_state_machine *sm, struct wpa_group *gsm)
++int wpa_auth_join_gtk_idx(const struct wpa_state_machine *sm,
++			  const struct wpa_group *gsm)
 +{
-+	int idx = wpa_group_rekeying(gsm) ? gsm->GM : gsm->GN;
-+
-+	sm->gtk_given |= BIT(idx - 1);
-+	return idx;
++	return wpa_auth_join_keys_in_use(sm) && gsm->tx_gtk_idx ?
++		gsm->tx_gtk_idx : gsm->GN;
 +}
 +
 +
-+int wpa_auth_join_igtk_idx(struct wpa_group *gsm)
++int wpa_auth_join_igtk_idx(const struct wpa_state_machine *sm,
++			   const struct wpa_group *gsm)
 +{
-+	return wpa_group_rekeying(gsm) ? gsm->GM_igtk : gsm->GN_igtk;
++	return wpa_auth_join_keys_in_use(sm) && gsm->tx_igtk_idx ?
++		gsm->tx_igtk_idx : gsm->GN_igtk;
 +}
 +
 +
-+int wpa_auth_join_bigtk_idx(struct wpa_state_machine *sm,
-+			    struct wpa_group *gsm)
++int wpa_auth_join_bigtk_idx(const struct wpa_state_machine *sm,
++			    const struct wpa_group *gsm)
 +{
-+	int idx = wpa_group_rekeying(gsm) ? gsm->GM_bigtk : gsm->GN_bigtk;
-+
-+	sm->bigtk_given |= BIT(idx - 6);
-+	return idx;
++	return wpa_auth_join_keys_in_use(sm) && gsm->tx_bigtk_idx ?
++		gsm->tx_bigtk_idx : gsm->GN_bigtk;
 +}
 +
 +
-+/* Start the Group Key Handshake for a STA in PTKINITDONE whose group keys
-+ * are older than the current ones; returns whether it was started. */
-+static bool wpa_group_update_joined_sta(struct wpa_state_machine *sm)
++/* The group with the BIGTK for the Beacon frames that a STA receives */
++static const struct wpa_group *
++wpa_auth_bigtk_group(const struct wpa_state_machine *sm)
 +{
-+	struct wpa_authenticator *bigtk_auth = sm->wpa_auth->conf.tx_bss_auth ?
-+		sm->wpa_auth->conf.tx_bss_auth : sm->wpa_auth;
-+	bool old = (sm->gtk_given & ~BIT(sm->group->GN - 1)) ||
-+		(sm->bigtk_given & ~BIT(bigtk_auth->group->GN_bigtk - 6));
++	if (sm->wpa_auth->conf.tx_bss_auth)
++		return sm->wpa_auth->conf.tx_bss_auth->group;
++	return sm->wpa_auth->group;
++}
 +
-+	sm->gtk_given = 0;
-+	sm->bigtk_given = 0;
-+	if (!old || sm->GUpdateStationKeys || sm->is_wnmsleep)
++
++/*
++ * Note the generation of the group keys sent to a STA: the ones in use for a
++ * STA that joins, or the ones with GN. The oldest one is kept until the STA has
++ * confirmed that it has the keys, since the confirmation can be for the first
++ * one of several frames. For an MLD STA, the keys of the association link stand
++ * for those of all links: the keys of an AP MLD are replaced on all of them at
++ * the same time.
++ */
++void wpa_auth_group_keys_sent(struct wpa_state_machine *sm,
++			      const struct wpa_group *gsm, bool join)
++{
++	unsigned int gen;
++
++	join = join && wpa_auth_join_keys_in_use(sm);
++	gen = join && gsm->tx_gtk_idx ? gsm->tx_key_gen : gsm->key_gen;
++	if (!sm->sent_key_gen || gen < sm->sent_key_gen)
++		sm->sent_key_gen = gen;
++
++	if (!sm->mgmt_frame_prot || !sm->wpa_auth->conf.beacon_prot)
++		return;
++	gsm = wpa_auth_bigtk_group(sm);
++	gen = join && gsm->tx_bigtk_idx ? gsm->tx_bigtk_gen : gsm->bigtk_gen;
++	if (!sm->sent_bigtk_gen || gen < sm->sent_bigtk_gen)
++		sm->sent_bigtk_gen = gen;
++}
++
++
++/* Start the Group Key Handshake for a STA that has confirmed group keys other
++ * than the current ones; returns whether it was started. */
++static bool wpa_group_check_sta_keys(struct wpa_state_machine *sm)
++{
++	bool old;
++
++	if (sm->GUpdateStationKeys || sm->is_wnmsleep)
++		return false;
++
++	old = (sm->sent_key_gen && sm->sent_key_gen != sm->group->key_gen) ||
++		(sm->sent_bigtk_gen &&
++		 sm->sent_bigtk_gen != wpa_auth_bigtk_group(sm)->bigtk_gen);
++	sm->sent_key_gen = 0;
++	sm->sent_bigtk_gen = 0;
++	if (!old)
 +		return false;
 +
 +	wpa_auth_logger(sm->wpa_auth, wpa_auth_get_spa(sm), LOGGER_DEBUG,
-+			"joined with group keys a rekey replaces; start Group Key Handshake");
-+	sm->group->GKeyDoneStations++;
-+	sm->GUpdateStationKeys = true;
++			"STA does not have the latest group keys; start Group Key Handshake");
++	wpa_gkeyupdate_sta(sm);
 +	return true;
 +}
 +
@@ -108,52 +191,52 @@ index 0a618041c..e2dd40d96 100644
  #ifdef CONFIG_IEEE80211BE
  
  void wpa_release_link_auth_ref(struct wpa_state_machine *sm, u8 link_id,
-@@ -1103,6 +1164,8 @@ int wpa_auth_sta_associated(struct wpa_authenticator *wpa_auth,
+@@ -1103,6 +1232,8 @@ int wpa_auth_sta_associated(struct wpa_authenticator *wpa_auth,
  		/* Go to PTKINITDONE state to allow GTK rekeying */
  		sm->wpa_ptk_state = WPA_PTK_PTKINITDONE;
  		sm->Pair = true;
-+		if (wpa_group_update_joined_sta(sm))
++		if (wpa_group_check_sta_keys(sm))
 +			wpa_sm_step(sm);
  		return 0;
  	}
  #endif /* CONFIG_ENC_ASSOC */
-@@ -1116,6 +1179,8 @@ int wpa_auth_sta_associated(struct wpa_authenticator *wpa_auth,
+@@ -1116,6 +1247,8 @@ int wpa_auth_sta_associated(struct wpa_authenticator *wpa_auth,
  		/* Go to PTKINITDONE state to allow GTK rekeying */
  		sm->wpa_ptk_state = WPA_PTK_PTKINITDONE;
  		sm->Pair = true;
-+		if (wpa_group_update_joined_sta(sm))
++		if (wpa_group_check_sta_keys(sm))
 +			wpa_sm_step(sm);
  		return 0;
  	}
  #endif /* CONFIG_IEEE8021X_AUTH */
-@@ -1127,6 +1192,8 @@ int wpa_auth_sta_associated(struct wpa_authenticator *wpa_auth,
+@@ -1127,6 +1260,8 @@ int wpa_auth_sta_associated(struct wpa_authenticator *wpa_auth,
  		/* Go to PTKINITDONE state to allow GTK rekeying */
  		sm->wpa_ptk_state = WPA_PTK_PTKINITDONE;
  		sm->Pair = true;
-+		if (wpa_group_update_joined_sta(sm))
++		if (wpa_group_check_sta_keys(sm))
 +			wpa_sm_step(sm);
  		return 0;
  	}
  #endif /* CONFIG_IEEE80211R_AP */
-@@ -1138,6 +1205,8 @@ int wpa_auth_sta_associated(struct wpa_authenticator *wpa_auth,
+@@ -1138,6 +1273,8 @@ int wpa_auth_sta_associated(struct wpa_authenticator *wpa_auth,
  		/* Go to PTKINITDONE state to allow GTK rekeying */
  		sm->wpa_ptk_state = WPA_PTK_PTKINITDONE;
  		sm->Pair = true;
-+		if (wpa_group_update_joined_sta(sm))
++		if (wpa_group_check_sta_keys(sm))
 +			wpa_sm_step(sm);
  		return 0;
  	}
  #endif /* CONFIG_FILS */
-@@ -2655,6 +2724,8 @@ SM_STATE(WPA_PTK, INITIALIZE)
+@@ -2655,6 +2792,8 @@ SM_STATE(WPA_PTK, INITIALIZE)
  	}
  
  	sm->keycount = 0;
-+	sm->gtk_given = 0;
-+	sm->bigtk_given = 0;
++	sm->sent_key_gen = 0;
++	sm->sent_bigtk_gen = 0;
  	if (sm->GUpdateStationKeys)
  		wpa_gkeydone_sta(sm);
  	if (sm->wpa == WPA_VERSION_WPA)
-@@ -3604,6 +3675,7 @@ static struct wpabuf * fils_prepare_plainbuf(struct wpa_state_machine *sm,
+@@ -3604,6 +3743,7 @@ static struct wpabuf * fils_prepare_plainbuf(struct wpa_state_machine *sm,
  	u8 *gtk, stub_gtk[32];
  	size_t gtk_len;
  	struct wpa_group *gsm;
@@ -161,7 +244,7 @@ index 0a618041c..e2dd40d96 100644
  	size_t plain_len;
  	struct wpa_auth_config *conf = &sm->wpa_auth->conf;
  
-@@ -3631,13 +3703,14 @@ static struct wpabuf * fils_prepare_plainbuf(struct wpa_state_machine *sm,
+@@ -3631,13 +3771,14 @@ static struct wpabuf * fils_prepare_plainbuf(struct wpa_state_machine *sm,
  
  	/* Key Delivery */
  	gsm = sm->group;
@@ -178,7 +261,7 @@ index 0a618041c..e2dd40d96 100644
  	gtk_len = gsm->GTK_len;
  	if (conf->disable_gtk) {
  		/*
-@@ -3650,7 +3723,7 @@ static struct wpabuf * fils_prepare_plainbuf(struct wpa_state_machine *sm,
+@@ -3650,7 +3791,7 @@ static struct wpabuf * fils_prepare_plainbuf(struct wpa_state_machine *sm,
  		}
  		gtk = stub_gtk;
  	}
@@ -187,16 +270,18 @@ index 0a618041c..e2dd40d96 100644
  	hdr[1] = 0;
  	tmp = wpabuf_put(plain, 0);
  	tmp2 = wpa_add_kde(tmp, RSN_KEY_DATA_GROUPKEY, hdr, 2,
-@@ -3659,7 +3732,7 @@ static struct wpabuf * fils_prepare_plainbuf(struct wpa_state_machine *sm,
+@@ -3659,8 +3800,9 @@ static struct wpabuf * fils_prepare_plainbuf(struct wpa_state_machine *sm,
  
  	/* IGTK KDE and BIGTK KDE */
  	tmp = wpabuf_put(plain, 0);
 -	tmp2 = ieee80211w_kde_add(sm, tmp);
 +	tmp2 = ieee80211w_kde_add(sm, tmp, true);
  	wpabuf_put(plain, tmp2 - tmp);
++	wpa_auth_group_keys_sent(sm, gsm, true);
  
  	if (conf->transition_disable) {
-@@ -4296,12 +4369,14 @@ static int ieee80211w_kde_len(struct wpa_state_machine *sm)
+ 		tmp = wpabuf_put(plain, 0);
+@@ -4296,12 +4438,14 @@ static int ieee80211w_kde_len(struct wpa_state_machine *sm)
  }
  
  
@@ -212,18 +297,17 @@ index 0a618041c..e2dd40d96 100644
  	struct wpa_authenticator *wpa_auth = sm->wpa_auth;
  	struct wpa_auth_config *conf = &wpa_auth->conf;
  	size_t len = wpa_cipher_key_len(conf->group_mgmt_cipher);
-@@ -4314,14 +4389,16 @@ static u8 * ieee80211w_kde_add(struct wpa_state_machine *sm, u8 *pos)
+@@ -4314,14 +4458,15 @@ static u8 * ieee80211w_kde_add(struct wpa_state_machine *sm, u8 *pos)
  		return pos; /* Use per-link MLO KDEs instead */
  #endif /* CONFIG_IEEE80211BE */
  
 -	igtk.keyid[0] = gsm->GN_igtk;
-+	idx = join ? wpa_auth_join_igtk_idx(gsm) : gsm->GN_igtk;
++	idx = join ? wpa_auth_join_igtk_idx(sm, gsm) : gsm->GN_igtk;
 +	igtk.keyid[0] = idx;
  	igtk.keyid[1] = 0;
 -	if (gsm->wpa_group_state != WPA_GROUP_SETKEYSDONE ||
 -	    wpa_auth_get_seqnum(sm->wpa_auth, NULL, gsm->GN_igtk, rsc) < 0)
-+	if ((idx == gsm->GN_igtk &&
-+	     gsm->wpa_group_state != WPA_GROUP_SETKEYSDONE) ||
++	if (idx != gsm->tx_igtk_idx ||
 +	    wpa_auth_get_seqnum(sm->wpa_auth, NULL, idx, rsc) < 0)
  		os_memset(igtk.pn, 0, sizeof(igtk.pn));
  	else
@@ -233,7 +317,7 @@ index 0a618041c..e2dd40d96 100644
  	if (conf->disable_gtk) {
  		/*
  		 * Provide unique random IGTK to each STA to prevent use of
-@@ -4350,14 +4427,16 @@ static u8 * ieee80211w_kde_add(struct wpa_state_machine *sm, u8 *pos)
+@@ -4350,14 +4495,15 @@ static u8 * ieee80211w_kde_add(struct wpa_state_machine *sm, u8 *pos)
  	if (!sm->wpa_auth->conf.beacon_prot)
  		return pos;
  
@@ -243,8 +327,7 @@ index 0a618041c..e2dd40d96 100644
  	bigtk.keyid[1] = 0;
 -	if (gsm->wpa_group_state != WPA_GROUP_SETKEYSDONE ||
 -	    wpa_auth_get_seqnum(wpa_auth, NULL, gsm->GN_bigtk, rsc) < 0)
-+	if ((idx == gsm->GN_bigtk &&
-+	     gsm->wpa_group_state != WPA_GROUP_SETKEYSDONE) ||
++	if (idx != gsm->tx_bigtk_idx ||
 +	    wpa_auth_get_seqnum(wpa_auth, NULL, idx, rsc) < 0)
  		os_memset(bigtk.pn, 0, sizeof(bigtk.pn));
  	else
@@ -254,18 +337,21 @@ index 0a618041c..e2dd40d96 100644
  	pos = wpa_add_kde(pos, RSN_KEY_DATA_BIGTK,
  			  (const u8 *) &bigtk, WPA_BIGTK_KDE_PREFIX_LEN + len,
  			  NULL, 0);
-@@ -5044,7 +5123,9 @@ SM_STATE(WPA_PTK, PTKINITNEGOTIATING)
- 	   GTK[GN], IGTK, [BIGTK], [FTIE], [TIE * 2])
+@@ -5041,10 +5187,11 @@ SM_STATE(WPA_PTK, PTKINITNEGOTIATING)
+ 	}
+ 
+ 	/* Send EAPOL(1, 1, 1, Pair, P, RSC, ANonce, MIC(PTK), RSNIE, [MDIE],
+-	   GTK[GN], IGTK, [BIGTK], [FTIE], [TIE * 2])
++	   GTK, IGTK, [BIGTK], [FTIE], [TIE * 2])
  	 */
  	os_memset(rsc, 0, WPA_KEY_RSC_LEN);
 -	wpa_auth_get_seqnum(sm->wpa_auth, NULL, gsm->GN, rsc);
-+	gtkidx = is_mld || sm->wpa != WPA_VERSION_WPA2 ? gsm->GN :
-+		wpa_auth_join_gtk_idx(sm, gsm);
++	gtkidx = wpa_auth_join_gtk_idx(sm, gsm);
 +	wpa_auth_get_seqnum(sm->wpa_auth, NULL, gtkidx, rsc);
  	/* If FT is used, wpa_auth->wpa_ie includes both RSNIE and MDIE */
  	wpa_ie = sm->wpa_auth->wpa_ie;
  	wpa_ie_len = sm->wpa_auth->wpa_ie_len;
-@@ -5157,7 +5238,7 @@ SM_STATE(WPA_PTK, PTKINITNEGOTIATING)
+@@ -5157,7 +5304,7 @@ SM_STATE(WPA_PTK, PTKINITNEGOTIATING)
  
  		/* WPA2 send GTK in the 4-way handshake */
  		secure = 1;
@@ -274,15 +360,16 @@ index 0a618041c..e2dd40d96 100644
  		gtk_len = gsm->GTK_len;
  		if (conf->disable_gtk) {
  			/*
-@@ -5168,7 +5249,6 @@ SM_STATE(WPA_PTK, PTKINITNEGOTIATING)
+@@ -5168,7 +5315,7 @@ SM_STATE(WPA_PTK, PTKINITNEGOTIATING)
  				goto done;
  			gtk = stub_gtk;
  		}
 -		gtkidx = gsm->GN;
++		wpa_auth_group_keys_sent(sm, gsm, true);
  		_rsc = rsc;
  		encr = 1;
  	} else {
-@@ -5281,7 +5361,7 @@ SM_STATE(WPA_PTK, PTKINITNEGOTIATING)
+@@ -5281,7 +5428,7 @@ SM_STATE(WPA_PTK, PTKINITNEGOTIATING)
  		pos = wpa_add_kde(pos, RSN_KEY_DATA_GROUPKEY, hdr, 2,
  				  gtk, gtk_len);
  	}
@@ -291,15 +378,26 @@ index 0a618041c..e2dd40d96 100644
  	if (ocv_oci_add(sm, &pos, conf->oci_freq_override_eapol_m3) < 0)
  		goto done;
  
-@@ -5563,6 +5643,7 @@ SM_STATE(WPA_PTK, PTKINITDONE)
+@@ -5563,6 +5710,7 @@ SM_STATE(WPA_PTK, PTKINITDONE)
  #endif /* CONFIG_IEEE80211R_AP */
  
  	sm->ptkstart_without_success = 0;
-+	wpa_group_update_joined_sta(sm);
++	wpa_group_check_sta_keys(sm);
  }
  
  
-@@ -5780,7 +5861,7 @@ SM_STATE(WPA_PTK_GROUP, REKEYNEGOTIATING)
+@@ -5749,6 +5897,10 @@ SM_STATE(WPA_PTK_GROUP, REKEYNEGOTIATING)
+ 	if (sm->wpa == WPA_VERSION_WPA)
+ 		sm->PInitAKeys = false;
+ 	sm->TimeoutEvt = false;
++	if (sm->GTimeoutCtr == 1) {
++		sm->sent_key_gen = 0;
++		sm->sent_bigtk_gen = 0;
++	}
+ 	/* Send EAPOL(1, 1, 1, !Pair, G, RSC, GNonce, MIC(PTK), GTK[GN]) */
+ 	os_memset(rsc, 0, WPA_KEY_RSC_LEN);
+ 	if (gsm->wpa_group_state == WPA_GROUP_SETKEYSDONE && !is_mld)
+@@ -5780,7 +5932,7 @@ SM_STATE(WPA_PTK_GROUP, REKEYNEGOTIATING)
  		hdr[1] = 0;
  		pos = wpa_add_kde(pos, RSN_KEY_DATA_GROUPKEY, hdr, 2,
  				  gtk, gsm->GTK_len);
@@ -308,7 +406,210 @@ index 0a618041c..e2dd40d96 100644
  		if (ocv_oci_add(sm, &pos,
  				conf->oci_freq_override_eapol_g1) < 0) {
  			os_free(kde_buf);
-@@ -7768,7 +7849,7 @@ int wpa_auth_resend_m3(struct wpa_state_machine *sm,
+@@ -5813,6 +5965,7 @@ SM_STATE(WPA_PTK_GROUP, REKEYNEGOTIATING)
+ 		       WPA_KEY_INFO_ACK |
+ 		       (!sm->Pair ? WPA_KEY_INFO_INSTALL : 0),
+ 		       rsc, NULL, kde, kde_len, gsm->GN, 1);
++	wpa_auth_group_keys_sent(sm, gsm, false);
+ 
+ 	bin_clear_free(kde_buf, kde_len);
+ }
+@@ -5899,6 +6052,8 @@ SM_STATE(WPA_PTK_GROUP, REKEYESTABLISHED)
+ 			 "group key handshake completed (%s)",
+ 			 sm->wpa == WPA_VERSION_WPA ? "WPA" : "RSN");
+ 	sm->has_GTK = true;
++	/* Another rekey may have replaced the keys since message 1 */
++	wpa_group_check_sta_keys(sm);
+ }
+ 
+ 
+@@ -5960,10 +6115,12 @@ SM_STEP(WPA_PTK_GROUP)
+ static int wpa_gtk_update(struct wpa_authenticator *wpa_auth,
+ 			  struct wpa_group *group)
+ {
++	struct wpa_authenticator *bigtk_auth = wpa_auth;
+ 	struct wpa_auth_config *conf = &wpa_auth->conf;
+ 	int ret = 0;
+ 	size_t len;
+ 
++	group->key_gen = ++wpa_auth->group_key_gen;
+ 	os_memcpy(group->GNonce, group->Counter, WPA_NONCE_LEN);
+ 	inc_byte_array(group->Counter, WPA_NONCE_LEN);
+ 	if (wpa_gmk_to_gtk(group->GMK, "Group key expansion",
+@@ -6000,7 +6157,8 @@ static int wpa_gtk_update(struct wpa_authenticator *wpa_auth,
+ 		return ret;
+ 
+ 	if (wpa_auth->conf.tx_bss_auth) {
+-		group = wpa_auth->conf.tx_bss_auth->group;
++		bigtk_auth = wpa_auth->conf.tx_bss_auth;
++		group = bigtk_auth->group;
+ 		if (group->bigtk_set)
+ 			return ret;
+ 		wpa_printf(MSG_DEBUG, "Set up BIGTK for TX BSS");
+@@ -6013,6 +6171,7 @@ static int wpa_gtk_update(struct wpa_authenticator *wpa_auth,
+ 			   wpa_auth->addr, group->GNonce,
+ 			   group->BIGTK[group->GN_bigtk - 6], len) < 0)
+ 		return -1;
++	group->bigtk_gen = ++bigtk_auth->group_key_gen;
+ 	group->bigtk_set = true;
+ 	wpa_hexdump_key(MSG_DEBUG, "BIGTK",
+ 			group->BIGTK[group->GN_bigtk - 6], len);
+@@ -6038,6 +6197,7 @@ static void wpa_group_gtk_init(struct wpa_authenticator *wpa_auth,
+ 	group->GM_igtk = 5;
+ 	group->GN_bigtk = 6;
+ 	group->GM_bigtk = 7;
++	group->tx_gtk_idx = group->tx_igtk_idx = group->tx_bigtk_idx = 0;
+ 	/* GTK[GN] = CalcGTK() */
+ 	wpa_gtk_update(wpa_auth, group);
+ }
+@@ -6047,6 +6207,7 @@ static int wpa_group_update_sta(struct wpa_state_machine *sm, void *ctx)
+ {
+ 	struct wpa_authenticator *wpa_auth = sm->wpa_auth;
+ 	struct wpa_group *group = sm->group;
++	bool is_ml = false;
+ #ifdef CONFIG_IEEE80211BE
+ 	int link_id;
+ 
+@@ -6079,43 +6240,39 @@ static int wpa_group_update_sta(struct wpa_state_machine *sm, void *ctx)
+ 	if (sm->mld_assoc_link_id >= 0 &&
+ 	    sm->mld_assoc_link_id != wpa_auth->link_id)
+ 		return 0;
++
++	is_ml = wpa_auth->is_ml;
+ #endif /* CONFIG_IEEE80211BE */
+ 
+ 	if (sm->wpa_ptk_state != WPA_PTK_PTKINITDONE) {
+ 		wpa_auth_logger(wpa_auth, wpa_auth_get_spa(sm),
+ 				LOGGER_DEBUG,
+ 				"Not in PTKINITDONE; skip Group Key update");
++		if (is_ml && sm->GUpdateStationKeys)
++			wpa_gkeydone_sta(sm);
+ 		sm->GUpdateStationKeys = false;
+ 		return 0;
+ 	}
+ 	if (sm->GUpdateStationKeys) {
+ 		/*
+-		 * This should not really happen, so add a debug log entry.
+-		 * Since we clear the GKeyDoneStations before the loop, the
+-		 * station needs to be counted here anyway.
++		 * This happens when a rekey starts while another one is still
++		 * waiting for the station. Since we clear the GKeyDoneStations
++		 * before the loop, the station needs to be counted here anyway.
++		 * For an AP MLD, GKeyDoneStations is not cleared because the
++		 * loop runs for each link, and the station is still counted.
+ 		 */
+ 		wpa_auth_logger(wpa_auth, wpa_auth_get_spa(sm),
+ 				LOGGER_DEBUG,
+ 				"GUpdateStationKeys was already set when marking station for GTK rekeying");
++		if (is_ml)
++			return 0;
+ 	}
+ 
+ 	/* Do not rekey GTK/IGTK when STA is in WNM-Sleep Mode */
+ 	if (sm->is_wnmsleep)
+ 		return 0;
+ 
+-	sm->group->GKeyDoneStations++;
+-#ifdef CONFIG_IEEE80211BE
+-	for_each_sm_auth(sm, link_id) {
+-		struct wpa_authenticator *partner_auth =
+-			sm->mld_links[link_id].wpa_auth;
+-		struct wpa_group *partner_group =
+-			wpa_select_vlan_wpa_group(partner_auth->group,
+-						  sm->group->vlan_id);
+-		partner_group->GKeyDoneStations++;
+-	}
+-#endif /* CONFIG_IEEE80211BE */
+-
+-	sm->GUpdateStationKeys = true;
++	wpa_gkeyupdate_sta(sm);
+ 
+ 	wpa_sm_step(sm);
+ 	return 0;
+@@ -6257,15 +6414,24 @@ static int wpa_group_update_gtk(struct wpa_authenticator *wpa_auth,
+ {
+ 	int tmp;
+ 
+-	tmp = group->GM;
+-	group->GM = group->GN;
+-	group->GN = tmp;
+-	tmp = group->GM_igtk;
+-	group->GM_igtk = group->GN_igtk;
+-	group->GN_igtk = tmp;
+-	tmp = group->GM_bigtk;
+-	group->GM_bigtk = group->GN_bigtk;
+-	group->GN_bigtk = tmp;
++	/* GM and GN are swapped only if the keys with GN are in use. If a
++	 * previous rekey is still waiting for STAs, its keys are not, while the
++	 * ones with GM are: replace the former. Swapping would overwrite the
++	 * latter, here and then in the STAs, before the driver stops using
++	 * them. */
++	if (group->tx_key_gen == group->key_gen) {
++		tmp = group->GM;
++		group->GM = group->GN;
++		group->GN = tmp;
++		tmp = group->GM_igtk;
++		group->GM_igtk = group->GN_igtk;
++		group->GN_igtk = tmp;
++	}
++	if (group->tx_bigtk_gen == group->bigtk_gen) {
++		tmp = group->GM_bigtk;
++		group->GM_bigtk = group->GN_bigtk;
++		group->GN_bigtk = tmp;
++	}
+ 	/* "GKeyDoneStations = GNoStations" is done in more robust way by
+ 	 * counting the STAs that are marked with GUpdateStationKeys instead of
+ 	 * including all STAs that could be in not-yet-completed state. */
+@@ -6318,18 +6484,25 @@ static int wpa_group_config_group_keys(struct wpa_authenticator *wpa_auth,
+ 			     wpa_cipher_to_alg(conf->wpa_group),
+ 			     broadcast_ether_addr, group->GN,
+ 			     group->GTK[group->GN - 1], group->GTK_len,
+-			     KEY_FLAG_GROUP_TX_DEFAULT) < 0)
++			     KEY_FLAG_GROUP_TX_DEFAULT) < 0) {
+ 		ret = -1;
++	} else {
++		group->tx_gtk_idx = group->GN;
++		group->tx_key_gen = group->key_gen;
++	}
+ 
+ 	alg = wpa_cipher_to_alg(conf->group_mgmt_cipher);
+ 	len = wpa_cipher_key_len(conf->group_mgmt_cipher);
+ 
+-	if (wpa_auth_pmf_enabled(conf) && ret == 0 &&
+-	    wpa_auth_set_key(wpa_auth, group->vlan_id, alg,
+-			     broadcast_ether_addr, group->GN_igtk,
+-			     group->IGTK[group->GN_igtk - 4], len,
+-			     KEY_FLAG_GROUP_TX_DEFAULT) < 0)
+-		ret = -1;
++	if (wpa_auth_pmf_enabled(conf) && ret == 0) {
++		if (wpa_auth_set_key(wpa_auth, group->vlan_id, alg,
++				     broadcast_ether_addr, group->GN_igtk,
++				     group->IGTK[group->GN_igtk - 4], len,
++				     KEY_FLAG_GROUP_TX_DEFAULT) < 0)
++			ret = -1;
++		else
++			group->tx_igtk_idx = group->GN_igtk;
++	}
+ 
+ 	/* Skip setting of BIGTK in following cases:
+ 	 * PMF is not enabled and no beacon protection requirement for any of
+@@ -6355,10 +6528,13 @@ static int wpa_group_config_group_keys(struct wpa_authenticator *wpa_auth,
+ 	if (wpa_auth_set_key(wpa_auth, group->vlan_id, alg,
+ 			     broadcast_ether_addr, group->GN_bigtk,
+ 			     group->BIGTK[group->GN_bigtk - 6], len,
+-			     KEY_FLAG_GROUP_TX_DEFAULT) < 0)
++			     KEY_FLAG_GROUP_TX_DEFAULT) < 0) {
+ 		ret = -1;
+-	else
++	} else {
+ 		group->bigtk_configured = true;
++		group->tx_bigtk_idx = group->GN_bigtk;
++		group->tx_bigtk_gen = group->bigtk_gen;
++	}
+ 
+ 	return ret;
+ }
+@@ -7768,7 +7944,7 @@ int wpa_auth_resend_m3(struct wpa_state_machine *sm,
  				  gtk, gtk_len);
  	}
  	opos = pos;
@@ -317,7 +618,7 @@ index 0a618041c..e2dd40d96 100644
  	if (pos - opos >= 2 + RSN_SELECTOR_LEN + WPA_IGTK_KDE_PREFIX_LEN) {
  		/* skip KDE header and keyid */
  		opos += 2 + RSN_SELECTOR_LEN + 2;
-@@ -7867,7 +7948,7 @@ int wpa_auth_resend_group_m1(struct wpa_state_machine *sm,
+@@ -7867,7 +8043,7 @@ int wpa_auth_resend_group_m1(struct wpa_state_machine *sm,
  		pos = wpa_add_kde(pos, RSN_KEY_DATA_GROUPKEY, hdr, 2,
  				  gtk, gsm->GTK_len);
  		opos = pos;
@@ -326,20 +627,19 @@ index 0a618041c..e2dd40d96 100644
  		if (pos - opos >=
  		    2 + RSN_SELECTOR_LEN + WPA_IGTK_KDE_PREFIX_LEN) {
  			/* skip KDE header and keyid */
-@@ -8100,6 +8181,7 @@ u8 * wpa_auth_eid_key_delivery(u8 *eid, size_t max_len,
+@@ -8100,6 +8276,7 @@ u8 * wpa_auth_eid_key_delivery(u8 *eid, size_t max_len,
  	size_t gtk_len, kde_len = 0;
  	u8 rsc[WPA_KEY_RSC_LEN] = {0}, *gtk;
  	struct wpa_group *gsm = sm->group;
-+	int gtkidx = 0;
++	int gtkidx = wpa_auth_join_gtk_idx(sm, gsm);
  	u8 hdr[2];
  	u8 *kde, *buf, *start = eid, *end = eid + max_len;
  	const u8 *ptr;
-@@ -8121,13 +8203,14 @@ u8 * wpa_auth_eid_key_delivery(u8 *eid, size_t max_len,
+@@ -8121,17 +8298,18 @@ u8 * wpa_auth_eid_key_delivery(u8 *eid, size_t max_len,
  		kde_len = wpa_auth_ml_group_kdes_len(sm, KDE_ALL_LINKS);
  #endif /* CONFIG_IEEE80211BE */
  	} else {
 -		gtk = gsm->GTK[gsm->GN - 1];
-+		gtkidx = wpa_auth_join_gtk_idx(sm, gsm);
 +		gtk = gsm->GTK[gtkidx - 1];
  		gtk_len = gsm->GTK_len;
 -		hdr[0] = gsm->GN & 0x03; /* KeyID bits */
@@ -352,20 +652,24 @@ index 0a618041c..e2dd40d96 100644
  		/* GTK KDE: 0xdd|len(1B)|RSN Selector(4B)|KeyID(2B)|GTK| */
  		kde_len = 2 + RSN_SELECTOR_LEN + 2 + gsm->GTK_len +
  			ieee80211w_kde_len(sm);
-@@ -8152,8 +8235,9 @@ u8 * wpa_auth_eid_key_delivery(u8 *eid, size_t max_len,
+ 	}
++	wpa_auth_group_keys_sent(sm, gsm, true);
+ 
+ #ifdef CONFIG_SAE
+ 	/* For EPPKE, the 4-way handshake is skipped, so deliver the SAE
+@@ -8152,8 +8330,8 @@ u8 * wpa_auth_eid_key_delivery(u8 *eid, size_t max_len,
  	}
  #endif /* CONFIG_SAE */
  
 -	if (!is_ml && sm->group->wpa_group_state == WPA_GROUP_SETKEYSDONE)
 -		wpa_auth_get_seqnum(sm->wpa_auth, NULL, gsm->GN, rsc);
-+	if (!is_ml && (gtkidx != gsm->GN ||
-+		       gsm->wpa_group_state == WPA_GROUP_SETKEYSDONE))
++	if (!is_ml && gtkidx == gsm->tx_gtk_idx)
 +		wpa_auth_get_seqnum(sm->wpa_auth, NULL, gtkidx, rsc);
  
  	/*
  	 * As the Key Delivery element can exceed the size of 255 bytes need to
 diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
-index 172f3db40..90b6678db 100644
+index 172f3db40..801644f93 100644
 --- a/src/ap/wpa_auth_ft.c
 +++ b/src/ap/wpa_auth_ft.c
 @@ -2205,6 +2205,7 @@ static u8 * wpa_ft_gtk_subelem(struct wpa_state_machine *sm, size_t *len,
@@ -414,20 +718,27 @@ index 172f3db40..90b6678db 100644
  	if (aes_wrap(kek, kek_len, key_len / 8, key, subelem + 13)) {
  		wpa_printf(MSG_DEBUG,
  			   "FT: GTK subelem encryption failed: kek_len=%d",
-@@ -2299,6 +2301,7 @@ static u8 * wpa_ft_igtk_subelem(struct wpa_state_machine *sm, size_t *len)
+@@ -2289,6 +2291,7 @@ static u8 * wpa_ft_gtk_subelem(struct wpa_state_machine *sm, size_t *len,
+ 	}
+ 
+ 	forced_memzero(keybuf, sizeof(keybuf));
++	wpa_auth_group_keys_sent(sm, gsm, true);
+ 	*len = subelem_len;
+ 	return subelem;
+ }
+@@ -2299,6 +2302,7 @@ static u8 * wpa_ft_igtk_subelem(struct wpa_state_machine *sm, size_t *len)
  	u8 *subelem, *pos;
  	struct wpa_auth_config *conf = &sm->wpa_auth->conf;
  	struct wpa_group *gsm = sm->group;
-+	int idx;
++	int idx = wpa_auth_join_igtk_idx(sm, gsm);
  	size_t subelem_len;
  	const u8 *kek, *igtk;
  	size_t kek_len;
-@@ -2325,12 +2328,13 @@ static u8 * wpa_ft_igtk_subelem(struct wpa_state_machine *sm, size_t *len)
+@@ -2325,12 +2329,12 @@ static u8 * wpa_ft_igtk_subelem(struct wpa_state_machine *sm, size_t *len)
  	pos = subelem;
  	*pos++ = FTIE_SUBELEM_IGTK;
  	*pos++ = subelem_len - 2;
 -	WPA_PUT_LE16(pos, gsm->GN_igtk);
-+	idx = wpa_auth_join_igtk_idx(gsm);
 +	WPA_PUT_LE16(pos, idx);
  	pos += 2;
 -	wpa_auth_get_seqnum(sm->wpa_auth, NULL, gsm->GN_igtk, pos);
@@ -443,16 +754,15 @@ index 172f3db40..90b6678db 100644
  	u8 *subelem, *pos;
  	struct wpa_authenticator *wpa_auth = sm->wpa_auth;
  	struct wpa_group *gsm = wpa_auth->group;
-+	int idx;
++	int idx = wpa_auth_join_bigtk_idx(sm, gsm);
  	size_t subelem_len;
  	const u8 *kek, *bigtk;
  	size_t kek_len;
-@@ -2385,12 +2390,13 @@ static u8 * wpa_ft_bigtk_subelem(struct wpa_state_machine *sm, size_t *len)
+@@ -2385,12 +2390,12 @@ static u8 * wpa_ft_bigtk_subelem(struct wpa_state_machine *sm, size_t *len)
  	pos = subelem;
  	*pos++ = FTIE_SUBELEM_BIGTK;
  	*pos++ = subelem_len - 2;
 -	WPA_PUT_LE16(pos, gsm->GN_bigtk);
-+	idx = wpa_auth_join_bigtk_idx(sm, gsm);
 +	WPA_PUT_LE16(pos, idx);
  	pos += 2;
 -	wpa_auth_get_seqnum(wpa_auth, NULL, gsm->GN_bigtk, pos);
@@ -465,32 +775,322 @@ index 172f3db40..90b6678db 100644
  		wpa_printf(MSG_DEBUG,
  			   "FT: BIGTK subelem encryption failed: kek_len=%d",
 diff --git a/src/ap/wpa_auth_i.h b/src/ap/wpa_auth_i.h
-index a1b34ee0a..acfbe455d 100644
+index a1b34ee0a..b7fde6425 100644
 --- a/src/ap/wpa_auth_i.h
 +++ b/src/ap/wpa_auth_i.h
 @@ -53,6 +53,10 @@ struct wpa_state_machine {
  	bool EAPOLKeyRequest;
  	bool MICVerified;
  	bool GUpdateStationKeys;
-+	/* Group keys given to the STA since it last reached PTKINITDONE:
-+	 * bit (GTK Key ID - 1) and bit (BIGTK Key ID - 6) */
-+	u8 gtk_given;
-+	u8 bigtk_given;
++	/* The oldest generation of the GTK and IGTK, and of the BIGTK, in the
++	 * frames whose receipt the STA has not yet confirmed; 0 = none */
++	unsigned int sent_key_gen;
++	unsigned int sent_bigtk_gen;
  	u8 ANonce[WPA_NONCE_LEN];
  	u8 SNonce[WPA_NONCE_LEN];
  	u8 alt_SNonce[WPA_NONCE_LEN];
-@@ -339,6 +343,11 @@ void wpa_auth_store_ptksa(struct wpa_authenticator *wpa_auth,
+@@ -230,6 +234,17 @@ struct wpa_group {
+ 	u8 BIGTK[2][WPA_IGTK_MAX_LEN];
+ 	int GN_igtk, GM_igtk;
+ 	int GN_bigtk, GM_bigtk;
++	/* Generation of the GTK and IGTK (GN, GN_igtk) and of the BIGTK
++	 * (GN_bigtk), from wpa_authenticator::group_key_gen */
++	unsigned int key_gen;
++	unsigned int bigtk_gen;
++	/* The group keys in use, i.e., the ones that were last configured to
++	 * the driver: Key IDs and generations, 0 = none yet */
++	int tx_gtk_idx;
++	int tx_igtk_idx;
++	int tx_bigtk_idx;
++	unsigned int tx_key_gen;
++	unsigned int tx_bigtk_gen;
+ 	bool bigtk_set;
+ 	bool bigtk_configured;
+ 	/* Number of references except those in struct wpa_group->next */
+@@ -244,6 +259,10 @@ struct wpa_ft_pmk_cache;
+ struct wpa_authenticator {
+ 	struct wpa_group *group;
+ 
++	/* Generation of the latest group keys, counting up over all groups of
++	 * the BSS for as long as it exists */
++	unsigned int group_key_gen;
++
+ 	unsigned int dot11RSNAStatsTKIPRemoteMICFailures;
+ 	u32 dot11RSNAAuthenticationSuiteSelected;
+ 	u32 dot11RSNAPairwiseCipherSelected;
+@@ -339,6 +358,15 @@ void wpa_auth_store_ptksa(struct wpa_authenticator *wpa_auth,
  			  const u8 *addr, int cipher,
  			  u32 life_time, const struct wpa_ptk *ptk);
  
-+int wpa_auth_join_gtk_idx(struct wpa_state_machine *sm, struct wpa_group *gsm);
-+int wpa_auth_join_igtk_idx(struct wpa_group *gsm);
-+int wpa_auth_join_bigtk_idx(struct wpa_state_machine *sm,
-+			    struct wpa_group *gsm);
++int wpa_auth_join_gtk_idx(const struct wpa_state_machine *sm,
++			  const struct wpa_group *gsm);
++int wpa_auth_join_igtk_idx(const struct wpa_state_machine *sm,
++			   const struct wpa_group *gsm);
++int wpa_auth_join_bigtk_idx(const struct wpa_state_machine *sm,
++			    const struct wpa_group *gsm);
++void wpa_auth_group_keys_sent(struct wpa_state_machine *sm,
++			      const struct wpa_group *gsm, bool join);
 +
  #ifdef CONFIG_IEEE80211R_AP
  int wpa_write_mdie(struct wpa_auth_config *conf, u8 *buf, size_t len);
  int wpa_write_ftie(struct wpa_auth_config *conf, int key_mgmt, size_t key_len,
+diff --git a/tests/hwsim/test_ap_pmf.py b/tests/hwsim/test_ap_pmf.py
+index 06e93d4d2..468f7a49f 100644
+--- a/tests/hwsim/test_ap_pmf.py
++++ b/tests/hwsim/test_ap_pmf.py
+@@ -16,6 +16,7 @@ import hostapd
+ from utils import *
+ from wlantest import Wlantest
+ from wpasupplicant import WpaSupplicant
++from test_ap_ft import ft_params1, ft_params2
+ from test_eap_proto import rx_msg, tx_msg, proxy_msg
+ 
+ @remote_compatible
+@@ -1580,6 +1581,186 @@ def test_ap_pmf_beacon_protection_reconnect(dev, apdev):
+     if ev is not None:
+         raise Exception("Beacon loss detected")
+ 
++def test_ap_pmf_beacon_protection_join_during_rekey(dev, apdev):
++    """Beacon protection and a STA joining during a group rekey"""
++    ssid = "test-beacon-prot"
++    params = hostapd.wpa2_params(ssid=ssid, passphrase="12345678")
++    params["wpa_key_mgmt"] = "WPA-PSK-SHA256"
++    params["ieee80211w"] = "2"
++    params["beacon_prot"] = "1"
++    params["wpa_group_update_count"] = "10"
++    try:
++        hapd = hostapd.add_ap(apdev[0], params)
++    except Exception as e:
++        if "Failed to enable hostapd interface" in str(e):
++            raise HwsimSkip("Beacon protection not supported")
++        raise
++
++    dev[0].connect(ssid, psk="12345678", ieee80211w="2", beacon_prot="1",
++                   key_mgmt="WPA-PSK-SHA256", proto="WPA2", scan_freq="2412")
++
++    # dev[0] holds the Group Key Handshake, so the rekey stays in progress
++    # with the new keys not yet in use.
++    dev[0].set("ext_eapol_frame_io", "1")
++    if "OK" not in hapd.request("REKEY_GTK"):
++        raise Exception("REKEY_GTK failed")
++    if dev[0].wait_event(["EAPOL-RX"], timeout=5) is None:
++        raise Exception("Group Key Handshake not started")
++
++    dev[1].connect(ssid, psk="12345678", ieee80211w="2", beacon_prot="1",
++                   key_mgmt="WPA-PSK-SHA256", proto="WPA2", scan_freq="2412")
++    ev = dev[1].wait_event(["CTRL-EVENT-UNPROT-BEACON",
++                            "Group rekeying completed"], timeout=5)
++    if ev is None or "UNPROT-BEACON" in ev:
++        raise Exception("Joining STA did not get the keys in use and then the new ones: " + str(ev))
++
++    dev[0].set("ext_eapol_frame_io", "0")
++    if dev[0].wait_event(["Group rekeying completed"], timeout=5) is None:
++        raise Exception("Group rekey not completed")
++    ev = dev[1].wait_event(["CTRL-EVENT-UNPROT-BEACON"], timeout=1)
++    if ev is not None:
++        raise Exception("Beacon not verified after the rekey: " + ev)
++    hwsim_utils.test_connectivity(dev[0], hapd)
++    hwsim_utils.test_connectivity(dev[1], hapd)
++
++def test_ap_pmf_beacon_protection_ft_during_rekey(dev, apdev):
++    """Beacon protection and an FT roam to a BSS during a group rekey"""
++    ssid = "test-ft"
++    passphrase = "12345678"
++    aps = []
++    for i, ft_params in enumerate((ft_params1, ft_params2)):
++        params = ft_params(ssid=ssid, passphrase=passphrase)
++        params["ieee80211w"] = "2"
++        params["beacon_prot"] = "1"
++        params["wpa_group_update_count"] = "10"
++        try:
++            aps.append(hostapd.add_ap(apdev[i], params))
++        except Exception as e:
++            if "Failed to enable hostapd interface" in str(e):
++                raise HwsimSkip("Beacon protection not supported")
++            raise
++    bssid0 = apdev[0]['bssid']
++
++    dev[1].connect(ssid, psk=passphrase, key_mgmt="FT-PSK", proto="WPA2",
++                   ieee80211w="2", beacon_prot="1", scan_freq="2412",
++                   bssid=bssid0)
++    dev[0].connect(ssid, psk=passphrase, key_mgmt="FT-PSK", proto="WPA2",
++                   ieee80211w="2", beacon_prot="1", scan_freq="2412",
++                   bssid=apdev[1]['bssid'])
++
++    # dev[1] holds the Group Key Handshake, so the rekey of the first BSS
++    # stays in progress with the new keys not yet in use.
++    dev[1].set("ext_eapol_frame_io", "1")
++    if "OK" not in aps[0].request("REKEY_GTK"):
++        raise Exception("REKEY_GTK failed")
++    if dev[1].wait_event(["EAPOL-RX"], timeout=5) is None:
++        raise Exception("Group Key Handshake not started")
++
++    dev[0].scan_for_bss(bssid0, freq="2412")
++    dev[0].roam(bssid0)
++    ev = dev[0].wait_event(["CTRL-EVENT-UNPROT-BEACON",
++                            "Group rekeying completed"], timeout=5)
++    if ev is None or "UNPROT-BEACON" in ev:
++        raise Exception("Roaming STA did not get the keys in use and then the new ones: " + str(ev))
++
++    dev[1].set("ext_eapol_frame_io", "0")
++    if dev[1].wait_event(["Group rekeying completed"], timeout=5) is None:
++        raise Exception("Group rekey not completed")
++    ev = dev[0].wait_event(["CTRL-EVENT-UNPROT-BEACON"], timeout=1)
++    if ev is not None:
++        raise Exception("Beacon not verified after the rekey: " + ev)
++    hwsim_utils.test_connectivity(dev[0], aps[0])
++    hwsim_utils.test_connectivity(dev[1], aps[0])
++
++def test_ap_pmf_beacon_protection_second_rekey(dev, apdev):
++    """Beacon protection and a second group rekey during the first one"""
++    ssid = "test-beacon-prot"
++    params = hostapd.wpa2_params(ssid=ssid, passphrase="12345678")
++    params["wpa_key_mgmt"] = "WPA-PSK-SHA256"
++    params["ieee80211w"] = "2"
++    params["beacon_prot"] = "1"
++    params["wpa_group_update_count"] = "20"
++    try:
++        hapd = hostapd.add_ap(apdev[0], params)
++    except Exception as e:
++        if "Failed to enable hostapd interface" in str(e):
++            raise HwsimSkip("Beacon protection not supported")
++        raise
++
++    for i in [0, 2]:
++        dev[i].connect(ssid, psk="12345678", ieee80211w="2", beacon_prot="1",
++                       key_mgmt="WPA-PSK-SHA256", proto="WPA2",
++                       scan_freq="2412")
++        hapd.wait_sta(addr=dev[i].own_addr(), wait_4way_hs=True)
++
++    # dev[0] holds the Group Key Handshake, so neither rekey completes and the
++    # keys from before both of them remain in use.
++    dev[0].set("ext_eapol_frame_io", "1")
++    for i in range(2):
++        dev[0].dump_monitor()
++        dev[2].dump_monitor()
++        if "OK" not in hapd.request("REKEY_GTK"):
++            raise Exception("REKEY_GTK failed")
++        if dev[0].wait_event(["EAPOL-RX"], timeout=5) is None:
++            raise Exception("Group Key Handshake not started")
++        ev = dev[2].wait_event(["CTRL-EVENT-UNPROT-BEACON",
++                                "Group rekeying completed"], timeout=5)
++        if ev is None or "UNPROT-BEACON" in ev:
++            raise Exception("Group rekey %d failed: %s" % (i + 1, str(ev)))
++
++    # A STA that has the new keys still has the ones in use
++    ev = dev[2].wait_event(["CTRL-EVENT-UNPROT-BEACON"], timeout=0.5)
++    if ev is not None:
++        raise Exception("Beacon not verified during the second rekey: " + ev)
++    hwsim_utils.test_connectivity(dev[2], hapd)
++
++    # A joining STA gets the keys in use and then the new ones
++    dev[1].connect(ssid, psk="12345678", ieee80211w="2", beacon_prot="1",
++                   key_mgmt="WPA-PSK-SHA256", proto="WPA2", scan_freq="2412")
++    ev = dev[1].wait_event(["CTRL-EVENT-UNPROT-BEACON",
++                            "Group rekeying completed"], timeout=5)
++    if ev is None or "UNPROT-BEACON" in ev:
++        raise Exception("Joining STA did not get the keys in use and then the new ones: " + str(ev))
++    hwsim_utils.test_connectivity(dev[1], hapd)
++
++    dev[0].set("ext_eapol_frame_io", "0")
++    if dev[0].wait_event(["Group rekeying completed"], timeout=5) is None:
++        raise Exception("Group rekey not completed")
++    for i in range(3):
++        ev = dev[i].wait_event(["CTRL-EVENT-UNPROT-BEACON"], timeout=0.5)
++        if ev is not None:
++            raise Exception("Beacon not verified after the rekey: " + ev)
++        hwsim_utils.test_connectivity(dev[i], hapd)
++
++def test_ap_pmf_group_rekey_response_to_earlier(dev, apdev):
++    """Response to the message 1 of a group rekey after another one started"""
++    ssid = "test-pmf-required"
++    params = hostapd.wpa2_params(ssid=ssid, passphrase="12345678")
++    params["wpa_key_mgmt"] = "WPA-PSK-SHA256"
++    params["ieee80211w"] = "2"
++    hapd = hostapd.add_ap(apdev[0], params)
++    dev[0].connect(ssid, psk="12345678", ieee80211w="2",
++                   key_mgmt="WPA-PSK-SHA256", proto="WPA2", scan_freq="2412")
++    hapd.wait_sta(wait_4way_hs=True)
++
++    hapd.set("ext_eapol_frame_io", "1")
++    dev[0].set("ext_eapol_frame_io", "1")
++    if "OK" not in hapd.request("REKEY_GTK"):
++        raise Exception("REKEY_GTK failed")
++    msg1 = rx_msg(hapd)
++    if "OK" not in hapd.request("REKEY_GTK"):
++        raise Exception("REKEY_GTK failed")
++    tx_msg(hapd, dev[0], msg1)
++    proxy_msg(dev[0], hapd)
++    hapd.set("ext_eapol_frame_io", "0")
++    dev[0].set("ext_eapol_frame_io", "0")
++    dev[0].dump_monitor()
++
++    # The STA has the keys of the first rekey only
++    if dev[0].wait_event(["Group rekeying completed"], timeout=5) is None:
++        raise Exception("Keys of the second rekey not sent")
++    hwsim_utils.test_connectivity(dev[0], hapd)
++
+ def test_ap_pmf_beacon_protection_unicast(dev, apdev):
+     """WPA2-PSK Beacon protection (BIP) and unicast Beacon frame"""
+     try:
+diff --git a/tests/hwsim/test_eht.py b/tests/hwsim/test_eht.py
+index bcdd034bc..b5877f9ed 100644
+--- a/tests/hwsim/test_eht.py
++++ b/tests/hwsim/test_eht.py
+@@ -986,6 +986,53 @@ def test_eht_mld_gtk_rekey(dev, apdev):
+             traffic_test(wpas, hapd0)
+             traffic_test(wpas, hapd1)
+ 
++def test_eht_mld_gtk_rekey_during_rekey(dev, apdev):
++    """AP MLD and a second GTK rekey during the first one"""
++    with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
++        HWSimRadio(use_mlo=True) as (wpas_radio, wpas_iface):
++
++        wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
++        wpas.interface_add(wpas_iface)
++        check_sae_capab(wpas)
++
++        passphrase = 'qwertyuiop'
++        ssid = "mld_ap_sae_two_link"
++        params = eht_mld_ap_wpa2_params(ssid, passphrase,
++                                        key_mgmt="SAE-EXT-KEY", mfp="2",
++                                        pwe='2')
++        hapd0 = eht_mld_enable_ap(hapd_iface, 0, params)
++        params['channel'] = '6'
++        hapd1 = eht_mld_enable_ap(hapd_iface, 1, params)
++
++        wpas.set("sae_pwe", "1")
++        wpas.connect(ssid, sae_password=passphrase, scan_freq="2412 2437",
++                     key_mgmt="SAE-EXT-KEY", ieee80211w="2")
++        traffic_test(wpas, hapd0)
++        traffic_test(wpas, hapd1)
++
++        # Both rekeys wait for the Group Key Handshake
++        wpas.set("ext_eapol_frame_io", "1")
++        for i in range(2):
++            if "OK" not in hapd0.request("REKEY_GTK"):
++                raise Exception("REKEY_GTK failed")
++        if wpas.wait_event(["EAPOL-RX"], timeout=5) is None:
++            raise Exception("Group Key Handshake not started")
++        wpas.set("ext_eapol_frame_io", "0")
++        if wpas.wait_event(["Group rekeying completed"], timeout=5) is None:
++            raise Exception("GTK rekey timed out")
++
++        for hapd in [hapd0, hapd1]:
++            for i in range(20):
++                state = hapd.get_mib()['hostapdWPAGroupState']
++                if state == '2':
++                    break
++                time.sleep(0.1)
++            if state != '2':
++                raise Exception("Group rekey not completed: state=" + state)
++        time.sleep(0.1)
++        traffic_test(wpas, hapd0)
++        traffic_test(wpas, hapd1)
++
+ def test_eht_mld_gtk_rekey_failure(dev, apdev):
+     """AP MLD and GTK rekeying failure with MLD client connection using two links"""
+     with HWSimRadio(use_mlo=True) as (hapd_radio, hapd_iface), \
 -- 
 2.47.3
 
