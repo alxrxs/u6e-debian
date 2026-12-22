@@ -92,7 +92,7 @@ echo >> pkg/u6e-spectral/tests/fixtures/radio5-80mhz.relay
 key "a spectrum helper test fixture" same pkg/u6e-spectral/tests/fixtures/radio5-80mhz.relay
 # Every binary prep-rootfs.sh installs, and the library they share.
 crates=$(sed -n 's#^install .*/release/\(u6e-[a-z]*\) .*#\1#p' prep-rootfs.sh)
-[ "$(wc -l <<<"$crates")" = ${#AP_CRATES[@]} ] || { echo "FAIL: prep-rootfs.sh installs" $crates; bad=1; }
+[ "$(wc -l <<<"$crates")" = ${#AP_CRATES[@]} ] || { echo "FAIL: AP_CRATES is not what prep-rootfs.sh installs: ${crates//$'\n'/ }"; bad=1; }
 for c in $crates u6e-proto; do
 	f=$(git ls-files "pkg/$c/src" | head -1)
 	echo >> "$f"

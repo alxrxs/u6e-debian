@@ -11,8 +11,10 @@ s=${1:?kernel or backports}
 . "$s/source"
 [ -z "$(git -C "$DIR" status --porcelain)" ] || { echo "$DIR has uncommitted changes" >&2; exit 1; }
 # Mid-am or mid-rebase, HEAD has only the first patches of the series.
-[ ! -d "$DIR/.git/rebase-apply" ] && [ ! -d "$DIR/.git/rebase-merge" ] ||
-	{ echo "$DIR is in the middle of a git am or rebase" >&2; exit 1; }
+if [ -d "$DIR/.git/rebase-apply" ] || [ -d "$DIR/.git/rebase-merge" ]; then
+	echo "$DIR is in the middle of a git am or rebase" >&2
+	exit 1
+fi
 base=$(git -C "$DIR" rev-list --max-parents=0 HEAD)
 rm -f "$s"/patches/*.patch
 git -C "$DIR" format-patch -q -N --zero-commit --no-signature -o "$PWD/$s/patches" "$base..HEAD"
