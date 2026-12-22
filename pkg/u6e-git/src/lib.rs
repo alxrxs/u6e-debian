@@ -132,10 +132,12 @@ impl Git {
             .envs(HTTP_BOUNDS)
             .env("LC_ALL", "C");
         if let (Some(key), Some(hosts)) = (&self.remote.ssh_key, &self.remote.known_hosts) {
-            // Plain paths alone (`run` checks): git hands this to a shell.
+            // Plain paths alone (`run` checks): git hands this to a shell. No
+            // configuration of the host's may add a key or a known host.
             let ssh = format!(
-                "ssh -i {} -o IdentitiesOnly=yes -o BatchMode=yes {SSH_BOUNDS} \
-                 -o StrictHostKeyChecking=yes -o UserKnownHostsFile={}",
+                "ssh -F /dev/null -i {} -o IdentitiesOnly=yes -o BatchMode=yes {SSH_BOUNDS} \
+                 -o StrictHostKeyChecking=yes -o UserKnownHostsFile={} \
+                 -o GlobalKnownHostsFile=/dev/null",
                 key.display(),
                 hosts.display()
             );
@@ -214,6 +216,28 @@ mod tests {
         );
         assert_eq!(cause(&said("\n")), "exit status: 1");
         assert_eq!(cause(&said(&"x".repeat(5000))).len(), CAUSE_MAX);
+    }
+
+    #[test]
+    fn ssh_goes_by_the_clones_key_and_known_hosts_alone() {
+        let mut g = git(Duration::from_secs(10));
+        g.remote.ssh_key = Some("/k".into());
+        g.remote.known_hosts = Some("/h".into());
+        let cmd = g.command(Path::new("/"), &["fetch"]);
+        let mut envs = cmd.get_envs();
+        let (_, ssh) = envs.find(|(k, _)| *k == "GIT_SSH_COMMAND").unwrap();
+        let ssh = ssh.unwrap().to_str().unwrap();
+        for part in [
+            "ssh -F /dev/null -i /k ",
+            "UserKnownHostsFile=/h ",
+            "GlobalKnownHostsFile=/dev/null",
+        ] {
+            assert!(ssh.contains(part), "{ssh}");
+        }
+        // A path a shell would read otherwise runs nothing.
+        g.remote.known_hosts = Some("/h;x".into());
+        let e = g.run(Path::new("/"), &["fetch"]).unwrap_err();
+        assert!(e.starts_with("/h;x is not an absolute path"), "{e}");
     }
 
     #[test]

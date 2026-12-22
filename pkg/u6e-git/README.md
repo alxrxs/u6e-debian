@@ -5,7 +5,7 @@ A small library that runs the `git` command the way the controller's RF planner 
 ## What it does
 
 - **No shell.** `git` is run from its arguments, never through a shell.
-- **Its own SSH identity.** A remote uses the clone's own key and known_hosts, both or neither. Both must be plain absolute paths (letters, digits and `/._-`), which is checked again at each run, and the key its owner's alone (`check_key`).
+- **Its own SSH identity.** A remote uses the clone's own key and known_hosts, both or neither. With them, ssh reads nothing else of the host's: no `ssh_config`, no other key, no system-wide known_hosts. Both must be plain absolute paths (letters, digits and `/._-`), which is checked again at each run, and the key its owner's alone (`check_key`).
 - **Bounded.** Each run has a time bound; past it, the whole process group is killed, so a stalled connection never holds the caller for good. More than 16 MiB of output is a failure. Both are `u6e_proto::cmd`'s, which the access point's helpers use too.
 - **A useful error.** A failure keeps its cause: ssh's warnings (a key others may read, a host key that does not match) as well as git's last word, or its exit status when it said nothing (`cause`).
 
