@@ -1,24 +1,26 @@
-//! The operator's commands, carried out through hostapd's control sockets:
-//! kick (deauthenticate), block and unblock (every BSS's deny ACL, which
-//! disconnects the client it comes to hold) and steer
-//! (an 802.11v BSS Transition Management Request). All a command names is
-//! checked before hostapd is told to do anything: the address must be a
-//! station's, the station must be associated with a BSS of this AP as
-//! hostapd has it at that moment (a snapshot can be a tick old, and a client
-//! that changed bands since is no longer where it says), and a steer target
-//! must be a BSS of the latest 802.11k round, of the station's SSID, that
-//! the client can be asked to move to (see `steer`). A steer asks politely
-//! (the client may decline and stays where it is) unless it is forced (a
-//! client that declines is disassociated about 10 s later), and reports the
-//! client's answer. A measurement (802.11k) is asked of the client where it
-//! is (see `measure`): the command is answered once hostapd sent the request,
-//! a beacon request's acknowledgement awaited for a second, and a thread of
-//! its own waits for the client's report, which goes out as an event.
-//! Blocks live in RAM: on each connection the controller sends the whole set
-//! (`SyncBlocks`), which every BSS's deny ACL is made to hold exactly, then
-//! and again after a hostapd started without them or did not take a change. A
-//! channel switch or a power for a radio goes to `apply::Radios`, which
-//! checks it against the radio and the regulatory domain.
+//! The operator's commands, carried out through hostapd's control sockets.
+//! All a command names is checked before hostapd is told to do anything: the
+//! address must be a station's, and the station associated with a BSS of this
+//! AP as hostapd has it at that moment (a snapshot can be a tick old, and a
+//! client that changed bands since is no longer where it says).
+//!
+//! - A kick deauthenticates.
+//! - A block or an unblock changes every BSS's deny ACL, which disconnects the
+//!   client it comes to hold. Blocks live in RAM: on each connection the
+//!   controller sends the whole set (`SyncBlocks`), which the ACLs are made to
+//!   hold exactly, then and again after a hostapd started without them or did
+//!   not take a change.
+//! - A steer is an 802.11v BSS Transition Management Request to a BSS of the
+//!   latest 802.11k round, of the station's SSID, that the client can be asked
+//!   to move to (see `steer`). It asks politely (the client may decline and
+//!   stay) unless it is forced (one that declines is disassociated about 10 s
+//!   later), and reports the client's answer.
+//! - A measurement (802.11k, see `measure`) is answered once hostapd sent the
+//!   request, a beacon request's acknowledgement awaited for a second; a
+//!   thread of its own waits for the client's report, which goes out as an
+//!   event.
+//! - A channel switch or a power for a radio goes to `apply::Radios`, which
+//!   checks it against the radio and the regulatory domain.
 
 use std::collections::BTreeSet;
 use std::io;

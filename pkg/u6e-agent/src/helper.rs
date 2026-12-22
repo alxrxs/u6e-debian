@@ -1,26 +1,24 @@
-//! The agent's root helper, for what the agent may not do or see: the
-//! installed Wi-Fi configuration, which is root's alone (it holds the
-//! passphrases and keys). It tells the agent how each radio would take a
-//! proposed configuration (the agent never reads the installed one), installs
-//! one and renders it for the running hostapd and sets the radios' new
-//! transmit powers (nl80211 wants CAP_NET_ADMIN for that), or restarts
-//! u6e-wifi with it, putting the previous one back when the radios do not
-//! come up again; it puts back the previous one when the agent asks; it sets
-//! a radio's transmit power the controller commands, as the radio runs (the
-//! installed configuration keeps its own); and it publishes the hash of what
-//! is installed for the agent to report.
+//! The agent's root helper, for what the agent may not do or see.
+//!
+//! The installed Wi-Fi configuration is root's alone (it holds the passphrases
+//! and keys). The helper tells the agent how each radio would take a proposed
+//! one, installs it, and renders it for the running hostapd or restarts
+//! u6e-wifi with it. It puts the previous one back when the radios do not come
+//! up again, or when the agent asks. It also sets transmit powers (nl80211
+//! wants CAP_NET_ADMIN), those of an installed configuration and those the
+//! controller commands as a radio runs, and publishes what the agent may know:
+//! the hash of what is installed and the power asked of each radio.
 //!
 //! It takes only configurations signed for this AP by the configuration key
-//! the image pins, newer
-//! than the last it installed (the sequence number survives the agent, until
-//! the next boot) and than the image's build time (`Hello::built_ms`, which
-//! survives the boot), and still valid by its synchronized clock (each is
-//! signed for ten minutes), whatever the agent checked: a compromised
-//! controller or agent cannot install one of its own, nor replay an old one.
+//! the image pins, newer than the last it installed (which outlives the agent,
+//! until the next boot) and than the image's build time (which outlives the
+//! boot), and still valid by its synchronized clock, whatever the agent
+//! checked: a compromised controller or agent can neither install one of its
+//! own nor replay an old one.
+//!
 //! systemd starts one helper per connection on a socket only the agent's
 //! group may open (`u6e-agent --config-helper`; see prep-rootfs.sh for the
-//! units); a connection carries one request and its reply, the
-//! configuration's bytes wiped after.
+//! units). A connection carries one request and its reply.
 
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -44,6 +42,8 @@ use crate::wificonf::{self, Class};
 pub const SOCKET: &str = "/run/u6e-wifi-helper/sock";
 /// How long the radios may take to come up once u6e-wifi started.
 const UP_WAIT: Duration = Duration::from_secs(30);
+/// How often they are looked for: a radio takes seconds.
+const UP_POLL: Duration = Duration::from_millis(500);
 /// How long a radio may check its channel for radar (CAC) before it does: ten
 /// minutes on the weather radar channels, a minute elsewhere.
 const CAC_WAIT: Duration = Duration::from_secs(11 * 60);
@@ -358,7 +358,7 @@ impl Server {
                 };
                 return Err(format!("{} did not come up{how}", down.join(", ")));
             }
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(UP_POLL);
         }
     }
 

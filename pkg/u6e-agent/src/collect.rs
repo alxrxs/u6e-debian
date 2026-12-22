@@ -1,19 +1,19 @@
 //! The AP's state as a `Snapshot`: nl80211 for the interfaces, stations and
 //! survey, hostapd for whether a radio is up, sysfs and procfs for the rest.
 //! A source that is missing reads as zeros and empty lists, and a dump that
-//! fails leaves what the last one said; collecting never fails. Station rates go through `rates`, which keeps a client's
-//! HT/VHT/HE rate over the legacy samples between its data frames. A radio
-//! seen once stays in every snapshot, down while its BSSs are gone, so a
-//! hostapd that exits reads as radios down rather than as no radios. The
-//! clients' connections come from ECM (see `ecm`), at the link's cadence.
-//! The installed Wi-Fi configuration's hash is what the config helper
-//! publishes (the configuration itself is root's alone), read again only
-//! when the helper replaced it; so is the power asked of each radio, which
-//! with the radio's own regulatory rules (its wiphy's `GET_REG`, read again
-//! every [`REGS_FOR`]) says the most it sends. How each station
-//! authenticated, and what it supports, is hostapd's answer to `STA`
-//! (`stainfo`), asked once per association, again each tick until hostapd
-//! has authorized it, and again when its BSS changes width.
+//! fails leaves what the last one said; collecting never fails.
+//!
+//! A radio seen once stays in every snapshot, down while its BSSs are gone, so
+//! a hostapd that exits reads as radios down rather than as no radios. Its
+//! limit comes from its own channels and rules and from the power asked of it,
+//! which the config helper publishes, like the hash of the installed
+//! configuration: the configuration itself is root's alone.
+//!
+//! How each station authenticated, and what it supports, is hostapd's answer
+//! to `STA` (`stainfo`), kept with the association (see `authentications`). A
+//! station's rate goes through `rates`, which keeps its HT/VHT/HE rate over
+//! the legacy samples between its data frames. The clients' connections come
+//! from ECM (`ecm`), at the link's cadence.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
@@ -33,8 +33,9 @@ use crate::nl80211::{self, Iface, Nl80211, Survey, Watch};
 use crate::rates::RateHold;
 use crate::{regdomain, stainfo, wificonf};
 
-/// The most stations hostapd is asked about in one tick: a burst of clients
-/// joining at once is spread over a few ticks.
+/// The most stations hostapd is asked about in one tick, so that a crowd that
+/// joins at once is spread over a few: each is a round trip to the process that
+/// also serves the clients.
 const ASK_MAX: usize = 16;
 
 /// Where the collectors and the events thread look, so tests can point them
@@ -175,7 +176,7 @@ impl<T> Source<T> {
     }
 }
 
-/// How long the interface list stands without a notification; the transmit
+/// How long the interface list stands without a notification: the transmit
 /// power, which nothing announces, is at most this old.
 const IFACES_FOR: Duration = Duration::from_secs(60);
 /// How long a radio's channels and regulatory rules are taken as read: a
@@ -524,14 +525,15 @@ impl Collector {
 }
 
 /// The authentications and capabilities of `stations` (sorted by MAC, each
-/// once), in their order: what `known` holds of each association, after
-/// asking hostapd (`ask`: a BSS's index and a MAC, its answer to `STA`)
-/// about the stations it holds nothing of, has not authorized yet, or that
-/// associated again, and those whose BSS changed width: at most [`ASK_MAX`]
-/// of them, from `*from` on among them (moved on past those asked, so stations
-/// that stay unauthorized hold up no other), none more once hostapd has not
-/// answered in time. A station's capabilities are read for the band and width
-/// of its BSS (`channel`). `known` keeps only the stations present.
+/// once), in their order, as `known` holds them.
+///
+/// hostapd is asked (`ask`: a BSS's index and a MAC, its answer to `STA`) about
+/// a station `known` holds nothing of, one it has not authorized yet, one that
+/// associated again and one whose BSS changed width (`channel`: the band and
+/// width of a BSS). It is asked about [`ASK_MAX`] of them at most, and about
+/// none more once it has not answered in time. They take turns: `*from` moves
+/// on past those asked, so that some that stay unauthorized hold up no other.
+/// `known` keeps only the stations present.
 fn authentications(
     known: &mut HashMap<[u8; 6], Known>,
     stations: &[Station],

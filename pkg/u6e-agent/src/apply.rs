@@ -1,30 +1,36 @@
-//! A new Wi-Fi configuration the controller signed and sent
-//! (`ApplyConfig`), applied the least disruptive way each radio
-//! allows. It is the only way the radios' configuration changes, so the hash
-//! the snapshots carry always says what runs.
+//! A new Wi-Fi configuration the controller signed and sent (`ApplyConfig`),
+//! applied the least disruptive way each radio allows. It is the only way the
+//! radios' configuration changes, so the hash the snapshots carry always says
+//! what runs.
 //!
-//! Nothing is installed before the whole request passes: its signature by
-//! the configuration key the image pins, for this AP, with a sequence number past the last one
-//! applied and the image's build time and within its validity by a
-//! synchronized clock (no replay, not even after a reboot), its SHA-256, each
-//! radio's file, and any new channel or power one the radio may take now
-//! (nl80211's channels and rules). The installed configuration is the root
-//! helper's alone (it holds
-//! the secrets), so the helper says how each radio takes the new one
-//! (`wificonf::class`): nothing; BSS settings hostapd rereads at each use,
-//! which the agent `SET`s on their BSS before rebuilding its beacons; the
-//! channel or width, a channel switch announcement; the power alone, which
-//! the helper sets; anything else, and a move onto a DFS channel that needs
-//! a radar check (CAC) first, which hostapd runs as it starts, a restart of
-//! u6e-wifi by the helper, after every client that can be is asked to move to
-//! another AP.
-//! hostapd's own reloads would not do: RELOAD re-reads no file and
+//! Nothing is installed before the whole request passes: its signature by the
+//! configuration key the image pins, for this AP; its sequence number, past the
+//! last one applied and the image's build time; its validity, by a synchronized
+//! clock (no replay, not even after a reboot); its SHA-256; each radio's file;
+//! and any new channel or power, which must be one the radio may take now
+//! (nl80211's channels and rules).
+//!
+//! The installed configuration is the root helper's alone (it holds the
+//! secrets), so the helper says how each radio takes the new one
+//! (`wificonf::class`):
+//!
+//! - not at all;
+//! - BSS settings hostapd rereads at each use, which the agent `SET`s on their
+//!   BSS before rebuilding its radio's beacons;
+//! - the channel or width alone, a channel switch announcement;
+//! - the power alone, which the helper sets;
+//! - anything else, and a move onto a DFS channel that needs a radar check
+//!   (CAC) first, which hostapd runs as it starts: a restart of u6e-wifi by
+//!   the helper, after every client that can be is asked to move to another
+//!   AP.
+//!
+//! A step that fails is undone and the helper puts the previous configuration
+//! back. hostapd's own reloads would not do: RELOAD re-reads no file and
 //! deauthenticates every station of the radio; RELOAD_CONFIG re-reads it but
 //! deauthenticates the stations of every BSS without an unchanged
 //! `config_id`, keeps the old channel, and re-keys every BSS's group without
 //! telling its stations, which breaks beacon protection (hostapd.c
-//! `hostapd_reload_config`, wpa_auth.c `wpa_reconfig`). A step that fails is
-//! undone and the helper puts the previous configuration back.
+//! `hostapd_reload_config`, wpa_auth.c `wpa_reconfig`).
 //!
 //! The configuration passes through the agent in memory only: it goes to the
 //! helper's socket, nowhere else, is never shown (`RadioConfig`'s `Debug`
@@ -53,15 +59,19 @@ use crate::regdomain::{self, RadioState, Switch};
 use crate::steer;
 use crate::wificonf::{self, Class, Conf, Set};
 
-/// Beacons a channel switch is announced in before it happens.
+/// Beacons a channel switch is announced in before it happens: a client that
+/// sleeps through some still hears one.
 pub const CS_COUNT: u32 = 5;
 /// How long a switch may take: [`CS_COUNT`] beacons and some.
 const SWITCH_WAIT: Duration = Duration::from_secs(2);
 /// How often a switch is looked for: a beacon interval, as each look dumps
 /// the radio's interfaces and channels.
 const SWITCH_POLL: Duration = Duration::from_millis(100);
-/// Time the steered clients get to move before u6e-wifi restarts.
+/// Time the steered clients get to move before u6e-wifi restarts: a scan of
+/// the candidate's channel and a reassociation.
 const STEER_GRACE: Duration = Duration::from_secs(3);
+/// The most an answer says: a line per radio of what failed and what undoing
+/// it came to, which the controller keeps in its log of deployments.
 const DETAIL_MAX: usize = 1000;
 
 /// What reads a radio's channels, capabilities and rules.

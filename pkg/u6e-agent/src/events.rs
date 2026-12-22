@@ -24,7 +24,7 @@ use crate::hostapd;
 use crate::kmsg::{self, Kmsg};
 
 /// How often the set of hostapd sockets and the kernel log are looked at when
-/// nothing arrives.
+/// nothing arrives: how late a new BSS's first events may be.
 const RESCAN: Duration = Duration::from_secs(1);
 /// How long hostapd has to confirm an ATTACH. A BSS that does not is tried
 /// again after a wait that doubles up to `RETRY_MAX`, so a hung hostapd's
@@ -32,7 +32,8 @@ const RESCAN: Duration = Duration::from_secs(1);
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(1);
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
-/// How often each attached socket is checked for a hostapd that went away.
+/// How often each attached socket is checked for a hostapd that went away:
+/// each check is a request it answers.
 const PROBE_EVERY: Duration = Duration::from_secs(2);
 
 /// Something that happened, and the name of the BSS it happened on, if on one.

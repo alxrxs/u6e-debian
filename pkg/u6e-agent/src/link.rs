@@ -798,7 +798,13 @@ fn consume(buf: &mut Vec<u8>, used: usize) {
 /// What this AP tells the controller about itself: its host name and kernel,
 /// this agent's version, and the image identity `/etc/u6e-image` records.
 pub fn local_hello() -> Hello {
-    let read = |p| fs::read_to_string(p).unwrap_or_default().trim().to_owned();
+    let read = |p| {
+        let text = fs::read_to_string(p).unwrap_or_else(|e| {
+            eprintln!("u6e-agent: {p}: {e}");
+            String::new()
+        });
+        text.trim().to_owned()
+    };
     let image = read("/etc/u6e-image");
     Hello {
         ap: read("/proc/sys/kernel/hostname"),

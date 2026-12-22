@@ -82,8 +82,8 @@ const EID_SSID: u8 = 0;
 const EID_TPC_REPORT: u8 = 35;
 
 /// How long a client's report is waited for: a scan of every channel takes
-/// a laptop 4 s active and 8 s passive; hostapd forgets a link measurement
-/// request after 5 s.
+/// a laptop 4 s active and 8 s passive, and twice that is given; the table it
+/// has at hand; hostapd forgets a link measurement request after 5 s.
 pub fn wait(m: Measure) -> Duration {
     Duration::from_secs(match m {
         Measure::Beacon(BeaconMode::Table) => 3,
@@ -203,12 +203,13 @@ fn subelements(mut b: &[u8]) -> impl Iterator<Item = Result<(u8, &[u8]), ()>> {
 }
 
 /// The BSS a Beacon report element's body (IEEE 802.11-2020, 9.4.2.21.7)
-/// names, and its Last Beacon Report Indication when it has one.
-fn beacon_entry(b: &[u8]) -> Result<(HeardBss, Option<bool>), &'static str> {
-    let (fixed, subs) = b.split_at_checked(FIXED).ok_or("shorter than a report")?;
-    let bssid: [u8; 6] = fixed[15..21].try_into().map_err(|_| "no BSSID")?;
+/// names, and its Last Beacon Report Indication when it has one; `None` for
+/// one cut short or with a group address as its BSSID.
+fn beacon_entry(b: &[u8]) -> Option<(HeardBss, Option<bool>)> {
+    let (fixed, subs) = b.split_at_checked(FIXED)?;
+    let bssid: [u8; 6] = fixed[15..21].try_into().ok()?;
     if bssid[0] & 1 != 0 {
-        return Err("a group address as its BSSID");
+        return None;
     }
     let mut heard = HeardBss {
         bssid,
@@ -220,14 +221,14 @@ fn beacon_entry(b: &[u8]) -> Result<(HeardBss, Option<bool>), &'static str> {
     };
     let mut last = None;
     for s in subelements(subs) {
-        let (id, body) = s.map_err(|()| "a subelement runs past its end")?;
+        let (id, body) = s.ok()?;
         match (id, body) {
             (SUB_FRAME_BODY, _) => heard.ssid = ssid(body),
             (SUB_LAST_INDICATION, &[v]) => last = Some(v == 1),
             _ => {}
         }
     }
-    Ok((heard, last))
+    Some((heard, last))
 }
 
 /// The SSID a reported frame body carries: its fixed fields, then elements
@@ -242,17 +243,16 @@ fn ssid(body: &[u8]) -> Option<String> {
 
 /// A Link Measurement Report's fields after its dialog token (IEEE
 /// 802.11-2020, 9.6.6.5): the TPC Report element, the antennas, RCPI, RSNI.
-fn link_report(b: &[u8]) -> Result<LinkReport, &'static str> {
-    match b {
-        &[EID_TPC_REPORT, 2, power, margin, _rx, _tx, rcpi, rsni, ..] => Ok(LinkReport {
-            tx_power_dbm: power as i8,
-            link_margin_db: margin as i8,
-            rcpi,
-            rsni,
-        }),
-        [EID_TPC_REPORT, 2, ..] => Err("shorter than a report"),
-        _ => Err("no TPC Report element"),
-    }
+fn link_report(b: &[u8]) -> Option<LinkReport> {
+    let &[EID_TPC_REPORT, 2, power, margin, _rx, _tx, rcpi, rsni, ..] = b else {
+        return None;
+    };
+    Some(LinkReport {
+        tx_power_dbm: power as i8,
+        link_margin_db: margin as i8,
+        rcpi,
+        rsni,
+    })
 }
 
 /// One measurement's answer as it comes: what hostapd reports of `mac`'s
@@ -310,13 +310,8 @@ impl Collect {
                 Measure::Beacon(m),
             ) if ours(mac, token) => self.element(m, mode, &body),
             (Some(Heard::Link { mac, token, body }), Measure::Link) if ours(mac, token) => {
-                match link_report(&body) {
-                    Ok(r) => {
-                        self.link = Some(r);
-                        true
-                    }
-                    Err(_) => false,
-                }
+                self.link = link_report(&body);
+                self.link.is_some()
             }
             _ => false,
         }
@@ -337,7 +332,7 @@ impl Collect {
             return true;
         }
         match beacon_entry(body) {
-            Ok((heard, last)) => {
+            Some((heard, last)) => {
                 if r.heard.len() < HEARD_MAX {
                     r.heard.push(heard);
                 } else {
@@ -346,7 +341,7 @@ impl Collect {
                 r.last = last == Some(true);
                 r.last
             }
-            Err(_) => {
+            None => {
                 r.unreadable = r.unreadable.saturating_add(1);
                 false
             }

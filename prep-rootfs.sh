@@ -1278,7 +1278,7 @@ modprobe nf_conntrack
 s net.netfilter.nf_conntrack_tcp_no_window_check=1 net.netfilter.nf_conntrack_max=32768
 modprobe ecm front_end_selection=1
 # For u6e-agent's flows (pkg/u6e-agent/src/ecm.rs): ECM's state dump of
-# connections in brief (4096, patches/qca-nss-ecm/902: 13 lines of the full
+# connections in brief (4096, patches/qca-nss-ecm/902: 14 lines of the full
 # record's 175), and its device, which ECM registers with a dynamic major
 # and no uevent, for the agent's group (each open is a new dump, so the
 # agent opens it itself, rather than being passed it once).
