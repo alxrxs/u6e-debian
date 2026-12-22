@@ -51,10 +51,7 @@ fn main() {
     let dir = Path::new(SOCKET).with_file_name("");
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["serve"] => serve(&dir),
-        ["revert"] => {
-            let _lock = file::lock(&dir.join(LOCK));
-            revert_pending(&mut System::default(), &dir)
-        }
+        ["revert"] => revert(&dir),
         _ => {
             eprintln!("usage: u6e-shaper serve | revert");
             process::exit(2);
@@ -72,6 +69,12 @@ fn serve(dir: &Path) -> io::Result<()> {
     let req: Request = read_frame(&mut conn)?;
     let _lock = file::lock(&dir.join(LOCK))?;
     handle(&mut System::default(), dir, &mut conn, req)
+}
+
+/// Undoes the sync a helper died in, if one did, once no other is at work.
+fn revert(dir: &Path) -> io::Result<()> {
+    let _lock = file::lock(&dir.join(LOCK))?;
+    revert_pending(&mut System::default(), dir)
 }
 
 /// Answers `req` on `conn`, with the helper's lock held.
@@ -130,7 +133,9 @@ fn revert_pending<H: Host>(h: &mut H, dir: &Path) -> io::Result<()> {
     let back = apply::revert(h, &prev);
     store(&dir.join(STATE), &back)?;
     remove(&dir.join("pending"))?;
-    eprintln!("u6e-shaper: the shaping before the last sync is back");
+    let held = |s: &State| s.outcomes.iter().filter(|o| o.ok).count();
+    let (now, before) = (held(&back), held(&prev));
+    eprintln!("u6e-shaper: the last sync is undone: {now} of the {before} limits before it hold");
     Ok(())
 }
 
@@ -252,6 +257,13 @@ mod tests {
         h.log.clear();
         revert_pending(&mut h, d.path()).unwrap();
         assert!(h.log.is_empty());
+    }
+
+    #[test]
+    fn nothing_is_undone_without_the_lock() {
+        let d = TestDir::new();
+        assert!(revert(d.path()).is_ok());
+        assert!(revert(&d.path().join("gone")).is_err());
     }
 
     #[test]
