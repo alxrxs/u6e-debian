@@ -7,19 +7,15 @@
 //! on 2.4 GHz a microwave oven runs for half of every minute, its hump swept
 //! to and fro by the magnetron, and Bluetooth hops leave narrow blips.
 
+use u6e_proto::channel;
 use u6e_proto::msg::{Band, Radio, SpectrumFrame};
 
 /// The centre of the channel `r` is on, which its width bonds the primary
 /// channel into, in MHz.
 pub fn center_mhz(r: &Radio) -> u16 {
-    let k = (r.width_mhz / 20).max(1);
-    let (base, first) = match r.band {
-        Band::B24 => return 2407 + 5 * r.channel,
-        Band::B5 => (5000, if r.channel >= 149 { 149 } else { 36 }),
-        Band::B6 => (5950, 1),
-    };
-    let start = first + (r.channel - first) / (4 * k) * 4 * k;
-    base + 5 * (start + 2 * (k - 1))
+    let c =
+        channel::block(r.band, r.channel, r.width_mhz).map_or(r.channel, |b| channel::centre(&b));
+    channel::mhz(r.band, c) as u16
 }
 
 /// One frame of radio `r`, named `radio`, at `t` seconds into the replay;
@@ -50,11 +46,7 @@ pub fn frame(
     // Wi-Fi: a burst on the primary 20 MHz (beacons, acknowledgements) or
     // across the whole channel (data), its OFDM plateau falling off at the
     // edges of its occupied 18 MHz.
-    let primary = match r.band {
-        Band::B24 => 2407.0 + 5.0 * f64::from(r.channel),
-        Band::B5 => 5000.0 + 5.0 * f64::from(r.channel),
-        Band::B6 => 5950.0 + 5.0 * f64::from(r.channel),
-    };
+    let primary = f64::from(channel::mhz(r.band, r.channel));
     let burst = |mid: f64, span: f64, level: f64| {
         move |f: f64| {
             let out = ((f - mid).abs() - span / 2.0).max(0.0);

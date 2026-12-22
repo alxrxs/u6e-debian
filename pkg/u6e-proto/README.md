@@ -114,6 +114,7 @@ The spectrum helper speaks a line-based request and answers with `AgentMsg` fram
 
 | Module | What it holds |
 |---|---|
+| `channel` | The 20 MHz channels of the three bands, their frequencies, and the 40, 80 and 160 MHz blocks they make |
 | `local` | The socket or connection systemd passes a helper, the agent's group and the check that a peer is in it, the signals that end a process gracefully, the wait on descriptors, the CPU time used |
 | `log` | The log lines of a failure that goes on: one, and another only when it changes or comes back |
 | `bpf` | The classic BPF opcodes the helpers use, an assembler that resolves labels into forward jumps, and an interpreter of that subset for their tests |

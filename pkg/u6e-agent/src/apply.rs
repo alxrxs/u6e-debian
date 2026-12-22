@@ -717,7 +717,7 @@ mod tests {
                     caps: BandCaps {
                         channels: (1..=13)
                             .map(|ch| Channel {
-                                freq_mhz: regdomain::freq(Band::B24, ch).unwrap(),
+                                freq_mhz: u6e_proto::channel::mhz(Band::B24, ch),
                                 max_power_mbm: 2000,
                                 ..Channel::default()
                             })
@@ -1415,7 +1415,7 @@ mod tests {
         );
         assert_eq!(
             radios.switch(Band::B5, to(36, 80, 50)),
-            Err("wlan5: channel 50 is no 80 MHz block's centre".into())
+            Err("wlan5: channel 50 is not the centre of channel 36's 80 MHz block".into())
         );
         assert_eq!(r.requests().len(), 1);
         assert_eq!(r.installed(), before);

@@ -8,6 +8,7 @@
 //! which `GET_REG` of its wiphy returns, else the kernel's), as the driver
 //! holds it.
 
+use u6e_proto::channel;
 use u6e_proto::msg::{Band, PowerLimit};
 
 /// The kernel's `NL80211_RRF_AUTO_BW`: the rule's width may be exceeded by
@@ -133,69 +134,34 @@ pub fn channel_of(freq_mhz: u32) -> u16 {
     (f.saturating_sub(base) / 5) as u16
 }
 
-/// The centre frequency of channel `ch` of `band`; `None` for no channel.
-pub fn freq(band: Band, ch: u16) -> Option<u32> {
-    let ch = u32::from(ch);
-    match band {
-        Band::B24 if ch == 14 => Some(2484),
-        Band::B24 => (1..=13).contains(&ch).then(|| 2407 + 5 * ch),
-        Band::B5 => (32..=177).contains(&ch).then(|| 5000 + 5 * ch),
-        Band::B6 if ch == 2 => Some(5935),
-        Band::B6 => (1..=233).contains(&ch).then(|| 5950 + 5 * ch),
-    }
-}
-
-/// The 5 GHz blocks of each width, by their centre channel.
-const CENTERS_5: [(u16, &[u16]); 3] = [
-    (
-        40,
-        &[
-            38, 46, 54, 62, 102, 110, 118, 126, 134, 142, 151, 159, 167, 175,
-        ],
-    ),
-    (80, &[42, 58, 106, 122, 138, 155, 171]),
-    (160, &[50, 114, 163]),
-];
-
-/// Whether `center` is the centre of a block of `width` in `band`.
-fn block_center(band: Band, width: u16, center: u16, primary: u16) -> bool {
-    match (band, width) {
-        (_, 20) => center == primary,
-        (Band::B24, 40) => center + 2 == primary || primary + 2 == center,
-        (Band::B5, _) => CENTERS_5
-            .iter()
-            .any(|(w, cs)| *w == width && cs.contains(&center)),
-        // 802.11ax-2021 27.3.23.2: the 6 GHz blocks are aligned from channel 1.
-        (Band::B6, 40) => center % 8 == 3,
-        (Band::B6, 80) => center % 16 == 7,
-        (Band::B6, 160) => center % 32 == 15,
-        _ => false,
-    }
-}
-
 /// Checks that `t` is somewhere the radio may switch to, and returns the
 /// switch; the error says why not.
 pub fn check_switch(band: Band, r: &RadioState, t: Target) -> Result<Switch, String> {
     let ch = t.channel;
     let w = t.width_mhz;
-    if ![20, 40, 80, 160].contains(&w) {
+    if !channel::WIDTHS.contains(&w) {
         return Err(format!("no {w} MHz channels"));
     }
     if w > r.caps.max_width_mhz {
         let max = r.caps.max_width_mhz;
         return Err(format!("the radio supports up to {max} MHz"));
     }
-    let freq_mhz = freq(band, ch).ok_or(format!("no channel {ch} in the band"))?;
-    let center_mhz = freq(band, t.center_channel)
-        .filter(|_| block_center(band, w, t.center_channel, ch))
-        .ok_or(format!(
-            "channel {} is no {w} MHz block's centre",
-            t.center_channel
-        ))?;
-    let half = u32::from(w) / 2;
-    if freq_mhz.abs_diff(center_mhz) >= half.max(10) && w > 20 {
-        return Err(format!("channel {ch} is outside that block"));
+    if !channel::exists(band, ch) {
+        return Err(format!("no channel {ch} in the band"));
     }
+    let c = t.center_channel;
+    let centred = match (band, w) {
+        // Every other channel overlaps there: the pair goes either way.
+        (Band::B24, 40) => c.abs_diff(ch) == 2,
+        _ => channel::block(band, ch, w).is_some_and(|b| channel::centre(&b) == c),
+    };
+    if !centred {
+        return Err(format!(
+            "channel {c} is not the centre of channel {ch}'s {w} MHz block"
+        ));
+    }
+    let (freq_mhz, center_mhz) = (channel::mhz(band, ch), channel::mhz(band, c));
+    let half = u32::from(w) / 2;
     let first = center_mhz - half + 10;
     let subs: Vec<u32> = (0..u32::from(w) / 20).map(|i| first + 20 * i).collect();
     let mut cac = false;
@@ -346,7 +312,7 @@ pub mod tests {
             .chain((100..=144).step_by(4))
             .chain((149..=165).step_by(4))
         {
-            let f = freq(Band::B5, ch).unwrap();
+            let f = channel::mhz(Band::B5, ch);
             channels.push(Channel {
                 freq_mhz: f,
                 radar: (52..=144).contains(&ch),
@@ -387,7 +353,7 @@ pub mod tests {
         let channels = (1..=93)
             .step_by(4)
             .map(|ch| Channel {
-                freq_mhz: freq(Band::B6, ch).unwrap(),
+                freq_mhz: channel::mhz(Band::B6, ch),
                 max_power_mbm: 2400,
                 ..Channel::default()
             })
@@ -419,7 +385,7 @@ pub mod tests {
     }
 
     #[test]
-    fn channels_and_frequencies_agree() {
+    fn a_frequency_is_a_channel_of_a_band() {
         for (band, ch, f) in [
             (Band::B24, 1, 2412),
             (Band::B24, 13, 2472),
@@ -431,13 +397,10 @@ pub mod tests {
             (Band::B6, 85, 6375),
             (Band::B6, 233, 7115),
         ] {
-            assert_eq!(freq(band, ch), Some(f));
             assert_eq!((band_of(f), channel_of(f)), (band, ch));
         }
         // 6 GHz channel 2 sits below channel 1, and 5925 MHz is 6 GHz.
         assert_eq!(band_of(5925), Band::B6);
-        assert_eq!(freq(Band::B24, 15), None);
-        assert_eq!(freq(Band::B6, 234), None);
     }
 
     #[test]
@@ -492,9 +455,12 @@ pub mod tests {
         assert_eq!(s(target(149, 160, 163)), "channel 149 allows no 160 MHz");
         assert_eq!(
             s(target(36, 80, 46)),
-            "channel 46 is no 80 MHz block's centre"
+            "channel 46 is not the centre of channel 36's 80 MHz block"
         );
-        assert_eq!(s(target(36, 80, 58)), "channel 36 is outside that block");
+        assert_eq!(
+            s(target(36, 80, 58)),
+            "channel 58 is not the centre of channel 36's 80 MHz block"
+        );
         assert_eq!(s(target(36, 320, 50)), "no 320 MHz channels");
         assert_eq!(s(target(169, 20, 169)), "channel 169 is not enabled");
         assert_eq!(s(target(250, 20, 250)), "no channel 250 in the band");
