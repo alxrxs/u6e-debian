@@ -15,13 +15,13 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use u6e_proto::file;
-use u6e_proto::frame::{read_frame, write_frame};
+use u6e_proto::frame::write_frame;
 use u6e_proto::guard::{Reply, Request};
+use u6e_proto::local;
 use u6e_proto::log::Failures;
 use u6e_proto::msg::{AgentMsg, Binding, Guard, GuardConfig, Services};
 
@@ -93,11 +93,7 @@ impl Guards {
     }
 
     fn ask(&self, req: &Request) -> io::Result<Reply> {
-        let mut sock = UnixStream::connect(&self.socket)?;
-        sock.set_read_timeout(Some(WAIT))?;
-        sock.set_write_timeout(Some(WAIT))?;
-        write_frame(&mut sock, req)?;
-        read_frame(&mut sock)
+        local::ask(&self.socket, WAIT, req).map(|(_, reply)| reply)
     }
 
     /// Hands the guards `req`, which they answer with `Done`.
@@ -217,7 +213,7 @@ pub mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    use u6e_proto::frame::decode_frame;
+    use u6e_proto::frame::{decode_frame, read_frame};
     use u6e_proto::msg::{Event, EventKind, Violation};
 
     use u6e_proto::testing::TestDir;

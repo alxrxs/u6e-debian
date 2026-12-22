@@ -19,8 +19,11 @@ use std::time::{Duration, Instant};
 
 use u6e_proto::capture::SOCKET;
 use u6e_proto::frame::{decode_frame, write_frame};
+use u6e_proto::local::connect;
 use u6e_proto::msg::{AgentMsg, CHUNK_MAX, CaptureRequest, CaptureState};
 
+/// How long the helper may take to accept a capture: systemd starts it.
+const WAIT: Duration = Duration::from_secs(2);
 /// The chunks the controller may leave unacknowledged.
 pub const CREDIT: usize = 4;
 /// Beyond the capture's own time: the helper's end and its last frames.
@@ -81,7 +84,7 @@ impl Captures {
             return Some(ended(req.id, "refused: a capture runs on this AP"));
         }
         let ask = || {
-            let mut sock = UnixStream::connect(&self.socket)?;
+            let mut sock = connect(&self.socket, WAIT)?;
             write_frame(&mut sock, &req)?;
             sock.set_nonblocking(true)?;
             Ok::<_, std::io::Error>(sock)

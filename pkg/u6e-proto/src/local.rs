@@ -1,12 +1,20 @@
 //! What the agent and the AP's root helpers share of the system calls they
-//! make: the socket or connection systemd passes a helper, the agent's group
-//! and the checks of who a client is, the signals that end a process
+//! make: the agent's connection to a helper and its request there, the socket
+//! or connection systemd passes a helper, the agent's group and the checks of
+//! who a client is, the signals that end a process
 //! gracefully, the wait on descriptors, and the CPU time used.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::time::Duration;
 use std::{env, fs, io, mem, process, ptr};
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::frame::{read_frame, write_secret_frame};
 
 /// The agent's group, whose members alone the helpers serve; hostapd's
 /// control sockets are its too.
@@ -14,6 +22,54 @@ pub const AGENT_GROUP: &str = "u6e-agent";
 /// The groups of a peer looked at: an AP's image gives no user more than a
 /// few. A peer of more is no member.
 const GROUPS_MAX: usize = 64;
+
+/// Connects to the helper listening at `path`. The connection may take `wait`,
+/// and so may each read and write after: one that accepts nothing keeps a
+/// caller waiting for room in its queue, for good without a bound.
+pub fn connect(path: &Path, wait: Duration) -> io::Result<UnixStream> {
+    let path = path.as_os_str().as_bytes();
+    // SAFETY: a zeroed sockaddr_un is a valid one, filled in below.
+    let mut addr: libc::sockaddr_un = unsafe { mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    // Its last byte stays zero.
+    if path.len() >= addr.sun_path.len() {
+        return Err(io::ErrorKind::InvalidFilename.into());
+    }
+    for (to, &b) in addr.sun_path.iter_mut().zip(path) {
+        *to = b as libc::c_char;
+    }
+    let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    // SAFETY: plain socket creation; the descriptor is owned at once.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, kind, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a fresh descriptor nothing else owns.
+    let sock = unsafe { UnixStream::from_raw_fd(fd) };
+    sock.set_read_timeout(Some(wait))?;
+    // The connection's bound too (SO_SNDTIMEO).
+    sock.set_write_timeout(Some(wait))?;
+    let len = mem::size_of_val(&addr) as libc::socklen_t;
+    // SAFETY: `addr` is a valid sockaddr_un of the size passed.
+    if unsafe { libc::connect(fd, (&raw const addr).cast(), len) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(sock)
+}
+
+/// Asks the helper at `path` for `req`, within `wait` each way: its answer, and
+/// the connection, for one that goes on. The request's bytes are wiped, as it
+/// may hold secrets.
+pub fn ask<T: DeserializeOwned>(
+    path: &Path,
+    wait: Duration,
+    req: &impl Serialize,
+) -> io::Result<(UnixStream, T)> {
+    let mut sock = connect(path, wait)?;
+    write_secret_frame(&mut sock, req)?;
+    let answer = read_frame(&mut sock)?;
+    Ok((sock, answer))
+}
 
 /// The one socket systemd passes (`LISTEN_FDS`, from fd 3).
 pub fn listener() -> io::Result<UnixListener> {
@@ -172,7 +228,9 @@ pub fn cpu() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestDir;
     use std::io::Write;
+    use std::thread;
     use std::time::Instant;
 
     #[test]
@@ -198,6 +256,54 @@ mod tests {
         // SAFETY: getuid cannot fail.
         assert_eq!(peer_uid(&a), Some(unsafe { libc::getuid() }));
     }
+
+    #[test]
+    fn a_helper_is_asked_on_a_connection_of_its_own() {
+        let dir = TestDir::new();
+        let path = dir.path().join("sock");
+        let l = UnixListener::bind(&path).unwrap();
+        let helper = thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let n: u32 = read_frame(&mut c).unwrap();
+            write_secret_frame(&mut c, &(n + 1)).unwrap();
+        });
+        let wait = Duration::from_secs(5);
+        let (_, answer) = ask::<u32>(&path, wait, &41u32).unwrap();
+        assert_eq!(answer, 42);
+        helper.join().unwrap();
+        // The listener is gone; then its socket.
+        let e = connect(&path, wait).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
+        fs::remove_file(&path).unwrap();
+        let e = connect(&path, wait).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        let long = dir.path().join("x".repeat(108));
+        assert!(connect(&long, wait).is_err());
+    }
+
+    /// A helper that hangs accepts nothing: once its queue is full, a
+    /// connection waits no longer than it may.
+    #[test]
+    fn a_helper_that_accepts_nothing_holds_no_caller() {
+        let dir = TestDir::new();
+        let path = dir.path().join("sock");
+        let l = UnixListener::bind(&path).unwrap();
+        // SAFETY: listen on a socket this test owns shortens its queue.
+        assert_eq!(unsafe { libc::listen(l.as_raw_fd(), 1) }, 0);
+        let wait = Duration::from_millis(100);
+        let start = Instant::now();
+        let mut held = Vec::new();
+        let e = loop {
+            match connect(&path, wait) {
+                Ok(c) => held.push(c),
+                Err(e) => break e,
+            }
+            assert!(held.len() < 10, "its queue never filled");
+        };
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
     #[test]
     fn a_wait_ends_when_a_descriptor_is_ready_or_its_time_is_up() {
         let (a, mut b) = UnixStream::pair().unwrap();

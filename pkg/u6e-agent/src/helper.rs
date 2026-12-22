@@ -26,7 +26,6 @@ use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
@@ -34,7 +33,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use u6e_proto::config::{self, config_sha256};
-use u6e_proto::frame::{read_frame, write_frame, write_secret_frame};
+use u6e_proto::frame::{read_frame, write_frame};
+use u6e_proto::local;
 use u6e_proto::msg::{Band, RadioConfig, SignedConfig};
 
 use crate::hostapd::{self, Hostapd};
@@ -99,13 +99,7 @@ impl Client {
 
     /// The helper's answer; its refusal or failure is the error.
     pub fn ask(&self, req: &Request) -> Result<Reply, String> {
-        let talk = || {
-            let mut s = UnixStream::connect(&self.socket)?;
-            s.set_read_timeout(Some(self.wait))?;
-            write_secret_frame(&mut s, req)?;
-            read_frame::<_, Reply>(&mut s)
-        };
-        match talk() {
+        match local::ask(&self.socket, self.wait, req).map(|(_, reply)| reply) {
             Ok(Reply::Failed(why)) => Err(why),
             Ok(r) => Ok(r),
             Err(e) => Err(format!("the config helper: {e}")),
@@ -419,11 +413,12 @@ pub mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixListener;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+    use u6e_proto::frame::write_secret_frame;
 
     use crate::hostapd::tests::fake;
     use crate::wificonf::tests::{WLAN5, edit, fixture};

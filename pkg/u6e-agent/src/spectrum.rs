@@ -17,13 +17,18 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use u6e_proto::frame::{decode_frame, write_frame};
+use u6e_proto::local::connect;
 use u6e_proto::msg::{AgentMsg, SPECTRUM_FRAME_MAX, radio};
 
 /// The helper's socket.
 pub const SOCKET: &str = "/run/u6e-spectral/sock";
 /// A scan's longest run; the controller may start another.
 pub const LIMIT: Duration = Duration::from_secs(600);
+/// How long the helper may take to accept a scan: systemd starts it.
+const WAIT: Duration = Duration::from_secs(2);
+/// The helper sends at most eight.
 pub const FRAMES_PER_S: u32 = 10;
+/// Several of the largest frames.
 const INBUF_MAX: usize = 4 << 10;
 /// Reads of one connection per call: a helper that sends without pause
 /// cannot hold the link.
@@ -81,7 +86,7 @@ impl Spectrum {
             return Some(state(radio, true, "running"));
         }
         let ask = || {
-            let mut sock = UnixStream::connect(&self.socket)?;
+            let mut sock = connect(&self.socket, WAIT)?;
             sock.write_all(format!("start {radio}\n").as_bytes())?;
             sock.set_nonblocking(true)?;
             Ok::<_, std::io::Error>(sock)

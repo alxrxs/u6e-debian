@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use u6e_proto::frame::{read_frame, write_frame};
+use u6e_proto::local;
 use u6e_proto::log::Failures;
 use u6e_proto::msg::{
     AgentMsg, CommandResult, Limit, LimitState, LimitStatus, LimitTarget, Rate, Snapshot,
@@ -305,12 +306,7 @@ impl Limits {
     }
 
     fn ask(&self, req: &Request) -> io::Result<(UnixStream, Reply)> {
-        let mut sock = UnixStream::connect(&self.socket)?;
-        sock.set_read_timeout(Some(WAIT))?;
-        sock.set_write_timeout(Some(WAIT))?;
-        write_frame(&mut sock, req)?;
-        let reply = read_frame(&mut sock)?;
-        Ok((sock, reply))
+        local::ask(&self.socket, WAIT, req)
     }
 
     fn sync(&mut self, snap: &Snapshot, away: bool) {
