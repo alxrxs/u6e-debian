@@ -537,7 +537,7 @@ The planner reads a YAML site file in a git repository (`remote`, `branch`, `fil
 
 - every access point's radios under `u6e.aps.<ap>.radios.<band>` as hostapd keys (an access point without its own takes the fleet's, `u6e.wifi.radios.<band>`);
 - their power in dBm under `u6e.aps.<ap>.txpower.<band>`, else `u6e.wifi.txpower.<band>`;
-- the country under `u6e.wifi.country`. Bands are keyed `"24"`, `"5"` and `"6"`.
+- the country under `u6e.wifi.country`. Bands are keyed `"24"`, `"5"` and `"6"`; a file with another key there, or without `u6e.aps`, is refused, as is one that states a setting on that path in YAML the controller does not read (an anchor, a merged mapping, a value on several lines).
 
 A comment holding `planner: fixed` keeps a setting from the planner: on an access point's line all its radios, on a radio's line that radio, on a `channel` line its channel and width, and on a `txpower` line the power of the bands it holds. A radio with `no_pri_sec_switch: 1` keeps its primary channel.
 

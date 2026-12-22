@@ -97,12 +97,36 @@ fn number<T: std::str::FromStr>(doc: &Doc, path: &[&str]) -> Result<Option<T>, E
     }
 }
 
+/// Checks that the mapping at `path`, when there is one, is by band.
+fn by_band(doc: &Doc, path: &[&str]) -> Result<(), Error> {
+    let keys = doc.entries(path)?.unwrap_or_default();
+    match keys
+        .iter()
+        .find(|(k, _)| channels::from_site_key(k).is_none())
+    {
+        Some((k, _)) => Err(Error(format!(
+            "{}.{k} is no band (\"24\", \"5\" or \"6\")",
+            path.join(".")
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Reads the site file.
 pub fn read(text: &str) -> Result<Site, Error> {
     let doc = Doc::parse(text)?;
     let country = doc.get(&[ROOT, "wifi", "country"])?;
+    let Some(listed) = doc.entries(&[ROOT, "aps"])? else {
+        return Err(Error(format!("there is no {ROOT}.aps in it")));
+    };
+    for what in ["radios", "txpower"] {
+        by_band(&doc, &[ROOT, "wifi", what])?;
+        for (ap, _) in &listed {
+            by_band(&doc, &[ROOT, "aps", ap, what])?;
+        }
+    }
     let mut aps = BTreeMap::new();
-    for (ap, _) in doc.entries(&[ROOT, "aps"])? {
+    for (ap, _) in listed {
         let ap_pinned = pinned(&doc, &[ROOT, "aps", &ap])?;
         let mut radios = Vec::new();
         for band in BANDS {
@@ -184,7 +208,8 @@ pub fn edit(text: &str, changes: &[Change]) -> Result<String, Error> {
         if (c.from.channel, c.from.width) != (c.to.channel, c.to.width) {
             if now.inherited {
                 // The AP gets its own copy of the fleet's radio first.
-                for (k, raw) in doc.entries(&[ROOT, "wifi", "radios", key])? {
+                let fleet = doc.entries(&[ROOT, "wifi", "radios", key])?;
+                for (k, raw) in fleet.unwrap_or_default() {
                     doc.set(&at(&own, &k), &raw)?;
                 }
             }
@@ -364,14 +389,80 @@ mod tests {
 
     #[test]
     fn a_file_changed_since_the_plan_is_refused() {
-        let stale = change("ap1", Band::B5, (40, 80, 23), (44, 40, 23));
-        assert!(
-            edit(SITE, &[stale])
-                .unwrap_err()
-                .0
-                .contains("no longer as planned")
+        let refused = |c: Change| edit(SITE, &[c]).unwrap_err().0;
+        let stale = refused(change("ap1", Band::B5, (40, 80, 23), (44, 40, 23)));
+        assert!(stale.contains("no longer as planned"), "{stale}");
+        let none = refused(change("ap9", Band::B5, (36, 80, 23), (44, 40, 23)));
+        assert_eq!(none, "ap9 has no 5 radio in the site file");
+    }
+
+    /// `SITE` with `from`, which is in it, made `to`.
+    fn site_with(from: &str, to: &str) -> String {
+        assert!(SITE.contains(from), "{from:?}");
+        SITE.replacen(from, to, 1)
+    }
+
+    /// The comment keeps what the line it is on states, on each line that
+    /// may hold one.
+    #[test]
+    fn a_pin_keeps_what_its_line_states() {
+        let pins = |text: &str, ap: &str| {
+            let site = read(text).unwrap();
+            let of = site.aps[ap].iter().map(|r| r.pins);
+            <[Pins; 3]>::try_from(of.collect::<Vec<_>>()).unwrap()
+        };
+        let none = Pins::default();
+        let (radio, power) = (
+            Pins {
+                radio: true,
+                ..none
+            },
+            Pins {
+                power: true,
+                ..none
+            },
         );
-        let none = change("ap9", Band::B5, (36, 80, 23), (44, 40, 23));
-        assert!(edit(SITE, &[none]).is_err());
+        assert_eq!(pins(SITE, "ap1"), [none; 3]);
+        let ap = site_with("    ap1:\n", "    ap1:  # planner: fixed\n");
+        assert_eq!(pins(&ap, "ap1"), [radio; 3]);
+        let own = site_with(
+            "        \"5\":\n",
+            "        \"5\":  # planner: fixed (a mast)\n",
+        );
+        assert_eq!(pins(&own, "ap1"), [none, radio, none]);
+        // The fleet's one-line power holds every band's; an AP's own line is
+        // its own.
+        let fleet = site_with("\"6\": 18}", "\"6\": 18}  # planner: fixed");
+        assert_eq!(pins(&fleet, "ap1"), [power; 3]);
+        let own = site_with(
+            "      radios:\n",
+            "      txpower:\n        \"6\": 20  # planner: fixed\n      radios:\n",
+        );
+        assert_eq!(pins(&own, "ap1"), [none, none, power]);
+    }
+
+    /// A file that lists no APs, or names a band this does not know, is
+    /// refused: a plan of what is left would look whole.
+    #[test]
+    fn a_file_read_in_part_is_refused() {
+        let why = |text: &str| read(text).unwrap_err().0;
+        assert_eq!(why("wifi: {}\n"), "there is no u6e.aps in it");
+        assert!(why("u6e:\n  aps:\n    - ap1\n").contains("aps is not a mapping"));
+        for (from, to, key) in [
+            (
+                "      \"24\": {hw_mode",
+                "      \"2.4\": {hw_mode",
+                "u6e.wifi.radios.2.4",
+            ),
+            ("{\"24\": 20,", "{\"2\": 20,", "u6e.wifi.txpower.2"),
+            (
+                "        \"6\":\n",
+                "        \"6e\":\n",
+                "u6e.aps.ap1.radios.6e",
+            ),
+        ] {
+            let e = why(&site_with(from, to));
+            assert!(e.starts_with(&format!("{key} is no band")), "{e}");
+        }
     }
 }

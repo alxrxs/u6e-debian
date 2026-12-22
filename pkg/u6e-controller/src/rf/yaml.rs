@@ -4,8 +4,9 @@
 //! {"5": 26}`), reads its scalar, and replaces only that value's text or adds
 //! the key, so every other byte of the file stays as it was, comments
 //! included: an edit is a diff of the lines it means to change. It is not a
-//! YAML parser: what it does not understand on the path it is asked for (a
-//! tab, a quote left open, a value spanning lines) is an error, never a guess.
+//! YAML parser: what it does not understand in a mapping on the path it is
+//! asked for (a tab, a merged mapping, an escape, a value on several lines,
+//! an anchor) is an error, never a guess; elsewhere it is left alone.
 
 use std::fmt;
 
@@ -40,10 +41,12 @@ struct Entry {
 }
 
 /// What a line is to the structure: nothing (blank or a comment), a mapping
-/// entry, or other content (a sequence item, a document marker).
+/// entry, a sequence's item, the end of a collection of several lines or a
+/// document marker, or something not understood; these with their indent.
 enum Kind {
     Blank,
     Entry(Entry),
+    Item(usize),
     Other(usize),
 }
 
@@ -89,8 +92,12 @@ fn classify(n: usize, line: &str) -> Result<Kind, Error> {
     if body.trim().is_empty() || body.starts_with('#') {
         return Ok(Kind::Blank);
     }
-    if body.starts_with("- ") || body == "-" || body.starts_with("---") || body == "..." {
-        return Ok(Kind::Other(indent));
+    if body.starts_with("- ")
+        || body.starts_with([']', '}'])
+        || matches!(body, "-" | "...")
+        || body.starts_with("---")
+    {
+        return Ok(Kind::Item(indent));
     }
     let (key, colon) = if body.starts_with(['"', '\'']) {
         let Some(end) = close_quote(body, 0) else {
@@ -99,14 +106,19 @@ fn classify(n: usize, line: &str) -> Result<Kind, Error> {
         if body.as_bytes().get(end + 1) != Some(&b':') {
             return Ok(Kind::Other(indent));
         }
-        (unquote(&body[..=end]), end + 1)
+        let Some(key) = unquote(&body[..=end]) else {
+            return Ok(Kind::Other(indent));
+        };
+        (key, end + 1)
     } else {
         let colon = body
             .match_indices(':')
             .map(|(i, _)| i)
             .find(|&i| matches!(body.as_bytes().get(i + 1), None | Some(b' ')));
+        // `<<` merges another mapping's keys into this one's.
+        let plain = |key: &str| !key.contains(" #") && !key.ends_with(' ') && key != "<<";
         match colon {
-            Some(c) if !body[..c].contains(" #") => (body[..c].to_owned(), c),
+            Some(c) if plain(&body[..c]) => (body[..c].to_owned(), c),
             _ => return Ok(Kind::Other(indent)),
         }
     };
@@ -114,7 +126,12 @@ fn classify(n: usize, line: &str) -> Result<Kind, Error> {
     let comment = comment_start(line, after).or_else(|why| error(n, why))?;
     let end = comment.unwrap_or(line.len());
     let text = &line[after..end];
-    let start = after + (text.len() - text.trim_start().len());
+    let start = if comment.is_some() && text.trim().is_empty() {
+        // No value: one set goes before the space that leads to the comment.
+        after
+    } else {
+        after + (text.len() - text.trim_start().len())
+    };
     let stop = start + line[start..end].trim_end().len();
     Ok(Kind::Entry(Entry {
         indent,
@@ -124,23 +141,30 @@ fn classify(n: usize, line: &str) -> Result<Kind, Error> {
     }))
 }
 
-/// The scalar a YAML spelling means: quotes taken off, escapes undone (the
-/// two the site file can hold, `\"` and `\\`, and `''`).
-pub fn unquote(raw: &str) -> String {
+/// The scalar a YAML spelling means: quotes taken off, escapes undone; none
+/// for an escape other than `\"`, `\\` and `''`, and for what is no scalar of
+/// its own (a block's text, an anchor, an alias, a tag).
+fn unquote(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        let inner = &raw[1..raw.len() - 1];
-        return inner.replace("\\\"", "\"").replace("\\\\", "\\");
+        let mut out = String::new();
+        let mut chars = raw[1..raw.len() - 1].chars();
+        while let Some(c) = chars.next() {
+            out.push(match c {
+                '\\' => chars.next().filter(|c| matches!(c, '"' | '\\'))?,
+                c => c,
+            });
+        }
+        return Some(out);
     }
     if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
-        return raw[1..raw.len() - 1].replace("''", "'");
+        return Some(raw[1..raw.len() - 1].replace("''", "'"));
     }
-    raw.to_owned()
+    (!raw.starts_with(['|', '>', '&', '*', '!'])).then(|| raw.to_owned())
 }
 
-/// A key as YAML must spell it to keep it a string: quoted when it would
-/// otherwise read as a number or holds anything but letters, digits, `_`
-/// and `-`.
+/// A key as the site file spells it: quoted when it is all digits, as the
+/// bands' are, or holds anything but letters, digits, `_` and `-`.
 fn key_text(key: &str) -> String {
     let plain = !key.is_empty()
         && key
@@ -192,7 +216,10 @@ fn flow_items(n: usize, line: &str, at: Span) -> Result<Vec<(String, Span)>, Err
                     };
                     let v = &body[c + 1..];
                     let vs = item_start + c + 1 + (v.len() - v.trim_start().len());
-                    items.push((unquote(&body[..c]), (vs, item_start + body.len())));
+                    let Some(key) = unquote(&body[..c]) else {
+                        return error(n, "a flow mapping's key is not understood");
+                    };
+                    items.push((key, (vs, item_start + body.len())));
                 }
                 start = i + 1;
             }
@@ -247,11 +274,6 @@ impl Doc {
         self.lines.join("\n")
     }
 
-    fn reparse(&mut self) -> Result<(), Error> {
-        *self = Doc::parse(&self.text())?;
-        Ok(())
-    }
-
     fn entry(&self, i: usize) -> &Entry {
         match &self.kinds[i] {
             Kind::Entry(e) => e,
@@ -263,7 +285,7 @@ impl Doc {
         match &self.kinds[i] {
             Kind::Blank => None,
             Kind::Entry(e) => Some(e.indent),
-            Kind::Other(indent) => Some(*indent),
+            Kind::Item(indent) | Kind::Other(indent) => Some(*indent),
         }
     }
 
@@ -288,22 +310,51 @@ impl Doc {
         (i + 1, last, inner)
     }
 
+    /// The entries of the mapping on lines `from..to` whose keys are at
+    /// `indent`, each with its line; an error for a line there that is none.
+    fn mapping(
+        &self,
+        from: usize,
+        to: usize,
+        indent: usize,
+    ) -> Result<Vec<(usize, &Entry)>, Error> {
+        let mut entries = Vec::new();
+        for i in from..to {
+            match &self.kinds[i] {
+                Kind::Entry(e) if e.indent == indent => entries.push((i, e)),
+                Kind::Other(ind) if *ind == indent => return error(i, "not a key: value"),
+                _ => {}
+            }
+        }
+        Ok(entries)
+    }
+
+    /// The lines of the mapping below the entry on line `i` and the indent of
+    /// its keys, none when it has none.
+    fn below(&self, i: usize) -> Result<(usize, usize, Option<usize>), Error> {
+        let block = self.block_of(i);
+        let first = (block.0..block.1).map(|j| &self.kinds[j]);
+        match first.into_iter().find(|k| !matches!(k, Kind::Blank)) {
+            Some(Kind::Item(_) | Kind::Other(_)) => {
+                error(i, format!("{} is not a mapping", self.entry(i).key))
+            }
+            _ => Ok(block),
+        }
+    }
+
     fn find(&self, path: &[&str]) -> Result<Found, Error> {
         let mut from = 0;
         let mut to = self.lines.len();
         let mut indent = (0..to).find_map(|i| self.indent(i)).unwrap_or(0);
         for (depth, key) in path.iter().enumerate() {
-            let hit = (from..to).find(|&i| {
-                matches!(&self.kinds[i], Kind::Entry(e) if e.indent == indent && e.key == *key)
-            });
-            let Some(i) = hit else {
+            let entries = self.mapping(from, to, indent)?;
+            let Some((i, e)) = entries.into_iter().find(|(_, e)| e.key == *key) else {
                 let at = Parent::Block { from, to, indent };
                 return Ok(Found::Missing { at, rest: depth });
             };
             if depth + 1 == path.len() {
                 return Ok(Found::Line(i));
             }
-            let e = self.entry(i);
             if e.value.0 < e.value.1 {
                 // A one-line flow mapping holds the last key of the path.
                 if depth + 2 != path.len() {
@@ -319,13 +370,7 @@ impl Doc {
                     },
                 });
             }
-            let (f, t, inner) = self.block_of(i);
-            if let Some(Kind::Other(_)) = (f..t)
-                .map(|j| &self.kinds[j])
-                .find(|k| !matches!(k, Kind::Blank))
-            {
-                return error(i, format!("{key} is not a mapping"));
-            }
+            let (f, t, inner) = self.below(i)?;
             (from, to) = (f, t);
             indent = inner.unwrap_or(e.indent + 2);
         }
@@ -337,14 +382,30 @@ impl Doc {
 
     /// The scalar at `path`, unquoted; `None` when the key is not there.
     pub fn get(&self, path: &[&str]) -> Result<Option<String>, Error> {
-        Ok(match self.find(path)? {
-            Found::Line(i) => {
-                let (s, e) = self.entry(i).value;
-                (s < e).then(|| unquote(&self.lines[i][s..e]))
-            }
-            Found::Flow(i, (s, e)) => Some(unquote(&self.lines[i][s..e])),
-            Found::Missing { .. } => None,
-        })
+        let (i, (s, e)) = match self.find(path)? {
+            Found::Line(i) => (i, self.entry(i).value),
+            Found::Flow(i, value) => (i, value),
+            Found::Missing { .. } => return Ok(None),
+        };
+        if s == e {
+            return Ok(None);
+        }
+        self.whole(i)?;
+        match unquote(&self.lines[i][s..e]) {
+            Some(v) => Ok(Some(v)),
+            None => error(
+                i,
+                format!("the value of {} is not understood", path.join(".")),
+            ),
+        }
+    }
+
+    /// Whether the value on line `i` ends there.
+    fn whole(&self, i: usize) -> Result<(), Error> {
+        match self.block_of(i).2 {
+            Some(_) => error(i, format!("{} goes on below", self.entry(i).key)),
+            None => Ok(()),
+        }
     }
 
     /// Whether `path` is there.
@@ -363,63 +424,68 @@ impl Doc {
     }
 
     /// The keys of the mapping at `path` and their values as written (empty
-    /// for a key whose mapping follows below it), in the file's order.
-    pub fn entries(&self, path: &[&str]) -> Result<Vec<(String, String)>, Error> {
+    /// for a key whose mapping follows below it), in the file's order; none
+    /// when `path` is not there.
+    pub fn entries(&self, path: &[&str]) -> Result<Option<Vec<(String, String)>>, Error> {
         let i = match self.find(path)? {
             Found::Line(i) => i,
-            _ => return Ok(Vec::new()),
+            Found::Flow(i, _) => return error(i, format!("{} is not a mapping", path.join("."))),
+            Found::Missing { .. } => return Ok(None),
         };
         let e = self.entry(i);
         if e.value.0 < e.value.1 {
             let items = flow_items(i, &self.lines[i], e.value)?;
             let line = &self.lines[i];
-            return Ok(items
-                .into_iter()
-                .map(|(k, (s, t))| (k, line[s..t].to_owned()))
-                .collect());
+            let raw = |(k, (s, t)): (String, Span)| (k, line[s..t].to_owned());
+            return Ok(Some(items.into_iter().map(raw).collect()));
         }
-        let (from, to, inner) = self.block_of(i);
-        let entries = (from..to).filter_map(|j| match &self.kinds[j] {
-            Kind::Entry(c) if Some(c.indent) == inner => Some((
-                c.key.clone(),
-                self.lines[j][c.value.0..c.value.1].to_owned(),
-            )),
-            _ => None,
-        });
-        Ok(entries.collect())
+        let (from, to, Some(inner)) = self.below(i)? else {
+            return Ok(Some(Vec::new()));
+        };
+        let entries = self.mapping(from, to, inner)?;
+        let raw = |(j, c): (usize, &Entry)| {
+            let (s, e) = c.value;
+            (c.key.clone(), self.lines[j][s..e].to_owned())
+        };
+        Ok(Some(entries.into_iter().map(raw).collect()))
     }
 
     /// Sets the scalar at `path` to `raw` (YAML text, quoted as it must be),
     /// replacing only the old value's text; a key that is not there is added
     /// after the last line of its mapping (and the mappings above it that
-    /// are missing too, as blocks).
+    /// are missing too, as blocks). Refused, the document is as it was.
     pub fn set(&mut self, path: &[&str], raw: &str) -> Result<(), Error> {
+        if raw.contains('\n') {
+            return Err(Error(format!(
+                "{}: a value of several lines",
+                path.join(".")
+            )));
+        }
+        let mut lines = self.lines.clone();
         match self.find(path)? {
             Found::Line(i) => {
+                self.whole(i)?;
                 let (s, e) = self.entry(i).value;
-                if s == e && self.block_of(i).2.is_some() {
-                    return error(i, format!("{} is a mapping", path.join(".")));
-                }
                 // A key with no value has no space after its colon yet.
-                let raw = if s == e && !self.lines[i][..s].ends_with(' ') {
+                let raw = if s == e && !lines[i][..s].ends_with(' ') {
                     format!(" {raw}")
                 } else {
                     raw.to_owned()
                 };
-                self.lines[i].replace_range(s..e, &raw);
+                lines[i].replace_range(s..e, &raw);
             }
-            Found::Flow(i, (s, e)) => self.lines[i].replace_range(s..e, raw),
+            Found::Flow(i, (s, e)) => lines[i].replace_range(s..e, raw),
             Found::Missing {
                 at: Parent::Flow(i, (_, e)),
                 rest,
             } => {
-                let empty = self.lines[i][..e - 1].trim_end().ends_with('{');
+                let empty = lines[i][..e - 1].trim_end().ends_with('{');
                 let item = format!(
                     "{}{}: {raw}",
                     if empty { "" } else { ", " },
                     key_text(path[rest])
                 );
-                self.lines[i].insert_str(e - 1, &item);
+                lines[i].insert_str(e - 1, &item);
             }
             Found::Missing {
                 at: Parent::Block { from, to, indent },
@@ -441,10 +507,11 @@ impl Doc {
                     };
                     new.push(format!("{pad}{}:{value}", key_text(key)));
                 }
-                self.lines.splice(after..after, new);
+                lines.splice(after..after, new);
             }
         }
-        self.reparse()
+        *self = Doc::parse(&lines.join("\n"))?;
+        Ok(())
     }
 }
 
@@ -515,31 +582,24 @@ site:
             d.comment(&["site", "aps", "ap1", "radios", "6"]).unwrap(),
             None
         );
-        let keys: Vec<_> = d
-            .entries(&["site", "aps"])
-            .unwrap()
-            .into_iter()
+        let entries = |p: &[&str]| d.entries(p).unwrap().unwrap();
+        let keys: Vec<_> = (entries(&["site", "aps"]).into_iter())
             .map(|(k, _)| k)
             .collect();
         assert_eq!(keys, ["ap1", "ap2"]);
         assert_eq!(
-            d.entries(&["site", "radios", "24"]).unwrap(),
+            entries(&["site", "radios", "24"]),
             [
                 ("hw_mode".into(), "g".into()),
                 ("channel".into(), "13".into())
             ]
         );
+        // One with nothing in it is not one that is not there.
+        assert_eq!(entries(&["site", "aps", "ap2", "empty"]), []);
+        assert_eq!(d.entries(&["site", "aps", "ap3"]).unwrap(), None);
+        assert!(d.entries(&["site", "aps", "ap1", "keys"]).is_err());
         // A sequence is no mapping to look into.
         assert!(d.get(&["site", "aps", "ap1", "keys", "x"]).is_err());
-    }
-
-    /// The lines that differ between two texts, as (old, new) pairs.
-    fn changed(a: &str, b: &str) -> Vec<(String, String)> {
-        a.lines()
-            .zip(b.lines())
-            .filter(|(x, y)| x != y)
-            .map(|(x, y)| (x.into(), y.into()))
-            .collect()
     }
 
     #[test]
@@ -554,30 +614,29 @@ site:
             "\"[HT40-]\"",
         )
         .unwrap();
-        let out = d.text();
-        assert_eq!(out.lines().count(), DOC.lines().count());
-        assert_eq!(
-            changed(DOC, &out),
-            [
-                (
-                    "  power: {\"24\": 22, \"5\": 26}   # dBm".into(),
-                    "  power: {\"24\": 22, \"5\": 23}   # dBm".into()
-                ),
-                (
-                    "    \"24\": {hw_mode: g, channel: 13}".into(),
-                    "    \"24\": {hw_mode: g, channel: 9}".into()
-                ),
-                (
-                    "          channel: 44".into(),
-                    "          channel: 48".into()
-                ),
-                (
-                    "          ht_capab: \"[HT40+]\"".into(),
-                    "          ht_capab: \"[HT40-]\"".into()
-                ),
-            ]
-        );
-        assert!(out.ends_with("test: {}\n"));
+        let want = DOC
+            .replace("\"5\": 26}   # dBm", "\"5\": 23}   # dBm")
+            .replace("channel: 13}", "channel: 9}")
+            .replace("channel: 44\n", "channel: 48\n")
+            .replace("\"[HT40+]\"", "\"[HT40-]\"");
+        assert_eq!(d.text(), want);
+    }
+
+    /// A key without a value keeps the comment on its line apart from the one
+    /// it is given.
+    #[test]
+    fn a_value_goes_before_the_comment_of_its_line() {
+        for (line, want) in [
+            ("a:  # why", "a: 1  # why"),
+            ("a: # why", "a: 1 # why"),
+            ("a:", "a: 1"),
+            ("a: ", "a: 1"),
+        ] {
+            let mut d = Doc::parse(line).unwrap();
+            d.set(&["a"], "1").unwrap();
+            assert_eq!(d.text(), want);
+            assert_eq!(d.get(&["a"]).unwrap().as_deref(), Some("1"));
+        }
     }
 
     #[test]
@@ -626,5 +685,41 @@ site:
         assert!(d.get(&["a", "b"]).is_err());
         let mut d = Doc::parse("m:\n  n: 1\n").unwrap();
         assert!(d.set(&["m"], "1").is_err());
+        // Beside the key asked for, a line that may state it another way.
+        for odd in ["n:\t1", "\"n\" : 1", "n : 1", "<<: *base", "n"] {
+            let d = Doc::parse(&format!("m:\n  k: 0\n  {odd}\nz: 1\n")).unwrap();
+            for key in ["k", "n"] {
+                let e = d.get(&["m", key]).unwrap_err();
+                assert_eq!(e.0, "line 3: not a key: value", "{odd}");
+            }
+            assert!(d.entries(&["m"]).is_err(), "{odd}");
+            // Off the path, it is left alone.
+            assert_eq!(d.get(&["z"]).unwrap().as_deref(), Some("1"));
+        }
+        for odd in [
+            "|\n    a",
+            ">\n    a",
+            "a\n    b",
+            "&x a",
+            "*x",
+            "!!str 1",
+            "\"\\x41\"",
+        ] {
+            let d = Doc::parse(&format!("m:\n  n: {odd}\n")).unwrap();
+            assert!(d.get(&["m", "n"]).is_err(), "{odd}");
+        }
+        let lists = Doc::parse("m:\n  a: [\n    1,\n  ]\n  s:\n  - x\n  n: 1\n").unwrap();
+        assert_eq!(lists.get(&["m", "n"]).unwrap().as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn an_edit_refused_leaves_the_document_as_it_was() {
+        let mut d = Doc::parse(DOC).unwrap();
+        let channel = ["site", "radios", "24", "channel"];
+        for bad in ["1\nforged: 2", "\"open"] {
+            assert!(d.set(&channel, bad).is_err(), "{bad}");
+            assert_eq!(d.text(), DOC);
+            assert_eq!(d.get(&channel).unwrap().as_deref(), Some("13"));
+        }
     }
 }
