@@ -59,7 +59,7 @@ Its own hostapd client sockets live in its run directory, each named with the pr
 
 These run with or without a controller:
 
-- **802.11k across access points.** Every 10 s it reads this access point's own neighbor report entries (of the radios that are up) from hostapd, serves them to the other access points on TCP port 8211, reads theirs (3 s timeout), and makes each BSS's neighbor list carry the other access points' BSSs of its SSID, changing hostapd only where something differs. An access point that stops answering drops out within a round. These entries are also OCE's AP Channel Report, and the BSSs of a round are the targets a client may be steered to.
+- **802.11k across access points.** Every 10 s it reads this access point's own neighbor report entries (of the radios that are up) from hostapd, serves them to the other access points on TCP port 8211, reads theirs (whole within 3 s, or not at all), and makes each BSS's neighbor list carry the other access points' BSSs of its SSID, changing hostapd only where something differs. An access point that stops answering drops out within a round. A round its own hostapd does not answer in full changes nothing. These entries are also OCE's AP Channel Report, and the BSSs of a round are the targets a client may be steered to.
 - **The management network check.** From 3 minutes after boot, once a minute, the gateway must resolve over ARP (not ICMP, which a gateway may drop). See [Booting](../../docs/booting.md#persistent-mode).
 - **The state line.** 2 minutes after start and then every 5 minutes, one log line: load, free memory, Wi-Fi firmware crashes, the stations of each BSS and the thermal zones.
 

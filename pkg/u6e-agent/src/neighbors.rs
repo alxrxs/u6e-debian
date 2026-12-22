@@ -1,65 +1,76 @@
-//! 802.11k across APs. Every round (10 s): read this AP's own neighbor report
-//! entries (of the radios that are up) from hostapd, serve them to the other
-//! APs, read theirs, and make each BSS's neighbor list carry the other APs'
-//! BSSs of its SSID, changing hostapd only where something differs. An AP that
+//! 802.11k across APs. Each round reads this AP's own neighbor report entries
+//! (of the radios that are up) from hostapd, serves them to the other APs,
+//! reads theirs, and makes each BSS's neighbor list carry the other APs' BSSs
+//! of its SSID, changing hostapd only where something differs. An AP that
 //! stops answering drops out within a round. The BSSs of a round, this AP's
 //! serving ones and the other APs', are the targets a client may be steered to.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use u6e_proto::log::Failures;
 use u6e_proto::mac;
 
+use crate::deadline::Deadline;
 use crate::hostapd::{Hostapd, enabled};
 
 /// How often a round runs: how soon an AP that stops answering drops out.
 pub const ROUND: Duration = Duration::from_secs(10);
-const TIMEOUT: Duration = Duration::from_secs(3);
+/// How long another AP has to take the connection, and then to send its
+/// entries: it holds them ready, a network's round trip away.
+const PEER_WAIT: Duration = Duration::from_secs(3);
+/// The most an AP's entries may be: some 700 BSSs.
+const ENTRIES_MAX: u64 = 64 << 10;
 
-/// A neighbor report entry: BSSID, and SSID and element in hex.
+/// A neighbor report entry, as text hostapd takes: the BSSID, and the element
+/// in hex; and what they say.
 struct Entry {
     bssid: String,
-    ssid: String,
     nr: String,
+    target: Target,
 }
 
 fn hex(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-fn bssid(s: &str) -> bool {
-    mac::parse(s).is_some()
+impl Entry {
+    /// `None` unless each part is what it should be and the element names
+    /// the BSSID: nothing else reaches hostapd, or a client through it.
+    fn new(bssid: &str, ssid: &str, nr: &str) -> Option<Entry> {
+        let element = Element::parse(nr)?;
+        let whole = hex(ssid) && hex(nr) && mac::parse(bssid)? == element.bssid;
+        whole.then(|| Entry {
+            bssid: bssid.into(),
+            nr: nr.into(),
+            target: Target {
+                ssid: ssid.into(),
+                nr: element,
+            },
+        })
+    }
 }
 
 /// The BSS's own entry in SHOW_NEIGHBOR: "<BSSID> ssid=<hex> nr=<hex> ... stat".
 fn own_entry(line: &str) -> Option<Entry> {
     let mut f = line.split(' ');
-    let (b, s, n) = (
+    let (bssid, ssid, nr) = (
         f.next()?,
         f.next()?.strip_prefix("ssid=")?,
         f.next()?.strip_prefix("nr=")?,
     );
-    (bssid(b) && hex(s) && hex(n) && f.next_back()? == "stat").then(|| Entry {
-        bssid: b.into(),
-        ssid: s.into(),
-        nr: n.into(),
-    })
+    Entry::new(bssid, ssid, nr).filter(|_| f.next_back() == Some("stat"))
 }
 
-/// A line a peer served: "<BSSID> <SSID hex> <element hex>"; nothing else
-/// reaches hostapd.
+/// A line a peer served: "<BSSID> <SSID hex> <element hex>".
 fn peer_entry(line: &str) -> Option<Entry> {
     let mut f = line.split(' ');
-    let (b, s, n) = (f.next()?, f.next()?, f.next()?);
-    (f.next().is_none() && bssid(b) && hex(s) && hex(n)).then(|| Entry {
-        bssid: b.into(),
-        ssid: s.into(),
-        nr: n.into(),
-    })
+    let (bssid, ssid, nr) = (f.next()?, f.next()?, f.next()?);
+    Entry::new(bssid, ssid, nr).filter(|_| f.next().is_none())
 }
 
 /// The fixed fields of a neighbor report element (802.11-2024 9.4.2.35),
@@ -97,64 +108,111 @@ pub struct Target {
     pub nr: Element,
 }
 
-/// The target of an entry whose element names the entry's own BSSID.
-fn target(e: &Entry) -> Option<Target> {
-    let nr = Element::parse(&e.nr)?;
-    (mac::parse(&e.bssid) == Some(nr.bssid)).then(|| Target {
-        ssid: e.ssid.clone(),
-        nr,
-    })
-}
-
-fn fetch(peer: &SocketAddr) -> Vec<Entry> {
-    let Ok(s) = TcpStream::connect_timeout(peer, TIMEOUT) else {
-        return Vec::new();
-    };
-    let _ = s.set_read_timeout(Some(TIMEOUT));
+/// The entries `peer` serves, all of them or an error.
+fn fetch(peer: &SocketAddr) -> io::Result<Vec<Entry>> {
+    let sock = TcpStream::connect_timeout(peer, PEER_WAIT)?;
     let mut data = String::new();
-    let _ = s.take(65536).read_to_string(&mut data);
-    data.lines().filter_map(peer_entry).collect()
+    Deadline::new(&sock, Instant::now() + PEER_WAIT)
+        .take(ENTRIES_MAX + 1)
+        .read_to_string(&mut data)?;
+    if data.len() as u64 > ENTRIES_MAX {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    Ok(data.lines().filter_map(peer_entry).collect())
 }
 
-/// One round; returns each BSS's number of stations, and leaves this AP's
-/// serving entries in `own` and the round's steering targets in `targets`.
-pub fn round(
-    h: &mut Hostapd,
-    own: &Mutex<String>,
-    targets: &Mutex<Vec<Target>>,
-    peers: &[SocketAddr],
-) -> Vec<(String, u32)> {
-    let (mut lists, mut mine, mut up) = (Vec::new(), HashSet::new(), String::new());
-    let (mut stations, mut found) = (Vec::new(), Vec::new());
-    for iface in h.bsss() {
-        let list = h.request(&iface, "SHOW_NEIGHBOR").unwrap_or_default();
-        let status = h.request(&iface, "STATUS").unwrap_or_default();
-        let serving = enabled(&status);
-        stations.push((iface.clone(), num_sta(&status, &iface)));
-        let mut ssid = None;
-        for e in list.lines().filter_map(own_entry) {
-            if serving {
-                up += &format!("{} {} {}\n", e.bssid, e.ssid, e.nr);
-                found.extend(target(&e));
-            }
-            mine.insert(e.bssid);
-            ssid.get_or_insert(e.ssid);
-        }
-        lists.push((iface, list, ssid));
-    }
-    *crate::lock(own) = up;
+/// Each BSS's number of stations.
+pub type Counts = Vec<(String, u32)>;
 
-    let theirs: Vec<Entry> = peers.iter().flat_map(fetch).collect();
-    found.extend(theirs.iter().filter_map(target));
-    *crate::lock(targets) = found;
-    for (iface, list, ssid) in lists {
-        if let Some(ssid) = ssid {
-            for cmd in changes(&list, &ssid, &mine, &theirs) {
-                let _ = h.request(&iface, &cmd);
+/// What the rounds keep from one to the next.
+pub struct Exchange {
+    /// The other APs.
+    peers: Vec<SocketAddr>,
+    /// This AP's serving entries, as [`serve`] hands them out.
+    own: Arc<Mutex<String>>,
+    /// Where a client may be steered to.
+    targets: Arc<Mutex<Vec<Target>>>,
+    failed: Failures,
+}
+
+impl Exchange {
+    pub fn new(
+        peers: Vec<SocketAddr>,
+        own: Arc<Mutex<String>>,
+        targets: Arc<Mutex<Vec<Target>>>,
+    ) -> Self {
+        Exchange {
+            peers,
+            own,
+            targets,
+            failed: Failures::new("u6e-agent: neighbor reports"),
+        }
+    }
+
+    /// One round, with the stations it counted. A round hostapd does not
+    /// answer in full changes nothing, and is `None`.
+    pub fn round(&mut self, h: &mut Hostapd) -> Option<Counts> {
+        match self.try_round(h) {
+            Ok((stations, refused)) => {
+                self.failed.note(refused);
+                Some(stations)
+            }
+            Err(e) => {
+                self.failed.note(Some(e.to_string()));
+                None
             }
         }
     }
-    stations
+
+    /// The round, with what hostapd refused of it, if anything.
+    fn try_round(&self, h: &mut Hostapd) -> io::Result<(Counts, Option<String>)> {
+        // A BSS missed for a busy moment would be taken off the neighbor
+        // lists of this AP's other BSSs, where nothing would put it back
+        // (u6e-wifi does once, as it starts), and off every other AP's; one
+        // whose hostapd is gone is not here.
+        let bsss = h.bsss();
+        let mut ask = |iface: &str, cmd| match h.request(iface, cmd) {
+            Err(e) if e.kind() == ErrorKind::TimedOut => Err(e),
+            r => Ok(r.unwrap_or_default()),
+        };
+        let (mut lists, mut mine, mut up) = (Vec::new(), HashSet::new(), String::new());
+        let (mut stations, mut found) = (Vec::new(), Vec::new());
+        for iface in bsss {
+            let list = ask(&iface, "SHOW_NEIGHBOR")?;
+            let status = ask(&iface, "STATUS")?;
+            stations.push((iface.clone(), num_sta(&status, &iface)));
+            let mut ssid = None;
+            for e in list.lines().filter_map(own_entry) {
+                if enabled(&status) {
+                    up += &format!("{} {} {}\n", e.bssid, e.target.ssid, e.nr);
+                    found.push(e.target.clone());
+                }
+                mine.insert(e.bssid);
+                ssid.get_or_insert(e.target.ssid);
+            }
+            lists.push((iface, list, ssid));
+        }
+        *crate::lock(&self.own) = up;
+
+        // One that does not answer whole is taken for gone.
+        let theirs: Vec<Entry> = self
+            .peers
+            .iter()
+            .filter_map(|p| fetch(p).ok())
+            .flatten()
+            .collect();
+        found.extend(theirs.iter().map(|e| e.target.clone()));
+        *crate::lock(&self.targets) = found;
+        let mut refused = None;
+        for (iface, list, ssid) in lists {
+            for cmd in ssid.iter().flat_map(|s| changes(&list, s, &mine, &theirs)) {
+                if let Err(e) = h.command(&iface, &cmd) {
+                    refused = Some(format!("{iface}: {cmd}: {e}"));
+                }
+            }
+        }
+        Ok((stations, refused))
+    }
 }
 
 /// The hostapd commands that make a BSS's neighbor list (its SHOW_NEIGHBOR
@@ -163,7 +221,7 @@ pub fn round(
 fn changes(list: &str, ssid: &str, mine: &HashSet<String>, theirs: &[Entry]) -> Vec<String> {
     let want: HashMap<&str, &Entry> = theirs
         .iter()
-        .filter(|e| e.ssid == ssid)
+        .filter(|e| e.target.ssid == ssid)
         .map(|e| (e.bssid.as_str(), e))
         .collect();
     let have: HashMap<&str, &str> = list.lines().filter_map(|l| l.split_once(' ')).collect();
@@ -173,7 +231,7 @@ fn changes(list: &str, ssid: &str, mine: &HashSet<String>, theirs: &[Entry]) -> 
         .map(|b| format!("REMOVE_NEIGHBOR {b}"))
         .collect();
     for (b, e) in &want {
-        let line = format!("ssid={} nr={}", e.ssid, e.nr);
+        let line = format!("ssid={ssid} nr={}", e.nr);
         if have.get(b) != Some(&line.as_str()) {
             cmds.push(format!("SET_NEIGHBOR {b} {line}"));
         }
@@ -203,102 +261,110 @@ pub fn serve(addr: SocketAddr, own: Arc<Mutex<String>>) {
             Err(_) => thread::sleep(ROUND),
         }
     };
-    for conn in listener.incoming().flatten() {
+    loop {
+        let Ok((mut conn, _)) = listener.accept() else {
+            // Out of descriptors, say: asked again at once, it would spin.
+            thread::sleep(ROUND);
+            continue;
+        };
         let data = crate::lock(&own).clone();
-        let _ = conn.set_write_timeout(Some(TIMEOUT));
-        let _ = (&conn).write_all(data.as_bytes());
+        let _ = conn.set_write_timeout(Some(PEER_WAIT));
+        let _ = conn.write_all(data.as_bytes());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hostapd::tests::fake;
+    use u6e_proto::testing::TestDir;
 
-    const OWN: &str = "aa:aa:aa:aa:aa:01 ssid=4775657374 nr=aa01 stat";
+    /// ssid-a and ssid-b, in hex.
+    const A: &str = "737369642d61";
+    const B: &str = "737369642d62";
 
-    fn peer(b: &str, s: &str, n: &str) -> Entry {
-        peer_entry(&format!("{b} {s} {n}")).unwrap()
+    fn bssid(n: u8) -> String {
+        mac::format([2, 0, 0, 0, 0, n])
     }
 
-    #[test]
-    fn parses_own_and_peer_entries() {
-        let e = own_entry(OWN).unwrap();
-        assert_eq!(
-            (e.bssid.as_str(), e.ssid.as_str(), e.nr.as_str()),
-            ("aa:aa:aa:aa:aa:01", "4775657374", "aa01")
-        );
-        assert!(own_entry("bb:bb:bb:bb:bb:01 ssid=4775657374 nr=bb01").is_none());
-        assert!(peer_entry("bb:bb:bb:bb:bb:01 4775657374 bb01").is_some());
+    /// The element of BSS `n` as hostapd builds it: its fixed fields (5 GHz,
+    /// channel 149, HE) and an 80 MHz Wide Bandwidth Channel subelement.
+    fn nr(n: u8) -> String {
+        format!("0200000000{n:02x}ff5c000080950e0603029b00")
     }
 
-    /// An element as hostapd builds it (an AP's SHOW_NEIGHBOR, on a
-    /// documentation BSSID): the fixed fields, BSSID Information little-endian.
+    /// BSS `n`'s own line in SHOW_NEIGHBOR, and another's.
+    fn own(n: u8) -> String {
+        format!("{} ssid={A} nr={} stat", bssid(n), nr(n))
+    }
+
+    fn listed(n: u8) -> String {
+        format!("{} ssid={A} nr={}", bssid(n), nr(n))
+    }
+
+    fn peer(n: u8, ssid: &str) -> Entry {
+        peer_entry(&format!("{} {ssid} {}", bssid(n), nr(n))).unwrap()
+    }
+
+    fn mine(own: &[u8]) -> HashSet<String> {
+        own.iter().map(|&n| bssid(n)).collect()
+    }
+
+    /// The fixed fields, BSSID Information little-endian.
     #[test]
-    fn reads_the_fixed_fields_of_an_element() {
-        const NR: &str = "02000000000aff5c000080950e0603029b00";
-        let e = own_entry(&format!("02:00:00:00:00:0a ssid=73736964 nr={NR} stat")).unwrap();
-        let nr = Element {
-            bssid: [0x02, 0, 0, 0, 0, 0x0a],
+    fn an_entry_holds_what_its_element_says() {
+        let e = own_entry(&own(0x0a)).unwrap();
+        let element = Element {
+            bssid: [2, 0, 0, 0, 0, 0x0a],
             bssid_info: 0x5cff,
             op_class: 128,
             channel: 149,
             phy_type: 14,
         };
-        let ssid = "73736964".to_owned();
-        assert_eq!(target(&e), Some(Target { ssid, nr }));
-        // One naming a BSS other than its entry's, and one cut short.
-        assert_eq!(target(&peer("02:00:00:00:00:0b", "73736964", NR)), None);
-        assert_eq!(
-            target(&peer("02:00:00:00:00:0a", "73736964", &NR[..24])),
-            None
-        );
+        assert_eq!((e.bssid, e.nr), (bssid(0x0a), nr(0x0a)));
+        assert_eq!((e.target.ssid.as_str(), e.target.nr), (A, element));
+        assert!(own_entry(&listed(0x0a)).is_none(), "another BSS's");
     }
 
     #[test]
-    fn rejects_what_could_change_a_command() {
+    fn a_line_that_is_no_entry_is_dropped() {
+        let (b, n) = (bssid(1), nr(1));
+        assert!(peer_entry(&format!("{b} {A} {n}")).is_some());
         for l in [
-            "bb:bb:bb:bb:bb:01 4775657374 bb01 extra",
-            "bb:bb:bb:bb:bb:01 47756573 74 bb01",
-            "bb:bb:bb:bb:bb:01 4775657374 bb01;REMOVE_NEIGHBOR",
-            "bb:bb:bb:bb:bb:0 4775657374 bb01",
-            "bbbb:bb:bb:bb::01 4775657374 bb01",
-            "bb:bb:bb:bb:bb:01  bb01",
+            format!("{b} {A} {n} extra"),
+            format!("{b} 7373 69 {n}"),
+            format!("{b} {A} {n};REMOVE_NEIGHBOR"),
+            format!("02:00:00:00:00:1 {A} {n}"),
+            format!("0200:00:00:00::01 {A} {n}"),
+            format!("{b}  {n}"),
+            // An element of another BSS, and one cut short.
+            format!("{b} {A} {}", nr(2)),
+            format!("{b} {A} {}", &n[..24]),
         ] {
-            assert!(peer_entry(l).is_none(), "{l}");
+            assert!(peer_entry(&l).is_none(), "{l}");
         }
     }
 
     #[test]
     fn adds_updates_and_removes() {
-        let mine = HashSet::from([
-            "aa:aa:aa:aa:aa:01".to_string(),
-            "aa:aa:aa:aa:aa:02".to_string(),
-        ]);
-        let list = format!(
-            "{OWN}\naa:aa:aa:aa:aa:02 ssid=4775657374 nr=aa02\n\
-             bb:bb:bb:bb:bb:01 ssid=4775657374 nr=old\ncc:cc:cc:cc:cc:01 ssid=4775657374 nr=cc01"
-        );
-        let theirs = [
-            peer("bb:bb:bb:bb:bb:01", "4775657374", "bb01"),
-            peer("bb:bb:bb:bb:bb:02", "4775657374", "bb02"),
-            peer("bb:bb:bb:bb:bb:03", "49726978", "bb03"),
-        ];
+        let old = format!("{} ssid={A} nr=0011", bssid(0x11));
+        let list = [own(1), listed(2), old, listed(0x21)].join("\n");
+        let theirs = [peer(0x11, A), peer(0x12, A), peer(0x13, B)];
         assert_eq!(
-            changes(&list, "4775657374", &mine, &theirs),
+            changes(&list, A, &mine(&[1, 2]), &theirs),
             [
-                "REMOVE_NEIGHBOR cc:cc:cc:cc:cc:01",
-                "SET_NEIGHBOR bb:bb:bb:bb:bb:01 ssid=4775657374 nr=bb01",
-                "SET_NEIGHBOR bb:bb:bb:bb:bb:02 ssid=4775657374 nr=bb02",
+                format!("REMOVE_NEIGHBOR {}", bssid(0x21)),
+                format!("SET_NEIGHBOR {}", listed(0x11)),
+                format!("SET_NEIGHBOR {}", listed(0x12)),
             ]
         );
-    }
-
-    #[test]
-    fn converged_needs_nothing() {
-        let mine = HashSet::from(["aa:aa:aa:aa:aa:01".to_string()]);
-        let list = format!("{OWN}\nbb:bb:bb:bb:bb:01 ssid=4775657374 nr=bb01");
-        let theirs = [peer("bb:bb:bb:bb:bb:01", "4775657374", "bb01")];
-        assert!(changes(&list, "4775657374", &mine, &theirs).is_empty());
+        // A peer that fell silent drops out; a converged list needs nothing.
+        let list = [own(1), listed(0x11)].join("\n");
+        assert_eq!(
+            changes(&list, A, &mine(&[1]), &[]),
+            [format!("REMOVE_NEIGHBOR {}", bssid(0x11))]
+        );
+        assert!(changes(&list, A, &mine(&[1]), &[peer(0x11, A)]).is_empty());
     }
 
     #[test]
@@ -309,13 +375,62 @@ mod tests {
         assert_eq!(num_sta(status, "wlan6"), 0);
     }
 
+    /// Two BSSs of ssid-a, each listing the other, as u6e-wifi leaves them.
+    /// While hostapd does not answer for one of them, nothing changes: not
+    /// the other's list, nor what the other APs read.
     #[test]
-    fn a_silent_peer_drops_out() {
-        let mine = HashSet::from(["aa:aa:aa:aa:aa:01".to_string()]);
-        let list = format!("{OWN}\nbb:bb:bb:bb:bb:01 ssid=4775657374 nr=bb01");
-        assert_eq!(
-            changes(&list, "4775657374", &mine, &[]),
-            ["REMOVE_NEIGHBOR bb:bb:bb:bb:bb:01"]
-        );
+    fn a_round_hostapd_does_not_answer_changes_nothing() {
+        let t = TestDir::new();
+        let dir = t.path().join("hostapd");
+        let silent = Arc::new(Mutex::new(false));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (s, log) = (Arc::clone(&silent), Arc::clone(&asked));
+        fake(&dir, &["wlan5", "wlan6"], move |bss, req| {
+            let (own_n, other) = if bss == "wlan5" { (1, 2) } else { (2, 1) };
+            match req {
+                _ if bss == "wlan6" && *s.lock().unwrap() => None,
+                "SHOW_NEIGHBOR" => Some([own(own_n), listed(other)].join("\n")),
+                "STATUS" => Some(format!("state=ENABLED\nbss[0]={bss}\nnum_sta[0]=3\n")),
+                _ => {
+                    log.lock().unwrap().push(format!("{bss} {req}"));
+                    Some("OK\n".into())
+                }
+            }
+        });
+        let mut h = Hostapd::bind(t.path(), "ctrl", &dir).unwrap();
+        let (own, targets) = (Arc::default(), Arc::default());
+        let mut x = Exchange::new(Vec::new(), Arc::clone(&own), Arc::clone(&targets));
+        let stations = vec![("wlan5".to_owned(), 3), ("wlan6".to_owned(), 3)];
+        assert_eq!(x.round(&mut h), Some(stations));
+        let served = own.lock().unwrap().clone();
+        assert_eq!(served.lines().count(), 2);
+        *silent.lock().unwrap() = true;
+        assert_eq!(x.round(&mut h), None);
+        assert_eq!(*own.lock().unwrap(), served);
+        assert_eq!(targets.lock().unwrap().len(), 2);
+        assert_eq!(*asked.lock().unwrap(), [""; 0]);
+    }
+
+    /// Another AP's entries count only as a whole, and in time: one that
+    /// trickles them holds no round.
+    #[test]
+    fn a_peers_entries_come_whole_and_in_time() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let feeder = thread::spawn(move || {
+            let (mut whole, _) = l.accept().unwrap();
+            writeln!(whole, "{} {A} {}", bssid(1), nr(1)).unwrap();
+            drop(whole);
+            let (mut slow, _) = l.accept().unwrap();
+            writeln!(slow, "{} {A} {}", bssid(1), nr(1)).unwrap();
+            while slow.write_all(b"\n").is_ok() {
+                thread::sleep(Duration::from_millis(200));
+            }
+        });
+        assert_eq!(fetch(&addr).unwrap().len(), 1);
+        let start = Instant::now();
+        assert!(fetch(&addr).is_err());
+        assert!(start.elapsed() < PEER_WAIT + Duration::from_secs(2));
+        feeder.join().unwrap();
     }
 }

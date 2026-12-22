@@ -302,7 +302,7 @@ fn main() {
         process::exit(1);
     });
     let collector = Arc::new(Mutex::new(collect::Collector::new(nss_load)));
-    let peers: Vec<SocketAddr> = a
+    let peers = a
         .peers
         .iter()
         .map(|&ip| SocketAddr::new(ip, a.port))
@@ -327,9 +327,11 @@ fn main() {
             println!("{l}");
         })
     });
+    let mut neighbors = neighbors::Exchange::new(peers, own, targets);
     loop {
-        let counts = neighbors::round(&mut h, &own, &targets, &peers);
-        *lock(&stations) = counts;
+        if let Some(counts) = neighbors.round(&mut h) {
+            *lock(&stations) = counts;
+        }
         command::reassert(&mut h, &blocks);
         thread::sleep(neighbors::ROUND);
     }
