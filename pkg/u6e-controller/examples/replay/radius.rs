@@ -1,51 +1,58 @@
-//! How the replay's clients sign in, and the RADIUS log that says so, which
-//! a Loki of the replay's own serves the controller (`serve`). `ssid-a`
-//! authenticates with EAP (EAP-TLS, each certificate's expiry in the log;
-//! PEAP for two clients), `ssid-b` with a passphrase and RADIUS MAC
-//! authentication, `ssid-c` with SAE. The log starts a week full, an
-//! accept every few hours per client, and a device RADIUS does not know
-//! (`00:00:5e:ef:10:0d`) refused all along.
+//! How the replay's clients sign in, by the SSID they are on, and the RADIUS
+//! log that says so, which a Loki of the replay's own serves the controller
+//! (`serve`): [`EAP_SSID`] with EAP ([`EAP`]; a certificate's expiry is in the
+//! log), [`vlans::SSID`] with a passphrase and RADIUS MAC authentication, the
+//! other with SAE, of which RADIUS knows nothing. The log starts a week full,
+//! an accept every few hours for each client of the first two, and a device
+//! RADIUS does not know ([`UNKNOWN`]) refused all along.
 
-use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::io;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::thread;
 
 use serde_json::json;
 use u6e_proto::msg::StationAuth;
 
-use crate::{BSSS, World};
+use crate::{BSSS, EAP_SSID, World, ap_address, locked, plain, roaming, services, vlans};
 
-/// How each client of `ssid-a` signs in, by the last byte of its MAC: its
+/// How each client of [`EAP_SSID`] signs in, by the last byte of its MAC: its
 /// EAP identity, method and, for EAP-TLS, its certificate's days left.
-const EAP: [(u8, &str, u8, Option<i64>); 8] = [
+const EAP: [(u8, &str, u8, Option<i64>); 9] = [
     (1, "host/pixel-8", 13, Some(410)),
     (2, "host/macbook-air", 13, Some(20)),
     (3, "iphone-15@example.org", 13, Some(180)),
     (4, "host/living-room-tv", 13, Some(700)),
-    (5, "anonymous@example.org", 25, None),
     (8, "host/workstation", 13, Some(95)),
     (10, "bob@example.org", 25, None),
     (11, "carol@example.org", 25, None),
+    (services::LEFT, "host/homepod-left", 13, Some(260)),
+    (services::RIGHT, "host/homepod-right", 13, Some(260)),
 ];
+/// The clients of [`vlans::SSID`].
+const MAC_AUTH: [u8; 4] = [6, 7, 9, roaming::KITCHEN];
+/// Why RADIUS rejects a client it knows.
+const REJECTED: &str = "Not authorized for Wi-Fi: group membership required";
 /// The device whose MAC RADIUS does not know.
 pub const UNKNOWN: u8 = 13;
 /// The most lines kept.
 const KEPT: usize = 20_000;
 
+/// How the client `last` of [`EAP_SSID`] signs in.
+fn eap(last: u8) -> (&'static str, u8, Option<i64>) {
+    let row = EAP.iter().find(|e| e.0 == last);
+    let &(_, id, method, days) = row.expect("every client on the EAP SSID is in the table");
+    (id, method, days)
+}
+
 /// How the client `last` on BSS `bss` authenticated; `ft` when it came by
 /// fast transition.
 pub fn auth(last: u8, bss: usize, ft: bool) -> StationAuth {
     let (akm, identity, eap_method) = match BSSS[bss].1 {
-        "ssid-a" => {
-            let (_, id, method, _) = EAP
-                .iter()
-                .find(|e| e.0 == last)
-                .copied()
-                .unwrap_or((0, "", 13, None));
+        EAP_SSID => {
+            let (id, method, _) = eap(last);
             (0x000f_ac05, id, method)
         }
-        "ssid-b" => (0x000f_ac02, "", 0),
+        vlans::SSID => (0x000f_ac02, "", 0),
         _ => (0x000f_ac08, "", 0),
     };
     StationAuth {
@@ -113,18 +120,13 @@ impl Log {
         for h in (6..7 * 24).rev().step_by(5) {
             let at = now_ms - h * 3_600_000;
             for (i, &(last, ..)) in EAP.iter().enumerate() {
-                log.accept(at + i as u64 * 97_000, last, i % 2, "ssid-a");
+                log.accept(at + i as u64 * 97_000, last, i % 2, EAP_SSID);
             }
-            for last in [6, 7, 9] {
-                log.accept(at + u64::from(last) * 61_000, last, 1, "ssid-b");
+            for last in MAC_AUTH {
+                log.accept(at + u64::from(last) * 61_000, last, 1, vlans::SSID);
             }
             if h % 24 < 5 {
-                log.reject(
-                    at + 600_000,
-                    10,
-                    1,
-                    "Not authorized for Wi-Fi: group membership required",
-                );
+                log.reject(at + 600_000, 10, 1);
             }
         }
         for h in (0..24).rev().step_by(3) {
@@ -148,10 +150,10 @@ impl Log {
         let (user, detail, cn) = (escape(user), escape(detail), escape(cn));
         // The time field is the log's own; the controller reads Loki's.
         let line = format!(
-            "{}|{verdict}|{user}|{station}|ap{}|192.0.2.{}|{detail}|{expiry}|{cn}",
+            "{}|{verdict}|{user}|{station}|ap{}|{}|{detail}|{expiry}|{cn}",
             at_ms / 1000,
             ap + 1,
-            16 + ap
+            ap_address(ap)
         );
         let i = self.lines.partition_point(|(t, _)| *t <= at_ms);
         self.lines.insert(i, (at_ms, line));
@@ -160,28 +162,31 @@ impl Log {
         }
     }
 
-    /// RADIUS accepted the client `last` on an `ssid` of AP `ap`.
+    /// The client `last` got on an `ssid` of AP `ap`: RADIUS accepted it, if
+    /// it was asked.
     pub fn accept(&mut self, at_ms: u64, last: u8, ap: usize, ssid: &str) {
-        if ssid == "ssid-b" {
-            let user = World::mac(last).map(|b| format!("{b:02x}")).join("-");
-            return self.push(at_ms, last, ap, ["ACCEPT", &user, "PAP", "", ""]);
+        match ssid {
+            vlans::SSID => {
+                let user = World::mac(last).map(|b| format!("{b:02x}")).join("-");
+                self.push(at_ms, last, ap, ["ACCEPT", &user, "PAP", "", ""]);
+            }
+            EAP_SSID => {
+                let (user, _, days) = eap(last);
+                let expiry = days.map_or_else(String::new, |d| {
+                    let s = (self.start_ms / 1000) as i64 + d * 86_400;
+                    utc_time(s.max(0) as u64)
+                });
+                // An EAP-TLS client's certificate is issued to its identity.
+                let cn = if days.is_some() { user } else { "" };
+                self.push(at_ms, last, ap, ["ACCEPT", user, "eap", &expiry, cn]);
+            }
+            _ => {}
         }
-        let Some(&(_, user, _, days)) = EAP.iter().find(|e| e.0 == last) else {
-            return;
-        };
-        let expiry = days.map_or_else(String::new, |d| {
-            let s = (self.start_ms / 1000) as i64 + d * 86_400;
-            utc_time(s.max(0) as u64)
-        });
-        // An EAP-TLS client's certificate is issued to its identity.
-        let cn = if days.is_some() { user } else { "" };
-        self.push(at_ms, last, ap, ["ACCEPT", user, "eap", &expiry, cn]);
     }
 
-    /// RADIUS rejected the client `last`, for `why`.
-    pub fn reject(&mut self, at_ms: u64, last: u8, ap: usize, why: &str) {
-        let user = EAP.iter().find(|e| e.0 == last).map_or("", |e| e.1);
-        self.push(at_ms, last, ap, ["REJECT", user, why, "", ""]);
+    /// RADIUS rejected the client `last` of [`EAP_SSID`].
+    pub fn reject(&mut self, at_ms: u64, last: u8, ap: usize) {
+        self.push(at_ms, last, ap, ["REJECT", eap(last).0, REJECTED, "", ""]);
     }
 
     /// The device RADIUS does not know tried MAC authentication.
@@ -217,30 +222,15 @@ fn param<'a>(request: &'a str, key: &str) -> Option<&'a str> {
 
 /// The replay's Loki: every `query_range` gets the world's RADIUS log.
 pub fn serve(world: Arc<Mutex<World>>) -> io::Result<SocketAddr> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let addr = listener.local_addr()?;
-    thread::spawn(move || {
-        for mut s in listener.incoming().flatten() {
-            let mut ask = [0; 4096];
-            let n = s.read(&mut ask).unwrap_or(0);
-            let request = String::from_utf8_lossy(&ask[..n]).into_owned();
-            let number = |k, default| {
-                param(&request, k)
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(default)
-            };
-            let body = world
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .radius
-                .answer(
-                    number("start", 0),
-                    number("end", u64::MAX),
-                    number("limit", 1000) as usize,
-                );
-            let answer = format!("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{body}");
-            let _ = s.write_all(answer.as_bytes());
-        }
-    });
-    Ok(addr)
+    plain::serve("application/json", move |request| {
+        let number = |k, default| {
+            let given = param(request, k).and_then(|v| v.parse().ok());
+            given.unwrap_or(default)
+        };
+        locked(&world).radius.answer(
+            number("start", 0),
+            number("end", u64::MAX),
+            number("limit", 1000) as usize,
+        )
+    })
 }

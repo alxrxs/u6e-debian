@@ -105,7 +105,7 @@ const RUN_MAX: usize = 256;
 /// The names the payloads have on stock, each with its file of the image
 /// and the address U-Boot loads it at: `boot/go8.sh` says why there, and a
 /// test that they are the same.
-const STAGED: [(&str, &str, u64); 4] = [
+pub const STAGED: [(&str, &str, u64); 4] = [
     ("u6e.zimg", "shim.bin", 0x4400_0000),
     ("u6e.dtb", "u6e.dtb", 0x47f0_0000),
     ("u6e.initrd", "u6e.initrd", 0x5220_0000),

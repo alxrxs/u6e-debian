@@ -32,16 +32,13 @@ use std::path::Path;
 use std::str::FromStr;
 
 use u6e_proto::mac;
-use u6e_proto::msg::{ClientFlows, Flow, Flows};
+use u6e_proto::msg::{ClientFlows, FLOWS_LISTED, Flow, Flows};
 
 /// ECM's state device, under the collectors' root. ECM registers it with a
 /// dynamic major and no uevent, so the image creates it (prep-rootfs.sh).
 pub const DEVICE: &str = "/dev/ecm_state";
 /// The most connections one dump is read for, a full table's included.
 pub const CAP: usize = 4096;
-/// The connections a summary lists per client: with 6, a summary of 17
-/// busy clients is 2.7 KB, under 300 B/s at the fastest cadence.
-pub const TOP: usize = 6;
 /// ECM's `accel_mode` of a connection the hardware forwards
 /// (ECM_FRONT_END_ACCELERATION_MODE_ACCEL).
 pub const ACCEL: i32 = 2;
@@ -286,7 +283,7 @@ impl EcmTable {
     }
 
     /// Each station's connections, by MAC: totals over all of them and its
-    /// largest [`TOP`] by bytes, or every one when `full`. A connection
+    /// largest [`FLOWS_LISTED`] by bytes, or every one when `full`. A connection
     /// between two stations counts for both; one of no station is left out,
     /// and so is a station without connections.
     pub fn flows(&self, seq: u64, stations: &[[u8; 6]], full: bool) -> Flows {
@@ -318,7 +315,7 @@ impl EcmTable {
                 // Stable: equal ones keep the dump's order, newest first.
                 top.sort_by_key(|f| Reverse(f.tx_bytes + f.rx_bytes));
                 if !full {
-                    top.truncate(TOP);
+                    top.truncate(FLOWS_LISTED);
                 }
                 ClientFlows { top, ..summary }
             })

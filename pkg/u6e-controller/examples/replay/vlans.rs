@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use u6e_controller::macauth;
 
-use crate::World;
 use crate::bao::Store;
+use crate::{World, locked};
 
 /// The SSID MAC authentication places clients on.
 pub const SSID: &str = "ssid-b";
@@ -49,7 +49,7 @@ pub fn store() -> Arc<Mutex<Store>> {
 
 /// The VLAN the mapping now puts `m` on, if it has an entry.
 pub fn vlan_of(store: &Mutex<Store>, m: [u8; 6]) -> Option<u16> {
-    let store = store.lock().unwrap_or_else(|e| e.into_inner());
+    let store = locked(store);
     let mapping = store.secrets.get("mac-auth")?.versions.last()?;
     let key = macauth::key(m);
     let groups = mapping.get("vlans")?.as_object()?;
@@ -65,7 +65,7 @@ pub fn vlan_of(store: &Mutex<Store>, m: [u8; 6]) -> Option<u16> {
 /// Gives the mapping a group on a VLAN that is not the site's, which RADIUS
 /// refuses: the controller then takes no change until it is fixed.
 pub fn refuse(store: &Mutex<Store>) {
-    let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = locked(store);
     let Some(secret) = store.secrets.get_mut("mac-auth") else {
         return;
     };

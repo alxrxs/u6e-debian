@@ -13,11 +13,11 @@
 
 use std::collections::BTreeMap;
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
 use u6e_proto::msg::{MdnsAddr, MdnsDevice, MdnsKey, MdnsOffer, MdnsQuery, Services, Withdrawn};
 
-use super::{BSSS, CYCLE, World};
+use super::{BSSS, CYCLE, World, leased};
 
 pub const LAPTOP: u8 = 2;
 pub const PHONE: u8 = 3;
@@ -50,11 +50,6 @@ fn within(t: f64, (from, to): (f64, f64)) -> bool {
 /// The times of the browses every `every` seconds up to `t`.
 fn browses(t: f64, every: f64) -> impl Iterator<Item = f64> {
     (0..=(t / every) as u64).map(move |k| k as f64 * every)
-}
-
-/// The address of the client `last` leases (`leases` in `main`).
-pub fn leased(last: u8) -> Ipv4Addr {
-    Ipv4Addr::new(192, 0, 2, 10 + last)
 }
 
 /// An address record of `last`'s address, of TTL 120, sent at `at_ms`.

@@ -41,7 +41,11 @@ fn main() {
     for (digits, output) in LISTINGS {
         let mut entries = tables.remove(&digits).unwrap_or_default();
         entries.sort_unstable();
-        entries.dedup_by_key(|e| *e >> 16);
+        // Which of two owners of one block is right is not for the build to say.
+        for e in entries.windows(2) {
+            let prefix = e[0] >> 16;
+            assert!(prefix != e[1] >> 16, "manuf.tsv: {prefix:0digits$X} twice");
+        }
         let bytes: Vec<u8> = entries.iter().flat_map(|e| e.to_le_bytes()).collect();
         write(&out.join(output), &bytes);
     }

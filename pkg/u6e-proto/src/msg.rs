@@ -641,6 +641,10 @@ pub fn check_bindings(bindings: &[Binding]) -> Result<(), String> {
     Ok(())
 }
 
+/// The connections a summary lists per client: with 6, a summary of 17
+/// busy clients is 2.7 KB, under 300 B/s at the fastest cadence.
+pub const FLOWS_LISTED: usize = 6;
+
 /// The connections the AP forwards, per client, as the NSS connection
 /// manager tracks them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

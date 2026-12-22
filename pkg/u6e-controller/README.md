@@ -721,10 +721,11 @@ cargo run -p u6e-controller --example replay [-- [<web address>] [--viewer] [--h
 
 A controller fed by two simulated access points (`ap1`, `ap2`) that dial it over the real link with the tests' throwaway keys, for working on the UI without hardware. The web address defaults to `127.0.0.1:8080`.
 
-- Ten clients join and leave, roam between access points and bands, sign in as their network has it (EAP-TLS or PEAP, MAC authentication, SAE), sometimes fail (rejected, timed out, a wrong passphrase, unknown to RADIUS), and obey the actions.
+- Its clients join and leave, roam between access points and bands, sign in as their network has it (EAP-TLS or PEAP, MAC authentication, SAE), sometimes fail (rejected, timed out, a wrong passphrase, unknown to RADIUS), and obey the actions.
 - `ap1` reboots early in each cycle; its clients move to `ap2` and come back by fast transition, except three speakers that stay sticky until asked back.
 - It serves its own Loki with a week of RADIUS log, its own node exporter with leases, its own site repository for the planner, signing key and kept images, its own Home Assistant and its own OpenBao.
-- Radios scan on request (Wi-Fi bursts, a narrowband sender, a microwave oven), clients answer radio measurements as a laptop does (the thermostat advertises none), guards report violations, a HomePod pair's mDNS and sleep proxy show, and speed tests run paced to a gigabit access point.
+- Radios scan on request (Wi-Fi bursts, a narrowband sender, a microwave oven), clients answer radio measurements as a laptop does (the thermostat advertises none), guards report violations and drop them on the VLAN they enforce on, a HomePod pair's mDNS and sleep proxy show, and speed tests run paced to a gigabit access point.
+- Its files are in `u6e-replay` in the temporary directory, one replay at a time: the policy, the history and the traffic are kept for the next one, the rest is made afresh. `managed/sock` there is the local commands' socket.
 - The web listener acts as the sign-in proxy: the user is an admin unless `--viewer`, and requests come from the simulated laptop's address unless they name one.
 - `--ha-down` and `--bao-down` make those services answer 503; `--mapping-refused` gives a mapping RADIUS refuses; `--brand` and `--theme` are the `[ui]` settings.
 

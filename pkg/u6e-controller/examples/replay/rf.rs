@@ -1,5 +1,5 @@
 //! The RF planner's side of the replay: the repository it commits the site
-//! file to, a bare one made afresh in the temporary directory from the tests'
+//! file to, a bare one made afresh among the replay's files from the tests'
 //! site file at each start, and the radios' last day, made up so that the
 //! plan has hours to score from its first moment. Over that day the 5 GHz
 //! band was busy with other networks, most in the evening, and ap1's 5 GHz
@@ -47,18 +47,17 @@ fn git(dir: &Path, args: &[&str]) -> io::Result<()> {
     )))
 }
 
-/// The site repository, made afresh: the bare remote and the path of the
-/// planner's clone of it (left for the planner to make).
-pub fn repository() -> io::Result<(PathBuf, PathBuf)> {
-    let root = std::env::temp_dir().join("u6e-replay-site");
+/// The site repository, made afresh in `root`: the bare remote and the path
+/// of the planner's clone of it (left for the planner to make).
+pub fn repository(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
     if root.exists() {
-        fs::remove_dir_all(&root)?;
+        fs::remove_dir_all(root)?;
     }
     let seed = root.join("seed");
     fs::create_dir_all(seed.join("wifi"))?;
     fs::write(seed.join(FILE), SITE)?;
     git(
-        &root,
+        root,
         &[
             "init",
             "--quiet",

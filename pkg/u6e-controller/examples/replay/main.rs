@@ -1,74 +1,38 @@
 //! A controller fed by two simulated APs, for working on the web UI without
 //! hardware: the controller runs in this process, and `ap1` and `ap2` dial it
-//! over the real link with the tests' throwaway keys. Each AP has three
-//! radios; ten clients move about in a two-minute script that repeats (joins
-//! and leaves, roams between the APs and between bands, by fast transition
-//! on the EAP SSID, a 6 GHz radio going down and up, one AP's link dropping
-//! for a while), their signals, rates, traffic and connections drifting all
-//! the while. Each signs in as its SSID has it (`radius`): EAP-TLS or PEAP
-//! with an identity, MAC authentication, SAE; and some do not get on: one
-//! RADIUS rejects before it is let on, one that stops answering EAP, one
-//! with a wrong passphrase, one RADIUS does not know at all. RADIUS's log of
-//! it all, a week of it from the start, is served by a Loki of the replay's
-//! own, and the client history is kept in the temporary directory.
-//! The agents keep to the tick and flow cadence the controller sets, as real
-//! ones do, and carry out its commands: a kicked client rejoins a few seconds
-//! later, a blocked one stays away until it is unblocked, a steered one moves
-//! to its target, a radio switches channel or power at once, a configuration
-//! is taken in place, a measured client reports what it hears as a laptop
-//! does and as late (`measure`), and the thermostat (`02:00:00:00:00:06`)
-//! never answers a kick, for the timeout, and advertises no measurement.
-//! Each client but one has a DHCP lease with its
-//! host name, three a device name too, renewed every ten minutes, which a
-//! node exporter of the replay's own publishes as the DHCP nodes' do; their addresses have DNS names, as do
-//! most far ends of their connections. Clients with an odd last byte have a
-//! universally administered MAC (RFC 7042's documentation block, whose vendor
-//! is IANA), the others a made-up private one. Each AP's client guards bind
-//! the leases the controller seeds them with, and three times a cycle a
-//! client breaks a guard's rule (an ARP for another client's address, a
-//! router advertisement, VLAN-tagged frames, which the AP drops as one
-//! enforcing on that VLAN does); the left HomePod claims the laptop's
-//! address twice a cycle, as its sleep proxy while the laptop sleeps and
-//! once more after it woke, a violation then.
-//! A radio asked to scan sends eight spectra a second until it is told to stop
-//! or goes down (`spectrum`: Wi-Fi bursts, a narrowband sender on 5 GHz, a
-//! microwave oven and Bluetooth on 2.4 GHz, a quiet 6 GHz channel).
-//! The rate limits the controller gives stand on the AP of their client or
-//! SSID, and a capture streams a made-up pcapng file (`tools`). Both APs
-//! read the mDNS of a HomePod stereo pair (`0e`, `0f`, with leases of their
-//! own) whose right speaker stops answering the iPhone's browses for part of
-//! each cycle, of a TV, a printer and a wired HomeKit bridge (`services`);
-//! each client's traffic builds up from its flows and counters. Early in
-//! each cycle `ap1` reboots: its clients go to `ap2`, signing in there in
-//! full, and come back by fast transition once it is up, but for the
-//! speakers (the pair and a kitchen speaker), which stay on `ap2` 18 dB
-//! weaker, sticky, until `ap1` asks them back late in the cycle; one client
-//! fails to sign in on the other AP while it is on one, another asks for a
-//! better AP and declines what it is offered, and the doorbell declines
-//! every steer. Every steer is answered as a client answers it, and every
-//! station says what it supports (`roaming`).
-//! The RF planner commits to a site repository of its own in the temporary
-//! directory, made afresh at each start, and the radios' history starts a
-//! day full (`rf`). The controller signs configurations (`u6e-controller
-//! apply` reaches it on the socket in the temporary directory) and keeps
-//! images of each AP, whose staging is made up (`manage`).
-//! An AP asked for a speed test runs it over a connection of its own, paced
-//! to a gigabit AP's rates (`speedtest`). The printer and the client that
-//! leaves late in each cycle are listed for presence, which goes to a Home
-//! Assistant of the replay's own (`ha`) after a minute unseen: the printer's
-//! 40 s away announces nothing, the other's minute and more a leave; with
-//! `--ha-down` that Home Assistant answers every event 503, so presence
-//! events waiting and dropped show. RADIUS's MAC authentication mapping of
-//! the clients on `ssid-b` is kept by an OpenBao of the replay's own
-//! (`vlans`), which puts each on its entry's VLAN as it joins; with
-//! `--bao-down` it answers every request 503, as a sealed one does, and
-//! with `--mapping-refused` the mapping has a group RADIUS refuses.
-//! `--brand=<name>` and `--theme=<directory>` are the `[ui]` section's, to
-//! see a theme as it is served.
+//! over the real link with the tests' throwaway keys, keep to the tick and
+//! flow cadence it sets and carry out its commands, as real agents do.
+//!
+//! The clients ([`PROFILES`], [`SPEAKERS`]) move about in a script that repeats
+//! every [`CYCLE`] seconds ([`SCRIPT`]): joins and leaves, roams, a 6 GHz radio
+//! going down, an AP rebooting, a link dropping, sign-ins that fail, guards'
+//! rules broken. Their signals, rates, traffic and connections drift all the
+//! while. One with an odd last byte has a universally administered MAC (RFC
+//! 7042's documentation block, whose vendor is IANA), the others a made-up
+//! private one. The thermostat never answers a kick, for the timeout, and
+//! advertises no measurement.
+//!
+//! What is made up beside them, each in a file of its own: how the clients
+//! sign in, and RADIUS's log (`radius`); their connections (`flows`), mDNS
+//! (`services`), steering (`roaming`), measurements (`measure`), limits and
+//! captures (`tools`); the radios' spectra (`spectrum`) and last day (`rf`);
+//! the APs' speed tests (`speedtest`), kept images and stagings (`manage`).
+//! The controller reads and writes the replay's own servers: a DHCP node's
+//! exporter, a Loki, a Home Assistant (`ha`), an OpenBao (`vlans`), and the
+//! planner's site repository.
+//!
+//! Its files are in `u6e-replay` in the temporary directory, which one replay
+//! uses at a time: the actions' decisions, the clients' history and traffic
+//! are kept for the next one, the rest is made afresh at each start.
+//! `u6e-controller apply` reaches it on the socket `managed/sock` there.
+//!
 //! The web listener adds what the sign-in proxy in front of a controller
 //! would: a user, a member of the admin group unless `--viewer` is given,
-//! and, unless the request names one, the address of the laptop
-//! (`02:00:00:00:00:02`) as the one it came from, so the Test page tests it.
+//! and, unless the request names one, the laptop's address as the one it came
+//! from, so the Test page tests it. With `--ha-down` Home Assistant, and with
+//! `--bao-down` OpenBao, answers every request 503; with `--mapping-refused`
+//! the MAC authentication mapping has a group RADIUS refuses. `--brand=<name>`
+//! and `--theme=<directory>` are the `[ui]` section's.
 //!
 //!   cargo run -p u6e-controller --example replay [-- [<web address>] [--viewer] [--ha-down] [--bao-down] [--mapping-refused] [--brand=<name>] [--theme=<directory>]]
 //!
@@ -84,6 +48,8 @@ mod https;
 mod keys;
 mod manage;
 mod measure;
+#[path = "../../tests/common/plain.rs"]
+mod plain;
 mod radius;
 mod rf;
 mod roaming;
@@ -95,9 +61,9 @@ mod vlans;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::extract::Request;
 use axum::http::HeaderValue;
@@ -115,11 +81,14 @@ use u6e_controller::config::Config;
 use u6e_controller::http;
 use u6e_controller::names::Resolve;
 use u6e_controller::stage::Stage;
+use u6e_controller::time::now_ms;
+use u6e_proto::file;
 use u6e_proto::frame::{decode_frame, frame_body, write_frame};
 use u6e_proto::msg::{
     AgentMsg, Band, Bss, CaptureState, CommandKind, CommandResult, ConfigApplied, CtlMsg, Event,
-    EventKind, Flows, Guard, Hello, Limit, Measure, Measurement, Mechanism, PowerLimit, RADIOS,
-    Radio, RadioApplied, RateMode, Snapshot, SpectrumFrame, Station, Temp, Violation,
+    EventKind, FLOWS_LISTED, Flows, Guard, GuardConfig, Hello, Limit, Measure, Measurement,
+    Mechanism, PowerLimit, RADIOS, Radio, RadioApplied, RateMode, Snapshot, SpectrumFrame, Station,
+    Temp, Violation,
 };
 use u6e_proto::tls::{self, Identity};
 use u6e_proto::{PROTOCOL, delta, mac, version};
@@ -129,6 +98,26 @@ const CYCLE: f64 = 120.0;
 const NOISE: [i8; 3] = [-92, -95, -96];
 /// Airtime other networks and interference take on each band, in percent.
 const FOREIGN_BUSY: [f64; 3] = [24.0, 5.0, 0.8];
+/// The hostapd both APs run.
+const HOSTAPD: &str = "2:2.10-21";
+/// The VLAN the client guards enforce on, the doorbell's; on the others they
+/// only report.
+const ENFORCED: u16 = 21;
+
+/// What `m` holds, whatever became of the thread that held it last.
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The address of the client `last`, which it leases.
+fn leased(last: u8) -> Ipv4Addr {
+    Ipv4Addr::new(192, 0, 2, 10 + last)
+}
+
+/// The address of AP `ap`, below the clients'.
+fn ap_address(ap: usize) -> Ipv4Addr {
+    Ipv4Addr::new(192, 0, 2, 2 + ap as u8)
+}
 
 /// One AP of the simulation: its radios and BSSs.
 struct ApSim {
@@ -136,8 +125,8 @@ struct ApSim {
     /// Its `/etc/u6e-image`, which a staging changes.
     manifest: String,
     kernel: &'static str,
-    /// Uptime when the replay starts.
-    booted_s: u32,
+    /// When it booted, in seconds since the replay's start.
+    booted: f64,
     /// Whether the image reports the radios' own temperatures.
     radio_temps: bool,
     radios: Vec<Radio>,
@@ -146,6 +135,21 @@ struct ApSim {
     away_until: f64,
     /// The hash of the Wi-Fi configuration it was sent last.
     installed: Option<[u8; 32]>,
+    /// How its client guards run, as the controller said last.
+    guards: GuardConfig,
+}
+
+impl ApSim {
+    /// Reboots at `t`, its link down for `secs`.
+    fn reboot(&mut self, t: f64, secs: f64) {
+        self.booted = t;
+        self.away_until = t + secs;
+    }
+
+    /// How long it has been up at `t`, in milliseconds.
+    fn uptime_ms(&self, t: f64) -> u64 {
+        ((t - self.booted) * 1000.0) as u64
+    }
 }
 
 /// (interface, SSID, radio index, VLAN), the same on both APs.
@@ -172,7 +176,7 @@ const PROFILES: [(Option<&str>, u32); 10] = [
     (Some("doorbell.home.arpa"), 9),
     (None, 22),
 ];
-/// The devices the DHCP server knows three of the clients as, by the last
+/// The devices the DHCP server knows some of the clients as, by the last
 /// byte of their MAC.
 const DEVICES: [(u8, &str); 3] = [
     (4, "Living room TV"),
@@ -195,7 +199,9 @@ struct Names;
 impl Resolve for Names {
     fn reverse(&self, ip: IpAddr) -> Option<String> {
         let last = match ip {
-            IpAddr::V4(v4) if v4.octets()[..3] == [192, 0, 2] => v4.octets()[3].checked_sub(10)?,
+            IpAddr::V4(v4) if v4.octets()[..3] == [192, 0, 2] => {
+                (1..=PROFILES.len() as u8).find(|l| leased(*l) == v4)?
+            }
             IpAddr::V6(v6) if v6.segments()[..3] == [0x2001, 0xdb8, 0x10] => {
                 u8::try_from(v6.segments()[7]).ok()?
             }
@@ -237,8 +243,7 @@ impl Resolve for Names {
             };
         }
         let at = PROFILES.iter().position(|(n, _)| *n == Some(name));
-        at.map(|i| vec![IpAddr::from([192, 0, 2, 11 + i as u8])])
-            .unwrap_or_default()
+        at.map(|i| leased(i as u8 + 1).into()).into_iter().collect()
     }
 }
 
@@ -247,9 +252,7 @@ impl Resolve for Names {
 /// for those that have one) for twenty minutes, renewed every ten, each
 /// client at a moment of its own.
 fn leases() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = now_ms() / 1000;
     let mut out = String::from("# TYPE kea_lease_expiry_timestamp_seconds gauge\n");
     let profiled = PROFILES.iter().enumerate().filter_map(|(i, (name, _))| {
         let last = i as u8 + 1;
@@ -266,30 +269,12 @@ fn leases() -> String {
         let expires = renewed + 1200;
         out.push_str(&format!(
             "kea_lease_expiry_timestamp_seconds{{device=\"{device}\",family=\"ipv4\",hostname=\"{host}\",\
-             ip=\"192.0.2.{}\",mac=\"{}\",subnet_id=\"1\"}} {expires}\n",
-            10 + last,
+             ip=\"{}\",mac=\"{}\",subnet_id=\"1\"}} {expires}\n",
+            leased(last),
             mac::format(World::mac(last)),
         ));
     }
     out
-}
-
-/// The replay's DHCP node exporter: every scrape gets the leases as they are.
-fn exporter() -> io::Result<SocketAddr> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let addr = listener.local_addr()?;
-    std::thread::spawn(move || {
-        for mut s in listener.incoming().flatten() {
-            let mut ask = [0; 1024];
-            let _ = std::io::Read::read(&mut s, &mut ask);
-            let answer = format!(
-                "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n{}",
-                leases()
-            );
-            let _ = std::io::Write::write_all(&mut s, answer.as_bytes());
-        }
-    });
-    Ok(addr)
 }
 
 /// Frames an AP sends a client each second however idle it is (keepalives,
@@ -352,8 +337,8 @@ enum Act {
     RadioUp(usize, usize),
     /// The AP's link drops for so many seconds.
     LinkDown(usize, f64),
-    /// A client on an AP breaks a client guard's rule.
-    Violation(u8, usize, Guard),
+    /// A client breaks a client guard's rule where it is.
+    Violation(u8, Guard),
     /// The first client claims the second's address in ARP, on its own AP:
     /// a sleep proxy answering for it while it sleeps, or not.
     Claim(u8, u8),
@@ -370,7 +355,7 @@ enum Act {
     Measured(usize, u64, u8, Measure),
 }
 
-/// The script, by second of the cycle and in that order; clients by the last
+/// The script, by second of the cycle; clients by the last
 /// byte of their MAC, APs and BSSs by index. A join of a client already
 /// somewhere is a roam.
 const SCRIPT: [(f64, Act); 26] = [
@@ -380,19 +365,19 @@ const SCRIPT: [(f64, Act); 26] = [
     (30.0, Act::EapTimeout(11, 0, 1)),
     (35.0, Act::Leave(7)),
     (40.0, Act::PskMismatch(12, 1, 0)),
-    (45.0, Act::Violation(9, 0, Guard::Arp)),
+    (45.0, Act::Violation(9, Guard::Arp)),
     (47.0, Act::EapFail(2, 1, 1)),
     (50.0, Act::EapFail(10, 1, 1)),
     (53.0, Act::Join(10, 1, 1, -67.0)),
     (60.0, Act::RadioDown(1, 2)),
-    (65.0, Act::Unknown(1)),
     (61.0, Act::Join(8, 1, 1, -61.0)),
-    (70.0, Act::Violation(2, 0, Guard::Ra)),
+    (65.0, Act::Unknown(1)),
+    (70.0, Act::Violation(2, Guard::Ra)),
     (72.0, Act::Claim(services::LEFT, services::LAPTOP)),
     (75.0, Act::Join(7, 1, 0, -74.0)),
     (80.0, Act::RadioUp(1, 2)),
     (86.0, Act::Join(8, 1, 3, -56.0)),
-    (90.0, Act::Violation(9, 0, Guard::Tag)),
+    (90.0, Act::Violation(9, Guard::Tag)),
     (93.0, Act::Claim(services::LEFT, services::LAPTOP)),
     (95.0, Act::Join(3, 0, 1, -63.0)),
     (96.0, Act::HomeBy(services::LEFT, 0, 1, -60.0)),
@@ -401,6 +386,13 @@ const SCRIPT: [(f64, Act); 26] = [
     (100.0, Act::LinkDown(1, 12.0)),
     (110.0, Act::Leave(10)),
 ];
+const _: () = {
+    let mut i = 1;
+    while i < SCRIPT.len() {
+        assert!(SCRIPT[i - 1].0 <= SCRIPT[i].0, "the script is out of order");
+        i += 1;
+    }
+};
 
 struct World {
     start: Instant,
@@ -493,16 +485,21 @@ fn radios(channels: [(u16, u16); 3]) -> Vec<Radio> {
 
 impl World {
     fn new() -> World {
-        let ap = |name, manifest: &str, kernel, booted_s, channels, radio_temps| ApSim {
+        // Each runs the older of the images kept of it.
+        let ap = |name, commits: &str, kernel, up_s: f64, channels, radio_temps| ApSim {
             name,
-            manifest: manifest.to_owned(),
+            manifest: format!(
+                "image:     {}\n{commits}\nhostapd:   {HOSTAPD}",
+                manage::runs(name)
+            ),
             kernel,
-            booted_s,
+            booted: -up_s,
             radio_temps,
             radios: radios(channels),
             events: Vec::new(),
             away_until: 0.0,
             installed: None,
+            guards: GuardConfig::default(),
         };
         let mut w = World {
             start: Instant::now(),
@@ -512,17 +509,17 @@ impl World {
             aps: [
                 ap(
                     "ap1",
-                    "image:     20261024-213000-5f0c2a1-9e1d3b7-ap1\nkernel:    5f0c2a1 kernel: thermal and spectral\nbackports: 9e1d3b7 ath11k: radio hwmon\ndebian-ap: 58e88f8 prep-rootfs: image identity\nhostapd:   2:2.10-21",
+                    "kernel:    5f0c2a1 kernel: thermal and spectral\nbackports: 9e1d3b7 ath11k: radio hwmon\ndebian-ap: 58e88f8 prep-rootfs: image identity",
                     "6.12.57-u6e",
-                    3 * 86_400 + 4_310,
+                    3.05 * 86_400.0,
                     [(6, 20), (36, 80), (37, 160)],
                     true,
                 ),
                 ap(
                     "ap2",
-                    "image:     20261019-090500-c41d77e-2b80f15-ap2\nkernel:    c41d77e kernel: nss qdisc\nbackports: 2b80f15 ath11k: firmware 2.9\ndebian-ap: 33fe039 prep-rootfs: lone AP image\nhostapd:   2:2.10-21",
+                    "kernel:    c41d77e kernel: nss qdisc\nbackports: 2b80f15 ath11k: firmware 2.9\ndebian-ap: 33fe039 prep-rootfs: lone AP image",
                     "6.12.52-u6e",
-                    9 * 3_600 + 1_200,
+                    9.3 * 3_600.0,
                     [(6, 20), (149, 80), (69, 160)],
                     false,
                 ),
@@ -648,8 +645,7 @@ impl World {
             Act::EapFail(last, ap, bss) => {
                 let (mac, bss) = (World::mac(last), bss as u16);
                 self.event(ap, EventKind::EapStart { mac, bss });
-                let why = "Not authorized for Wi-Fi: group membership required";
-                self.radius.reject(now_ms(), last, ap, why);
+                self.radius.reject(now_ms(), last, ap);
                 self.event(ap, EventKind::EapFail { mac, bss });
             }
             Act::EapTimeout(last, ap, bss) => {
@@ -707,7 +703,7 @@ impl World {
                 self.event(ap, EventKind::RadioUp { phy });
             }
             Act::ApReboot(ap, secs) => {
-                self.aps[ap].away_until = self.start.elapsed().as_secs_f64() + secs;
+                self.aps[ap].reboot(self.start.elapsed().as_secs_f64(), secs);
                 let on: Vec<usize> = (0..self.clients.len())
                     .filter(|&i| self.clients[i].at.is_some_and(|(a, _)| a == ap))
                     .collect();
@@ -803,54 +799,60 @@ impl World {
                 let join = Act::Join(last, home, home_bss, signal);
                 self.later.push((self.t + 1.0, join));
             }
-            Act::Violation(last, ap, guard) => {
-                let at = find(self, last).and_then(|i| self.clients[i].at);
-                let (ifname, _, _, vlan) = BSSS[at.map_or(1, |(_, b)| b)];
-                let (ip, detail, dropped) = match guard {
-                    Guard::Arp => (
-                        Some(IpAddr::from([192, 0, 2, 13])),
-                        "claims 192.0.2.13, bound to 00:00:5e:ef:10:03".to_owned(),
-                        false,
-                    ),
-                    Guard::Tag => (None, "sends frames tagged for VLAN 0".to_owned(), true),
-                    _ => (
+            Act::Violation(last, guard) => {
+                let ip = leased(services::PHONE);
+                let (ip, detail) = match guard {
+                    Guard::Arp => {
+                        let owner = mac::format(World::mac(services::PHONE));
+                        (Some(ip), format!("claims {ip}, bound to {owner}"))
+                    }
+                    Guard::Source => (Some(ip), format!("sends from {ip}")),
+                    Guard::Tag => (None, "sends frames tagged for VLAN 0".into()),
+                    Guard::Dhcp => (None, "answers as a DHCP server".into()),
+                    Guard::Ra => (
                         None,
                         "advertises itself as a router: a default route for 1800 s, the prefix 2001:db8:66::/64"
-                            .to_owned(),
-                        false,
+                            .into(),
                     ),
                 };
-                let v = Violation {
-                    guard,
-                    mac: World::mac(last),
-                    ifname: ifname.into(),
-                    vlan,
-                    ip,
-                    detail,
-                    dropped,
-                    repeats: 2,
-                };
-                self.event(ap, EventKind::GuardViolation(v));
+                self.violate(last, guard, ip, detail, 2);
             }
             Act::Claim(proxy, owner) => {
-                let Some((ap, bss)) = find(self, proxy).and_then(|i| self.clients[i].at) else {
-                    return;
-                };
-                let (ifname, _, _, vlan) = BSSS[bss];
-                let ip = services::leased(owner);
-                let v = Violation {
-                    guard: Guard::Arp,
-                    mac: World::mac(proxy),
-                    ifname: ifname.into(),
-                    vlan,
-                    ip: Some(ip.into()),
-                    detail: format!("claims {ip}, bound to {}", mac::format(World::mac(owner))),
-                    dropped: false,
-                    repeats: 1,
-                };
-                self.event(ap, EventKind::GuardViolation(v));
+                let ip = leased(owner);
+                let owner = mac::format(World::mac(owner));
+                let detail = format!("claims {ip}, bound to {owner}");
+                self.violate(proxy, Guard::Arp, Some(ip), detail, 1);
             }
         }
+    }
+
+    /// The client `last` breaks the rule of `guard`, if it is on an AP, whose
+    /// guards drop the frame on a VLAN they enforce on.
+    fn violate(
+        &mut self,
+        last: u8,
+        guard: Guard,
+        ip: Option<Ipv4Addr>,
+        detail: String,
+        repeats: u32,
+    ) {
+        let Some(c) = self.clients.iter().find(|c| c.last == last) else {
+            return;
+        };
+        let (Some((ap, bss)), vlan) = (c.at, c.vlan) else {
+            return;
+        };
+        let v = Violation {
+            guard,
+            mac: World::mac(last),
+            ifname: BSSS[bss].0.into(),
+            vlan,
+            ip: ip.map(Into::into),
+            detail,
+            dropped: self.aps[ap].guards.enforce.contains(&vlan),
+            repeats,
+        };
+        self.event(ap, EventKind::GuardViolation(v));
     }
 
     /// Runs the script and the counters up to now.
@@ -959,7 +961,7 @@ impl World {
                     connected_s: t - c.since,
                     t,
                 };
-                flows::client(&traffic, if full { usize::MAX } else { flows::TOP })
+                flows::client(&traffic, if full { usize::MAX } else { FLOWS_LISTED })
             })
             .collect();
         Flows {
@@ -1068,9 +1070,11 @@ impl World {
             }
             CommandKind::Steer { target_bssid, .. } => {
                 let (i, bss) = here?;
-                // Only a BSS on a radio that is up is in the neighbor reports.
+                // Only a BSS of its SSID, on a radio that is up, is in the
+                // neighbor reports.
+                let same = |b: usize| BSSS[b].1 == BSSS[bss].1;
                 let target = (0..self.aps.len()).find_map(|a| {
-                    let b = (0..BSSS.len()).find(|&b| bssid(a, b) == target_bssid)?;
+                    let b = (0..BSSS.len()).find(|&b| bssid(a, b) == target_bssid && same(b))?;
                     let up = self.t >= self.aps[a].away_until && self.aps[a].radios[BSSS[b].2].up;
                     up.then_some((a, b))
                 });
@@ -1136,11 +1140,8 @@ impl World {
             .iter()
             .filter(|c| c.at.is_some_and(|(a, b)| a == ap && BSSS[b].2 == i));
         let busy = FOREIGN_BUSY[i] / 200.0 + 0.04 * clients.count() as f64;
-        let at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
         let t = self.t;
-        Ok(spectrum::frame(radio, &r, busy, t, at_ms, &mut || {
+        Ok(spectrum::frame(radio, &r, busy, t, now_ms(), &mut || {
             self.noise()
         }))
     }
@@ -1152,7 +1153,7 @@ impl World {
         let Some(a) = self.aps.iter_mut().find(|a| a.name == name) else {
             return;
         };
-        a.away_until = self.t + secs;
+        a.reboot(self.t, secs);
         if !image.contains("-bad-") {
             let rest: Vec<&str> = a.manifest.lines().skip(1).collect();
             a.manifest = format!("image:     {image}\n{}", rest.join("\n"));
@@ -1213,7 +1214,7 @@ impl World {
         caps.sort_by_key(|(m, _)| *m);
         Snapshot {
             seq,
-            uptime_s: a.booted_s + t as u32,
+            uptime_s: (a.uptime_ms(t) / 1000) as u32,
             load_milli: (120.0 + 90.0 * (t / 17.0).sin().abs() + 40.0 * jitter) as u32,
             mem_avail_kb: 212_000 - (t as u32 % 600) * 3,
             nss_load_pct: (2.0 + load / 12e6 + 2.0 * jitter).clamp(1.0, 60.0) as u8,
@@ -1245,13 +1246,6 @@ impl World {
             offload_held: false,
         }
     }
-}
-
-/// Milliseconds since the epoch.
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn bssid(ap: usize, bss: usize) -> [u8; 6] {
@@ -1374,13 +1368,13 @@ async fn agent(
     let (mut rd, mut wr) = tokio::io::split(link);
     let mut chunk = [0; 4096];
     let hello = {
-        let w = world.lock().unwrap_or_else(|e| e.into_inner());
+        let w = locked(&world);
         let a = &w.aps[ap];
         Hello {
             ap: a.name.into(),
             manifest: a.manifest.clone(),
             kernel: a.kernel.into(),
-            hostapd: "2:2.10-21".into(),
+            hostapd: HOSTAPD.into(),
             agent: env!("CARGO_PKG_VERSION").into(),
         }
     };
@@ -1403,14 +1397,10 @@ async fn agent(
     let mut capture = None::<tools::Capture>;
     let mut chunks = interval(Duration::from_secs(1));
     let mut mdns = services::Sent::default();
-    let unix_s = || {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
-    };
+    let unix_s = || now_ms() / 1000;
     let flows = |seq: &mut u64, full| {
         *seq += 1;
-        let mut w = world.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = locked(&world);
         AgentMsg::Flows(w.flows(ap, *seq, full))
     };
     loop {
@@ -1455,10 +1445,7 @@ async fn agent(
                         limits = Some(given.clone());
                         sent_states = None;
                     }
-                    let done = world
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .command(ap, cmd.id, &cmd.kind);
+                    let done = locked(&world).command(ap, cmd.id, &cmd.kind);
                     if let Some((ok, detail)) = done {
                         let r = CommandResult {
                             id: cmd.id,
@@ -1469,11 +1456,7 @@ async fn agent(
                     }
                 }
                 CtlMsg::SpectrumStart { radio } => {
-                    let can = world
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .spectrum(ap, &radio)
-                        .map(|_| "started");
+                    let can = locked(&world).spectrum(ap, &radio).map(|_| "started");
                     if can.is_ok() {
                         scans.insert(radio.clone());
                     }
@@ -1494,6 +1477,7 @@ async fn agent(
                     };
                     send(&mut wr, &state).await?;
                 }
+                CtlMsg::Guards(g) => locked(&world).aps[ap].guards = g,
                 // The guards bind what they are seeded with.
                 CtlMsg::SeedBindings(b) => send(&mut wr, &AgentMsg::Bindings(b)).await?,
                 CtlMsg::CaptureStart(req) if capture.is_some() => {
@@ -1536,20 +1520,18 @@ async fn agent(
                         radios: radios.collect(),
                         detail: "set in place".into(),
                     };
-                    world.lock().unwrap_or_else(|e| e.into_inner()).aps[ap].installed =
-                        Some(c.sha256);
+                    locked(&world).aps[ap].installed = Some(c.sha256);
                     send(&mut wr, &AgentMsg::ConfigApplied(applied)).await?;
                 }
-                _ => {}
             }
         }
         tokio::select! {
             () = sleep_until(next) => {
-                if world.lock().unwrap_or_else(|e| e.into_inner()).away(ap) {
+                if locked(&world).away(ap) {
                     return Err(io::Error::other("link down by the script"));
                 }
                 seq += 1;
-                let snap = world.lock().unwrap_or_else(|e| e.into_inner()).snapshot(ap, seq);
+                let snap = locked(&world).snapshot(ap, seq);
                 let msg = match (&last, want_key) {
                     (Some(prev), false) => delta::diff(prev, &snap).map(AgentMsg::Delta),
                     _ => None,
@@ -1564,8 +1546,8 @@ async fn agent(
                 }
                 (last, want_key) = (Some(snap), false);
                 let read = {
-                    let w = world.lock().unwrap_or_else(|e| e.into_inner());
-                    let boot_ms = u64::from(w.aps[ap].booted_s) * 1000 + (w.t * 1000.0) as u64;
+                    let w = locked(&world);
+                    let boot_ms = w.aps[ap].uptime_ms(w.t);
                     let at = |l: u8| w.clients.iter().find(|c| c.last == l).and_then(|c| c.at);
                     services::table(w.t, boot_ms, ap, at)
                 };
@@ -1581,11 +1563,11 @@ async fn agent(
             _ = events.tick() => {
                 // Looked at here too: the snapshot ticks follow the
                 // controller's cadence, slow while nobody watches.
-                if world.lock().unwrap_or_else(|e| e.into_inner()).away(ap) {
+                if locked(&world).away(ap) {
                     return Err(io::Error::other("link down by the script"));
                 }
                 let due = {
-                    let mut w = world.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut w = locked(&world);
                     w.advance();
                     std::mem::take(&mut w.aps[ap].events)
                 };
@@ -1596,7 +1578,7 @@ async fn agent(
             _ = frames.tick(), if !scans.is_empty() => {
                 let mut stopped = Vec::new();
                 for radio in &scans {
-                    let frame = world.lock().unwrap_or_else(|e| e.into_inner()).spectrum(ap, radio);
+                    let frame = locked(&world).spectrum(ap, radio);
                     match frame {
                         Ok(f) => send(&mut wr, &AgentMsg::Spectrum(f)).await?,
                         // A radio that went down ends its scan, as the helper would.
@@ -1655,22 +1637,23 @@ async fn main() -> io::Result<()> {
         .find(|a| !a.starts_with("--"))
         .map_or("127.0.0.1:8080", String::as_str);
     let public = |pem| Identity::from_pem(pem).map(|i| mac::hex(&i.public_key()));
-    // The actions' decisions and the clients' history, kept for the next
-    // replay like a controller's.
-    let policy = std::env::temp_dir().join("u6e-replay-policy.json");
-    let history = std::env::temp_dir().join("u6e-replay-history");
-    let (remote, clone) = rf::repository()?;
-    // Its signing key and kept images, the staging of one made up.
-    let managed = std::env::temp_dir().join("u6e-replay-manage");
-    // OpenBao's token, as the controller's timer keeps it.
-    let bao_token = std::env::temp_dir().join("u6e-replay-bao-token");
+    let dir = std::env::temp_dir().join("u6e-replay");
+    std::fs::create_dir_all(&dir)?;
+    // Before another replay's files are made afresh under it.
+    let Some(_ours) = file::try_lock(&dir.join("lock"))? else {
+        let why = format!("another replay runs in {}", dir.display());
+        return Err(io::Error::other(why));
+    };
+    let (remote, clone) = rf::repository(&dir.join("site"))?;
+    let managed = dir.join("managed");
+    let sections = manage::sections(&managed)?;
+    // The tokens, as the controller's timer and the role install them.
+    let (bao_token, ha_token) = (managed.join("bao-token"), managed.join("ha-token"));
     std::fs::write(&bao_token, vlans::TOKEN)?;
-    // Home Assistant's token, as the role installs it.
-    let token = std::env::temp_dir().join("u6e-replay-ha-token");
-    std::fs::write(&token, "replay-token\n")?;
+    std::fs::write(&ha_token, "replay-token\n")?;
     let world = Arc::new(Mutex::new(World::new()));
-    let mapping = Arc::clone(&world.lock().unwrap_or_else(|e| e.into_inner()).bao);
-    mapping.lock().unwrap_or_else(|e| e.into_inner()).down = bao_down;
+    let mapping = Arc::clone(&locked(&world).bao);
+    locked(&mapping).down = bao_down;
     if refused {
         vlans::refuse(&mapping);
     }
@@ -1681,14 +1664,15 @@ async fn main() -> io::Result<()> {
     let config = format!(
         "listen_agents = \"127.0.0.1:0\"\nlisten_http = \"127.0.0.1:0\"\nlisten_metrics = \"127.0.0.1:0\"\n\
          public_origin = \"http://{web}\"\npolicy_path = \"{}\"\nhistory_path = \"{}\"\n\
-         captures_path = \"{}\"\nsocket = \"{}\"\n\
-         [aps.ap1]\npublic_key = \"{}\"\naddress = \"192.0.2.16\"\n\
-         [aps.ap2]\npublic_key = \"{}\"\naddress = \"192.0.2.17\"\n{}\
+         traffic_path = \"{}\"\ncaptures_path = \"{}\"\nsocket = \"{}\"\n\
+         [aps.ap1]\npublic_key = \"{}\"\naddress = \"{}\"\n\
+         [aps.ap2]\npublic_key = \"{}\"\naddress = \"{}\"\n{}\
          [rf]\nremote = \"{}\"\nrepo = \"{}\"\nfile = \"{}\"\n\
          [rf.channels.ZZ]\n\"24\" = [{{ channels = \"1-13\" }}]\n\
          \"5\" = [{{ channels = \"36-48\" }}, {{ channels = \"52-64\", dfs = true }}, \
          {{ channels = \"149-177\" }}]\n\
          \"6\" = [{{ channels = \"1-93\" }}]\n\
+         [guards]\nenforce = [{ENFORCED}]\n\
          [leases]\nexporters = [\"{}\"]\n\
          [radius]\nloki = \"{}\"\nselector = '{{job=\"radius-auth\"}}'\n\
          [presence]\nurl = \"https://127.0.0.1:{}\"\nca = \"{}/ca.pem\"\ntoken = \"{}\"\n\
@@ -1696,21 +1680,24 @@ async fn main() -> io::Result<()> {
          {{ mac = \"{}\", name = \"spare_phone\" }}]\n\
          [mac_auth]\nurl = \"https://127.0.0.1:{}\"\nca = \"{}/ca.pem\"\ntoken = \"{}\"\n\
          path = \"mac-auth\"\nvlans = [{}]\nssids = [\"{}\"]\n[ui]\n{}",
-        policy.display(),
-        history.display(),
+        dir.join("policy.json").display(),
+        dir.join("history").display(),
+        dir.join("traffic").display(),
         managed.join("captures").display(),
         managed.join("sock").display(),
         public(KEY_AP1).map_err(io::Error::other)?,
+        ap_address(0),
         public(KEY_AP2).map_err(io::Error::other)?,
-        manage::sections(&managed)?,
+        ap_address(1),
+        sections,
         remote.display(),
         clone.display(),
         rf::FILE,
-        exporter()?,
+        plain::serve("text/plain", |_| leases())?,
         radius::serve(Arc::clone(&world))?,
         ha::serve(ha_down).await?.port(),
         https::TLS,
-        token.display(),
+        ha_token.display(),
         mac::format(World::mac(7)),
         mac::format(World::mac(10)),
         bao::serve(mapping).await?.port(),
@@ -1731,7 +1718,8 @@ async fn main() -> io::Result<()> {
         u6e_controller::start(&config, &identity, timing, Arc::new(Names), Some(stager)).await?;
     let user = HeaderValue::from_static(if admin { "operator" } else { "viewer" });
     let groups = HeaderValue::from_str(&config.admin_group).map_err(io::Error::other)?;
-    let laptop = HeaderValue::from_static("192.0.2.12");
+    let laptop = leased(services::LAPTOP).to_string();
+    let laptop = HeaderValue::from_str(&laptop).map_err(io::Error::other)?;
     let signed_in = move |mut req: Request| {
         let h = req.headers_mut();
         h.insert(USER_HEADER, user.clone());
@@ -1758,16 +1746,13 @@ async fn main() -> io::Result<()> {
             eprintln!("replay: web listener: {e}");
         }
     });
-    rf::seed(
-        &c.state,
-        &mut world.lock().unwrap_or_else(|e| e.into_inner()),
-    );
+    rf::seed(&c.state, &mut locked(&world));
     for (ap, pem) in [KEY_AP1, KEY_AP2].into_iter().enumerate() {
         let world = Arc::clone(&world);
         tokio::spawn(async move {
             // An AP that drops reconnects, as the real agent does.
             loop {
-                while world.lock().unwrap_or_else(|e| e.into_inner()).away(ap) {
+                while locked(&world).away(ap) {
                     sleep(Duration::from_secs(1)).await;
                 }
                 if let Err(e) = agent(c.agents, ap, pem, Arc::clone(&world)).await {

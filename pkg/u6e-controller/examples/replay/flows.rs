@@ -10,8 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use u6e_proto::msg::{ClientFlows, Flow};
 
-/// The largest connections a summary carries per client.
-pub const TOP: usize = 8;
+use crate::leased;
 
 const TCP: u8 = 6;
 const UDP: u8 = 17;
@@ -64,7 +63,7 @@ fn flow(tr: &Traffic, i: usize, share: f64) -> Flow {
     let own = if v6 {
         doc6(0x10, 0, tr.last.into())
     } else {
-        Ipv4Addr::new(192, 0, 2, 10 + tr.last).into()
+        leased(tr.last).into()
     };
     let host = ((i * 37 + last * 11) % 253 + 1) as u8;
     let remote = |port: u16| -> IpAddr {

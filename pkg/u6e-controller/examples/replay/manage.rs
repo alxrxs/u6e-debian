@@ -18,23 +18,29 @@ use std::time::Duration;
 use aws_lc_rs::digest;
 use tokio::time::sleep;
 use u6e_controller::images::{Kept, PAYLOADS};
-use u6e_controller::stage::{Log, Stage, Staged, Target};
+use u6e_controller::stage::{Log, STAGED, Stage, Staged, Target};
 use u6e_proto::mac;
 
-use crate::World;
 use crate::keys::KEY_SIGNING;
+use crate::{World, ap_address, locked};
 
 /// How long a staging takes, and the link stays down after it.
 const STAGING: Duration = Duration::from_secs(4);
 const REBOOT_S: f64 = 15.0;
 
-/// The images each AP gets: what it runs, and a newer one.
+/// The images kept of each AP: the one it runs, then a newer one.
 pub const IMAGES: [(&str, &str); 4] = [
     ("ap1", "20261024-213000-5f0c2a1-9e1d3b7-ap1"),
     ("ap1", "20261031-090000-6a1b2c3-9e1d3b7-ap1"),
     ("ap2", "20261019-090500-c41d77e-2b80f15-ap2"),
     ("ap2", "20261031-090100-6a1b2c3-bad-ap2"),
 ];
+
+/// The image `ap` runs at the start.
+pub fn runs(ap: &str) -> &'static str {
+    let mine = IMAGES.iter().find(|(name, _)| *name == ap);
+    mine.expect("every AP has images").1
+}
 
 fn write(path: &Path, body: &[u8], mode: u32) -> io::Result<()> {
     fs::write(path, body)?;
@@ -50,7 +56,8 @@ pub fn sections(dir: &Path) -> io::Result<String> {
     for (ap, id) in IMAGES {
         let image = images.join(id);
         fs::create_dir_all(&image)?;
-        let mut manifest = format!("ap:        {ap} (u6e-{ap}, 192.0.2.16/24)\n");
+        let address = ap_address(usize::from(ap == "ap2"));
+        let mut manifest = format!("ap:        {ap} (u6e-{ap}, {address}/24)\n");
         for name in PAYLOADS {
             let body = format!("{name} of {id}");
             write(&image.join(name), body.as_bytes(), 0o600)?;
@@ -89,12 +96,12 @@ impl Stage for SimStage {
         Box::pin(async move {
             log(format!("{}: disarmed, rebooting into stock", target.ap));
             sleep(STAGING / 2).await;
-            for name in ["u6e.zimg", "u6e.dtb", "u6e.initrd", "u6e.k64"] {
+            for (name, _, _) in STAGED {
                 log(format!("{name}: 64 of 64 KiB written, 1 extent(s)"));
             }
             sleep(STAGING / 2).await;
             log(format!("{}: rebooting into {}", target.ap, image.id));
-            let mut w = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut w = locked(&self.0);
             w.reboot(&target.ap, &image.id, REBOOT_S);
             Staged::Done
         })
