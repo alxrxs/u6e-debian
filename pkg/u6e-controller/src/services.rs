@@ -24,6 +24,7 @@
 //! an AP sends past those is dropped, and counted with what the AP itself
 //! dropped for room. An AP's table goes with its session.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use serde_json::{Map, Value, json};
@@ -35,23 +36,26 @@ use u6e_proto::msg::{
 
 use crate::timeline::{ServiceChange as Change, ServiceTurn};
 
-/// Misses in a row that make a device one that stopped answering.
+/// Misses in a row that make a device one that stopped answering: multicast
+/// over Wi-Fi is not acknowledged, so one or two are lost on a good link too.
 pub const SILENT_AFTER: u16 = 3;
-/// The service events kept.
+/// The service events kept: days of them at a site whose services come and go
+/// a few times an hour, in well under a megabyte.
 pub const EVENTS: usize = 1000;
-/// Service types whose instances are named anew now and then: their
-/// comings and goings are no change.
+/// Service types whose instances are named anew now and then (Apple's nearby
+/// presence, remote pairing and device sync): their comings and goings are no
+/// change.
 const ROTATING: [&str; 3] = [
     "_nearbypresence._tcp.local",
     "_remotepairing._tcp.local",
     "_apple-mobdev2._tcp.local",
 ];
 /// An instance heard for less than this is not yet one whose comings and
-/// goings are changes.
+/// goings are changes: a device that just started announces, withdraws and
+/// renames its services for its first minutes.
 const SETTLED_MS: u64 = 10 * 60 * 1000;
 /// The service type whose TXT records group speakers (a stereo pair).
 const AIRPLAY: &str = "_airplay._tcp.local";
-const RAOP: &str = "_raop._tcp.local";
 
 type OfferKey = ([u8; 6], String);
 type QueryKey = ([u8; 6], String, u16);
@@ -66,31 +70,70 @@ pub struct Table {
     pub queries: BTreeMap<QueryKey, MdnsQuery>,
     pub packets: u64,
     pub malformed: u64,
+    /// The entries there was no room for, at the AP or here.
     pub evicted: u64,
     pub limited: u64,
     pub at_ms: u64,
+    /// Those of them there was no room for here, over the AP's whole session.
+    refused: u64,
 }
 
 impl Table {
     /// The offers that live (not withdrawn, TTL not run out) and miss every
     /// query in a row now.
     pub fn silent(&self, now_ms: u64) -> usize {
-        let silent = |o: &&MdnsOffer| o.live(now_ms) && o.missed_in_row >= SILENT_AFTER;
+        let silent = |o: &&MdnsOffer| Standing::of(o, now_ms) == Standing::Silent;
         self.offers.values().filter(silent).count()
     }
 }
 
-/// How an offer stands, as the site sees it.
+/// How an offer stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Status {
+enum Standing {
     Gone,
     /// Past its TTL, and nobody asked for it since.
     Unconfirmed,
+    /// It missed every query in a row lately, [`SILENT_AFTER`] or more.
+    Silent,
+    /// It missed the queries for it and never answered one.
+    Missing,
     Answering,
-    /// Missing every query since `since_ms`.
-    Silent {
-        since_ms: u64,
-    },
+}
+
+impl Standing {
+    fn of(o: &MdnsOffer, now_ms: u64) -> Standing {
+        if o.withdrawn.is_some() {
+            Standing::Gone
+        } else if !o.live(now_ms) {
+            Standing::Unconfirmed
+        } else if o.missed_in_row >= SILENT_AFTER {
+            Standing::Silent
+        } else if o.answered_ms.is_none() && o.missed > 0 {
+            Standing::Missing
+        } else {
+            Standing::Answering
+        }
+    }
+
+    /// As the UI reads it.
+    fn name(self) -> &'static str {
+        match self {
+            Standing::Gone => "gone",
+            Standing::Unconfirmed => "unconfirmed",
+            Standing::Silent => "silent",
+            Standing::Missing => "missing",
+            Standing::Answering => "answering",
+        }
+    }
+}
+
+/// An offer at the last look: how it stood, since when it was silent if it
+/// was, and its device's home.
+#[derive(Debug)]
+struct Seen {
+    standing: Standing,
+    silent_since: Option<u64>,
+    home: String,
 }
 
 fn change_name(c: Change) -> &'static str {
@@ -117,10 +160,7 @@ pub struct Services {
     aps: BTreeMap<String, Table>,
     /// Each device's home, as the last look left it.
     home: BTreeMap<[u8; 6], String>,
-    /// Each offer's status at the last look, and its home then.
-    status: HashMap<OfferKey, (Status, String)>,
-    /// The APs whose whole table came since the last look.
-    fresh: BTreeSet<String>,
+    status: HashMap<OfferKey, Seen>,
     /// Each AirPlay offer's group as it last told it, kept while a member
     /// of that group is at the site: a pair stays one while a member is
     /// silent, gone or forgotten.
@@ -159,6 +199,16 @@ fn retime(s: &mut Read, at_ms: u64) {
     }
 }
 
+/// Puts `v` under `k` in a table of at most `max` entries; 1 when it did not
+/// fit.
+fn put<K: Ord, V>(table: &mut BTreeMap<K, V>, k: K, v: V, max: usize) -> u64 {
+    if table.len() >= max && !table.contains_key(&k) {
+        return 1;
+    }
+    table.insert(k, v);
+    0
+}
+
 impl Services {
     pub fn ap(&self, ap: &str) -> Option<&Table> {
         self.aps.get(ap)
@@ -174,8 +224,10 @@ impl Services {
         retime(&mut s, at_ms);
         let table = self.aps.entry(ap.to_owned()).or_default();
         if s.full {
-            *table = Table::default();
-            self.fresh.insert(ap.to_owned());
+            *table = Table {
+                refused: table.refused,
+                ..Table::default()
+            };
         }
         for k in s.gone {
             match k {
@@ -191,26 +243,20 @@ impl Services {
             }
         }
         for d in s.devices {
-            if table.devices.len() < MDNS_DEVICES || table.devices.contains_key(&d.mac) {
-                table.devices.insert(d.mac, d);
-            }
+            table.refused += put(&mut table.devices, d.mac, d, MDNS_DEVICES);
         }
         for o in s.offers {
             let k = (o.mac, o.instance.clone());
-            if table.offers.len() < MDNS_OFFERS || table.offers.contains_key(&k) {
-                table.offers.insert(k, o);
-            }
+            table.refused += put(&mut table.offers, k, o, MDNS_OFFERS);
         }
         for q in s.queries {
             let k = (q.mac, q.name.clone(), q.qtype);
-            if table.queries.len() < MDNS_QUERIES || table.queries.contains_key(&k) {
-                table.queries.insert(k, q);
-            }
+            table.refused += put(&mut table.queries, k, q, MDNS_QUERIES);
         }
         (table.packets, table.malformed) = (s.packets, s.malformed);
-        (table.evicted, table.limited) = (s.evicted, s.limited);
+        (table.evicted, table.limited) = (s.evicted.saturating_add(table.refused), s.limited);
         table.at_ms = at_ms;
-        self.watch(at_ms)
+        self.look(at_ms, s.full.then_some(ap))
     }
 
     /// Forgets what `ap` said: its session ended.
@@ -264,43 +310,34 @@ impl Services {
     /// Looks at the site's offers at `now_ms`: what changed since the last
     /// look becomes an event.
     pub fn watch(&mut self, now_ms: u64) -> Vec<Event> {
+        self.look(now_ms, None)
+    }
+
+    /// The look, `fresh` being the AP whose whole table just came.
+    fn look(&mut self, now_ms: u64, fresh: Option<&str>) -> Vec<Event> {
         let site = self.site();
-        let mut seen: HashMap<OfferKey, (Status, String)> = HashMap::new();
+        let mut seen: HashMap<OfferKey, Seen> = HashMap::new();
         let mut out = Vec::new();
         for (ap, o) in &site.offers {
             let key = (o.mac, o.instance.clone());
             // Counts of another AP, or begun again, are no change.
-            let was = self
-                .status
-                .get(&key)
-                .filter(|(_, home)| home == ap && !self.fresh.contains(*ap));
-            let was = was.map(|(status, _)| *status);
-            let now = if o.withdrawn.is_some() {
-                Status::Gone
-            } else if !o.live(now_ms) {
-                Status::Unconfirmed
-            } else if o.missed_in_row >= SILENT_AFTER {
-                let since_ms = match was {
-                    Some(Status::Silent { since_ms }) => since_ms,
-                    _ => o.missed_ms.unwrap_or(now_ms),
-                };
-                Status::Silent { since_ms }
-            } else {
-                Status::Answering
-            };
-            let change = match (was, now) {
-                (
-                    Some(Status::Answering | Status::Silent { .. } | Status::Unconfirmed),
-                    Status::Gone,
-                ) => Some(match o.withdrawn {
+            let was = (self.status.get(&key)).filter(|w| w.home == *ap && fresh != Some(*ap));
+            let since = was.and_then(|w| w.silent_since);
+            let now = Standing::of(o, now_ms);
+            let change = match (was.map(|w| w.standing), now) {
+                (None | Some(Standing::Gone), Standing::Gone) => None,
+                (Some(_), Standing::Gone) => Some(match o.withdrawn {
                     Some(Withdrawn::Goodbye) => Change::Goodbye,
                     _ => Change::Gone,
                 }),
-                (Some(Status::Gone), Status::Answering | Status::Silent { .. }) => {
-                    Some(Change::Back)
+                (_, Standing::Unconfirmed) => None,
+                (Some(Standing::Gone), _) => Some(Change::Back),
+                (Some(Standing::Answering | Standing::Missing), Standing::Silent) => {
+                    Some(Change::Silent)
                 }
-                (Some(Status::Answering), Status::Silent { .. }) => Some(Change::Silent),
-                (Some(Status::Silent { .. }), Status::Answering) => Some(Change::Answering),
+                (Some(Standing::Silent), Standing::Answering | Standing::Missing) => {
+                    Some(Change::Answering)
+                }
                 _ => None,
             };
             let settled = !ROTATING.contains(&o.service.to_ascii_lowercase().as_str())
@@ -309,12 +346,9 @@ impl Services {
             let change = change.filter(|c| settled || quiet(c));
             if let Some(change) = change {
                 let wifi = site.device(o.mac).is_some_and(|d| d.wifi);
-                let silent_ms = match (change, was) {
-                    (Change::Answering, Some(Status::Silent { since_ms })) => {
-                        Some(now_ms.saturating_sub(since_ms))
-                    }
-                    _ => None,
-                };
+                let silent_ms = since
+                    .filter(|_| change == Change::Answering)
+                    .map(|since| now_ms.saturating_sub(since));
                 out.push(Event {
                     at_ms: now_ms,
                     mac: o.mac,
@@ -330,7 +364,17 @@ impl Services {
                     },
                 });
             }
-            seen.insert(key, (now, (*ap).to_owned()));
+            let silent_since =
+                (now == Standing::Silent).then(|| since.or(o.missed_ms).unwrap_or(now_ms));
+            let home = (*ap).to_owned();
+            seen.insert(
+                key,
+                Seen {
+                    standing: now,
+                    silent_since,
+                    home,
+                },
+            );
         }
         let home: BTreeMap<[u8; 6], String> = site
             .devices
@@ -348,14 +392,18 @@ impl Services {
             .collect();
         self.members
             .retain(|_, m| alive.contains(&(m.by, m.id.clone())));
-        while self.members.len() > MDNS_OFFERS {
-            let oldest = (self.members.iter())
-                .min_by_key(|(_, m)| m.seen_ms)
-                .map(|(k, _)| k.clone());
-            oldest.map(|k| self.members.remove(&k));
+        // The APs' tables bound what is told now, so what is over their
+        // room is of members not heard since, the longest first.
+        let room = MDNS_OFFERS * self.aps.len();
+        if self.members.len() > room {
+            let mut ages: Vec<_> = self.members.iter().collect();
+            ages.sort_by_key(|(_, m)| Reverse(m.seen_ms));
+            let old: Vec<OfferKey> = ages[room..].iter().map(|(k, _)| (*k).clone()).collect();
+            for k in old {
+                self.members.remove(&k);
+            }
         }
         (self.status, self.home) = (seen, home);
-        self.fresh.clear();
         for e in &out {
             self.events.push_back(e.clone());
         }
@@ -496,27 +544,12 @@ pub fn instance_label(instance: &str) -> String {
     out
 }
 
-fn macs(list: &[[u8; 6]]) -> Value {
-    list.iter().map(|m| Value::from(mac::format(*m))).collect()
-}
-
-/// How an offer stands at `now_ms`, as the UI reads it.
-fn offer_status(o: &MdnsOffer, now_ms: u64) -> &'static str {
-    if o.withdrawn.is_some() {
-        "gone"
-    } else if !o.live(now_ms) {
-        "unconfirmed"
-    } else if o.missed_in_row >= SILENT_AFTER {
-        "silent"
-    } else if o.answered_ms.is_some() || o.missed == 0 {
-        "answering"
-    } else {
-        "missing"
-    }
+fn macs<'a>(list: impl IntoIterator<Item = &'a [u8; 6]>) -> Value {
+    let named = list.into_iter().map(|m| Value::from(mac::format(*m)));
+    named.collect()
 }
 
 fn offer_json(o: &MdnsOffer, now_ms: u64) -> Value {
-    let status = offer_status(o, now_ms);
     let txt: Map<String, Value> = (o.txt.iter())
         .map(|(k, v)| (k.clone(), Value::from(v.as_str())))
         .collect();
@@ -534,7 +567,7 @@ fn offer_json(o: &MdnsOffer, now_ms: u64) -> Value {
             Withdrawn::Goodbye => "goodbye",
             Withdrawn::Unanswered => "unanswered",
         }),
-        "status": status,
+        "status": Standing::of(o, now_ms).name(),
         "answered": o.answered,
         "missed": o.missed,
         "missed_in_row": o.missed_in_row,
@@ -645,8 +678,8 @@ pub fn view(
         .map(|(t, (offer, ask))| {
             json!({
                 "service": t,
-                "offered_by": offer.iter().map(|m| mac::format(*m)).collect::<Vec<_>>(),
-                "asked_by": ask.iter().map(|m| mac::format(*m)).collect::<Vec<_>>(),
+                "offered_by": macs(offer),
+                "asked_by": macs(ask),
             })
         })
         .collect();
@@ -655,7 +688,6 @@ pub fn view(
         "devices": devices,
         "groups": groups(services, &site, device, now_ms),
         "services": services_json,
-        "targets": targets(&site),
     })
 }
 
@@ -686,14 +718,17 @@ fn aps_json(services: &Services, now_ms: u64) -> Value {
 /// `gid` (the AirPlay group, which a stereo pair's members share), else its
 /// `tsid` (the timing group, which they share too); both are read, as which
 /// one a HomePod pair sets is to be seen on the real pair. Each member is
-/// the group as its offer last told it, with how that offer stands now
-/// (`gone` once no AP holds it) and since when a silent one has been; a
-/// group shows while one of its members is at `site`.
+/// the group as its offer last told it, with how that offer stands now, as
+/// `site` has it, else as the member's home does (`gone` once no AP holds
+/// it), and since when a silent one has been; a group shows while one of its
+/// members is at `site`.
 fn groups(services: &Services, site: &Site, device: Option<[u8; 6]>, now_ms: u64) -> Value {
     let here: BTreeSet<[u8; 6]> = site.devices.iter().map(|(_, d)| d.mac).collect();
-    let offers: BTreeMap<(&[u8; 6], &str), &MdnsOffer> = (site.offers.iter())
-        .map(|(_, o)| ((&o.mac, o.instance.as_str()), *o))
-        .collect();
+    let whole = services.site();
+    let offers: BTreeMap<(&[u8; 6], &str), (&str, &MdnsOffer)> =
+        (whole.offers.iter().chain(&site.offers))
+            .map(|(ap, o)| ((&o.mac, o.instance.as_str()), (*ap, *o)))
+            .collect();
     let mut by_group: BTreeMap<(&str, &str), Vec<(&OfferKey, &Member)>> = BTreeMap::new();
     for (k, m) in &services.members {
         by_group.entry((m.by, &m.id)).or_default().push((k, m));
@@ -709,20 +744,19 @@ fn groups(services: &Services, site: &Site, device: Option<[u8; 6]>, now_ms: u64
                 .and_then(|(_, m)| m.name.clone());
             let members: Vec<Value> = (ms.iter())
                 .map(|(k, m)| {
-                    let status = (offers.get(&(&k.0, k.1.as_str())))
-                        .map_or("gone", |o| offer_status(o, now_ms));
-                    let since = match services.status.get(*k) {
-                        Some((Status::Silent { since_ms }, _)) if status == "silent" => {
-                            Some(*since_ms)
-                        }
-                        _ => None,
-                    };
+                    let held = offers.get(&(&k.0, k.1.as_str()));
+                    let standing = held.map_or(Standing::Gone, |(_, o)| Standing::of(o, now_ms));
+                    // The look's word is of the counts of the member's home.
+                    let since = held
+                        .filter(|_| standing == Standing::Silent)
+                        .and_then(|(ap, _)| services.status.get(*k).filter(|s| s.home == *ap))
+                        .and_then(|s| s.silent_since);
                     json!({
                         "mac": mac::format(k.0),
                         "instance": k.1,
                         "label": instance_label(&k.1),
                         "leader": m.leader,
-                        "status": status,
+                        "status": standing.name(),
                         "since": since,
                     })
                 })
@@ -732,19 +766,6 @@ fn groups(services: &Services, site: &Site, device: Option<[u8; 6]>, now_ms: u64
         })
         .collect();
     Value::Array(list)
-}
-
-/// The devices offering AirPlay (video or audio).
-fn targets(site: &Site) -> Value {
-    let set: BTreeSet<[u8; 6]> = (site.offers.iter())
-        .filter(|(_, o)| {
-            o.service.eq_ignore_ascii_case(AIRPLAY) || o.service.eq_ignore_ascii_case(RAOP)
-        })
-        .map(|(_, o)| o.mac)
-        .collect();
-    set.into_iter()
-        .map(|m| Value::from(mac::format(m)))
-        .collect()
 }
 
 /// The view `/api/services/see` serves: for each of `to`'s offers, `from`'s
@@ -808,6 +829,8 @@ mod tests {
     /// T0.
     const T0: u64 = 1_800_000_000_000;
     const BOOT: u64 = 1_000_000;
+
+    const RAOP: &str = "_raop._tcp.local";
 
     fn device(mac: [u8; 6], wifi: bool, last: u64) -> MdnsDevice {
         MdnsDevice {
@@ -1155,9 +1178,12 @@ mod tests {
         let mut many = pair_table();
         (many.queries[0].missed_by, many.queries[0].unlisted) = (vec![], 3);
         s2.apply("ap1", many, T0);
-        let site2 = s2.site();
-        let right2: Vec<Outcome> = see(&site2, PHONE, RIGHT).iter().map(|v| v.2).collect();
-        assert_eq!(right2, [Outcome::Unlisted]);
+        assert_eq!(see(&s2.site(), PHONE, RIGHT)[0].2, Outcome::Unlisted);
+        // One on none of the lists, which hold them all.
+        many = pair_table();
+        many.queries[0].missed_by = vec![];
+        s2.apply("ap1", many, T0);
+        assert_eq!(see(&s2.site(), PHONE, RIGHT)[0].2, Outcome::Unclear);
         let none: Vec<Outcome> = see(&site, LEFT, RIGHT).iter().map(|v| v.2).collect();
         assert!(none.iter().all(|o| *o == Outcome::NotAsked));
     }
@@ -1175,7 +1201,7 @@ mod tests {
     }
 
     #[test]
-    fn the_view_names_groups_targets_and_relations() {
+    fn the_view_names_groups_and_relations() {
         let mut s = Services::default();
         let mut table = pair_table();
         table.devices.push(device([2, 0, 0, 0, 0, 9], false, BOOT));
@@ -1195,7 +1221,6 @@ mod tests {
         );
         assert_eq!(group["members"][0]["leader"], true);
         assert_eq!(group["members"][0]["label"], "Left");
-        assert_eq!(v["targets"].as_array().unwrap().len(), 2);
         assert_eq!(v["services"][0]["asked_by"][0], "02:00:00:00:00:01");
         assert_eq!(v["aps"]["ap1"]["devices"], 4);
         // One device: it and those it relates to, not the bystander.
@@ -1307,14 +1332,92 @@ mod tests {
         assert!(s.members.is_empty());
     }
 
+    /// Two APs hear a pair on the uplink; ap1, its home, counts misses that
+    /// ap2 does not. ap2's own table shows ap2's counts, and a member only
+    /// ap1 holds as ap1 has it.
     #[test]
-    fn an_ap_cannot_hold_more_than_the_caps() {
+    fn an_aps_own_view_of_a_group_is_of_its_own_counts() {
         let mut s = Services::default();
-        let devices = (0..MDNS_DEVICES as u16 + 5)
-            .map(|i| device([2, 9, 0, 0, (i >> 8) as u8, i as u8], true, BOOT))
-            .collect();
-        s.apply("ap1", full(devices, vec![], vec![]), T0);
-        assert_eq!(s.ap("ap1").unwrap().devices.len(), MDNS_DEVICES);
+        let wired = |offers| {
+            let devices = vec![device(LEFT, false, BOOT), device(RIGHT, false, BOOT)];
+            full(devices, offers, vec![])
+        };
+        let mut right = offer(RIGHT, "Right", "G", false);
+        (right.missed_in_row, right.missed_ms) = (3, Some(BOOT - 1000));
+        let left = offer(LEFT, "Left", "G", true);
+        s.apply("ap1", wired(vec![left.clone(), right.clone()]), T0);
+        right.missed_ms = Some(BOOT - 5000);
+        s.apply("ap2", wired(vec![right]), T0);
+        assert_eq!(s.homes()[&RIGHT], "ap1");
+        let members = |ap| {
+            let v = view(&s, ap, None, &Names, T0);
+            let ms = v["groups"][0]["members"].as_array().cloned().unwrap();
+            let of = |m: &Value| (m["status"].clone(), m["since"].clone());
+            ms.iter().map(of).collect::<Vec<_>>()
+        };
+        let answers = (json!("answering"), Value::Null);
+        let since = (json!("silent"), json!(T0 - 1000));
+        assert_eq!(members(None), [answers.clone(), since.clone()]);
+        assert_eq!(members(Some("ap1")), [answers.clone(), since]);
+        // Silent by ap2's counts too, which say not since when.
+        assert_eq!(
+            members(Some("ap2")),
+            [answers, (json!("silent"), Value::Null)]
+        );
+    }
+
+    fn nth(i: usize) -> [u8; 6] {
+        [2, 9, 0, 0, (i >> 8) as u8, i as u8]
+    }
+
+    #[test]
+    fn an_ap_cannot_hold_more_than_the_caps_and_what_did_not_fit_is_counted() {
+        let mut s = Services::default();
+        let devices = (0..MDNS_DEVICES + 5).map(|i| device(nth(i), true, BOOT));
+        let offers = (0..MDNS_OFFERS + 3).map(|i| offer(nth(i), "Speaker", "G", false));
+        let queries = (0..MDNS_QUERIES + 2).map(|i| browse(nth(i)));
+        let mut read = full(devices.collect(), offers.collect(), queries.collect());
+        read.evicted = 7;
+        s.apply("ap1", read, T0);
+        let t = s.ap("ap1").unwrap();
+        let sizes = (t.devices.len(), t.offers.len(), t.queries.len());
+        assert_eq!(sizes, (MDNS_DEVICES, MDNS_OFFERS, MDNS_QUERIES));
+        assert_eq!(t.evicted, 7 + 5 + 3 + 2);
+        // A whole table that fits takes nothing back from the count.
+        s.apply("ap1", pair_table(), T0);
+        assert_eq!(s.ap("ap1").unwrap().evicted, 10);
+        // An entry it holds is changed even in a full table.
+        let offers = (0..MDNS_OFFERS).map(|i| offer(nth(i), "Speaker", "G", false));
+        s.apply("ap1", full(vec![], offers.collect(), vec![]), T0);
+        let mut last = offer(nth(MDNS_OFFERS - 1), "Speaker", "G", false);
+        last.port = 1;
+        let key = (last.mac, last.instance.clone());
+        let delta = Read {
+            now_ms: BOOT,
+            offers: vec![last],
+            ..Read::default()
+        };
+        s.apply("ap1", delta, T0);
+        assert_eq!(s.ap("ap1").unwrap().offers[&key].port, 1);
+    }
+
+    /// More members of one group than the APs' tables hold: the ones heard
+    /// now all stay, and of those gone the ones heard last.
+    #[test]
+    fn a_groups_members_are_bounded_and_the_present_ones_stay() {
+        let mut s = Services::default();
+        let table = |range: std::ops::Range<usize>| {
+            let at = |i: usize| nth(i / 4);
+            let devices = range.clone().step_by(4).map(|i| device(at(i), true, BOOT));
+            let offers = range.map(|i| offer(at(i), &format!("S{i:03}"), "G", false));
+            full(devices.collect(), offers.collect(), vec![])
+        };
+        s.apply("ap1", table(400..600), T0);
+        s.apply("ap1", table(200..400), T0 + 1000);
+        s.apply("ap1", table(0..200), T0 + 2000);
+        assert_eq!(s.members.len(), MDNS_OFFERS);
+        let since = |t| s.members.values().filter(|m| m.seen_ms == T0 + t).count();
+        assert_eq!((since(2000), since(1000)), (200, MDNS_OFFERS - 200));
     }
 
     #[test]
