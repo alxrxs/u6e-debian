@@ -115,23 +115,23 @@ fn add_class<H: Host>(
         &leaf(major, minor),
     ]);
     q.extend(qdisc.split(' ').map(String::from));
-    if let Err(e) = h.tc(&q) {
-        let _ = h.tc(&argv(&[
-            "class",
-            "del",
-            "dev",
-            dev,
-            "classid",
-            &id(major, minor),
-        ]));
-        return Err(e);
+    h.tc(&q).map(drop).map_err(|e| {
+        let class = ["class", "del", "dev", dev, "classid", &id(major, minor)];
+        taken_back(e, h.tc(&argv(&class)))
+    })
+}
+
+/// `why` a step failed, with what taking back the ones before it left.
+fn taken_back<T>(why: String, undone: Result<T, String>) -> String {
+    match undone {
+        Ok(_) => why,
+        Err(e) => format!("{why}; taking back what was made: {e}"),
     }
-    Ok(())
 }
 
 fn del_class<H: Host>(h: &mut H, c: &Class) -> Result<(), String> {
     let cid = id(c.major, c.minor);
-    h.tc(&argv(&[
+    let leaf = h.tc(&argv(&[
         "qdisc",
         "del",
         "dev",
@@ -140,9 +140,22 @@ fn del_class<H: Host>(h: &mut H, c: &Class) -> Result<(), String> {
         &cid,
         "handle",
         &leaf(c.major, c.minor),
-    ]))?;
+    ]));
+    // A leaf an earlier try took is no reason to keep the class.
     h.tc(&argv(&["class", "del", "dev", &c.dev, "classid", &cid]))
         .map(drop)
+        .map_err(|e| leaf.err().unwrap_or(e))
+}
+
+/// Deletes the classes `gone`. One the firmware will not let go stays in
+/// `classes`, what is in place, and so is tried again by the next sync.
+fn del_classes<H: Host>(h: &mut H, gone: Vec<Class>, classes: &mut Vec<Class>) {
+    for c in gone {
+        if let Err(e) = del_class(h, &c) {
+            eprintln!("u6e-shaper: {} class {}: {e}", c.dev, id(c.major, c.minor));
+            classes.push(c);
+        }
+    }
 }
 
 fn change_class<H: Host>(
@@ -205,13 +218,14 @@ fn build<H: Host>(h: &mut H, dev: &str, major: u16) -> Result<(), String> {
     let rest = add_class(h, dev, major, &format!("{major:x}:"), TOP, LINE_KBIT)
         .and_then(|()| add_class(h, dev, major, &id(major, TOP), DEFAULT, LINE_KBIT));
     if let Err(e) = rest {
-        let _ = del_root(h, dev);
+        let e = taken_back(e, del_root(h, dev));
         return Err(format!("the NSS firmware refused {dev}'s tree: {e}"));
     }
     Ok(())
 }
 
-/// The bytes `tc` counted for class `major:minor` of `dev`.
+/// The bytes `tc` counted for class `major:minor` of `dev`; 0 when it shows
+/// none, which the agent then says is not enforced.
 fn class_bytes<H: Host>(h: &mut H, dev: &str, major: u16, minor: u16) -> u64 {
     let out = h.tc(&argv(&[
         "-s",
@@ -222,7 +236,10 @@ fn class_bytes<H: Host>(h: &mut H, dev: &str, major: u16, minor: u16) -> u64 {
         "classid",
         &id(major, minor),
     ]));
-    let out = out.unwrap_or_default();
+    let out = out.unwrap_or_else(|e| {
+        eprintln!("u6e-shaper: {dev} class {}: {e}", id(major, minor));
+        String::new()
+    });
     let sent = out.split("Sent ").nth(1).and_then(|r| r.split(' ').next());
     sent.and_then(|n| n.parse().ok()).unwrap_or(0)
 }
@@ -337,18 +354,22 @@ fn place<H: Host>(
         }
     }
     if result.is_err() {
-        for c in &added {
-            let _ = del_class(h, c);
-        }
+        // A rate that will not go back stays in the state as it is.
         for (i, kbit) in changed {
-            let c = classes[i].clone();
-            let _ = change_class(h, &c.dev, c.major, c.minor, kbit);
-            classes[i].kbit = kbit;
+            let c = &mut classes[i];
+            match change_class(h, &c.dev, c.major, c.minor, kbit) {
+                Ok(()) => c.kbit = kbit,
+                Err(e) => eprintln!("u6e-shaper: {} class {}: {e}", c.dev, id(c.major, c.minor)),
+            }
         }
         for (i, kbit) in defaults {
-            let _ = change_class(h, &trees[i].dev.name, DOWN, DEFAULT, kbit);
-            trees[i].default_kbit = kbit;
+            let t = &mut trees[i];
+            match change_class(h, &t.dev.name, DOWN, DEFAULT, kbit) {
+                Ok(()) => t.default_kbit = kbit,
+                Err(e) => eprintln!("u6e-shaper: {}'s default class: {e}", t.dev.name),
+            }
         }
+        del_classes(h, added, classes);
     } else {
         classes.extend(added);
     }
@@ -440,30 +461,18 @@ pub fn sync<H: Host>(h: &mut H, cur: &State, spec: &Spec, away: bool) -> Result<
         .filter(|t| cur.trees.contains(t))
         .cloned()
         .collect();
-    let mut classes: Vec<Class> = cur
+    let want: Vec<&Class> = plans
+        .iter()
+        .filter(|p| !refused.contains_key(&p.target))
+        .flat_map(|p| &p.classes)
+        .collect();
+    let (mut classes, stale): (Vec<Class>, Vec<Class>) = cur
         .classes
         .iter()
         .filter(|c| on_tree(c, &kept))
         .cloned()
-        .collect();
-    let want: Vec<Class> = plans
-        .iter()
-        .filter(|p| !refused.contains_key(&p.target))
-        .flat_map(|p| p.classes.clone())
-        .collect();
-    let mut stale = Vec::new();
-    classes.retain(|c| {
-        let keep = want.iter().any(|w| same(w, c));
-        if !keep {
-            stale.push(c.clone());
-        }
-        keep
-    });
-    for c in &stale {
-        if let Err(e) = del_class(h, c) {
-            eprintln!("u6e-shaper: {} class {}: {e}", c.dev, id(c.major, c.minor));
-        }
-    }
+        .partition(|c| want.iter().any(|w| same(w, c)));
+    del_classes(h, stale, &mut classes);
     for p in &plans {
         if !refused.contains_key(&p.target)
             && let Err(e) = place(h, p, &mut classes, &mut trees)
@@ -663,6 +672,8 @@ pub mod tests {
         pub table: Option<String>,
         pub decel: Vec<String>,
         pub refuse: Vec<String>,
+        /// The class ids it does not let go.
+        pub stuck: Vec<String>,
         pub log: Vec<String>,
         pub nft_fails: bool,
     }
@@ -708,8 +719,13 @@ pub mod tests {
                         return Err("RTNETLINK answers: No space left on device".into());
                     }
                     assert!(self.roots.contains(d), "a class on {d} without a tree");
-                    self.classes.insert((d.into(), c.into()));
+                    if !self.classes.insert((d.into(), c.into())) {
+                        return Err("RTNETLINK answers: File exists".into());
+                    }
                     Ok(String::new())
+                }
+                ["class", "del", "dev", _, "classid", c] if self.stuck.iter().any(|s| s == c) => {
+                    Err("RTNETLINK answers: Device or resource busy".into())
                 }
                 ["class", "del", "dev", d, "classid", c] => {
                     self.classes.remove(&(d.into(), c.into()));
@@ -867,6 +883,26 @@ pub mod tests {
         assert!(h.roots.is_empty(), "{:?}", h.roots);
         assert!(!out.built && out.state.trees.is_empty());
         assert_eq!(h.table, None);
+    }
+
+    #[test]
+    fn a_class_the_firmware_keeps_stays_in_the_state_until_it_goes() {
+        let mut h = Fake::new();
+        let mut both = spec();
+        both.clients.push(u6e_proto::shaper::ClientSpec {
+            mac: [2, 0, 0, 0, 0, 2],
+            rate: rate(Some(1_000), None),
+            ssid: 0,
+        });
+        let first = synced(&mut h, &State::default(), &both);
+        h.stuck.push("1:1001".into());
+        let one = synced(&mut h, &first.state, &spec());
+        // Limited again meanwhile, it is not made a second time.
+        let again = synced(&mut h, &one.state, &both);
+        assert!(again.state.outcomes.iter().all(|o| o.ok), "{again:?}");
+        h.stuck.clear();
+        synced(&mut h, &one.state, &spec());
+        assert!(!h.classes.contains(&("wlan5".into(), "1:1001".into())));
     }
 
     #[test]
