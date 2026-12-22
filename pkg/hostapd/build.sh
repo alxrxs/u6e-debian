@@ -76,7 +76,9 @@ sed -i '/^Bump-DEFAULT_BSS_MAX_COUNT-to-1000.patch$/d; /^CVE-2024-5290-lib_engin
 # answered and kept per STA, a STA's classification applied by the service on
 # qos_mgmt_socket, asked one line at a time without hostapd waiting, a request
 # answered within 0.5 s and the service told again what the STA has when it
-# may hold something else; and the VLANs of vlan_file kept over a DISABLE and
+# may hold something else, and MSCS asked for in a (Re)Association Request
+# accepted without the service, which is asked once the STA is authorized and
+# whose refusal cancels it; and the VLANs of vlan_file kept over a DISABLE and
 # ENABLE, which had put a STA's VLAN in a bridge of its own.
 # Upstream commits newer than REV, unchanged: 77d1229c5 (eapol-logoff-restart),
 # an EAPOL authenticator that stayed stopped after an EAPOL-Logoff when the STA

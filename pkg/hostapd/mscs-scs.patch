@@ -1,4 +1,4 @@
-From 88fb2b5e7874407c0e10ea98fde655c5192f02eb Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrei-Alexandru Bleortu <me@andrei-z.com>
 Date: Wed, 2 Dec 2026 14:20:26 +0200
 Subject: [PATCH] AP: MSCS and SCS requests answered, the classification left
@@ -53,6 +53,17 @@ again loses its streams, and the service is told to remove whatever it
 may hold of the STA once it is done with the line it has; a BSS that
 starts flushes the service's classification of it.
 
+A STA may also ask for MSCS in its (Re)Association Request, and is then
+answered with an MSCS Descriptor element in the (Re)Association Response
+(11.25.3). An association is not to wait for the service, nor fail
+because of it, and with IEEE 802.1X the VLAN is not known yet. So a
+request that passes the same checks as an MSCS Request frame is accepted
+in the response, and the service is asked as for any other change once the
+STA is authorized. When the service refuses, cannot be reached, or does
+not answer within 10 s, the session is canceled with an unsolicited MSCS
+Response frame, which an AP may send at any time; an "ok" until then
+confirms it.
+
 The data path is the service's: hostapd sends the STA's BSS, VLAN ID and
 address, its MSCS session (UP bitmap, UP limit, stream timeout in ms,
 TCLAS mask) and its SCS classifiers (SCSID, UP, mask, addresses, ports,
@@ -61,7 +72,9 @@ priorities. The new hwsim tests run such a service, which records the
 lines, applies them and answers as a test tells it: requests accepted,
 refused and answered late, a STA that leaves before a late answer, a
 service that would serve connections in parallel, the frames after
-DISABLE/ENABLE and after MSCS and SCS are turned off.
+DISABLE/ENABLE and after MSCS and SCS are turned off, MSCS asked for in
+an Association Request and in an FT Reassociation Request, with a service
+that accepts, refuses, answers late, and does not answer.
 
 Assisted-by: Claude:claude-opus-5-5
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
@@ -69,25 +82,25 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  hostapd/Android.mk              |    1 +
  hostapd/Makefile                |    1 +
  hostapd/config_file.c           |    7 +
- hostapd/hostapd.conf            |   24 +
+ hostapd/hostapd.conf            |   27 +
  src/ap/Makefile                 |    1 +
  src/ap/ap_config.c              |    3 +
  src/ap/ap_config.h              |    3 +
  src/ap/beacon.c                 |    6 +
- src/ap/hostapd.c                |    7 +
- src/ap/ieee802_11.c             |    7 +
+ src/ap/hostapd.c                |    6 +
+ src/ap/ieee802_11.c             |   11 +
  src/ap/ieee802_11_shared.c      |    5 +
- src/ap/mscs_scs.c               | 1039 +++++++++++++++++++++++++++++++
- src/ap/mscs_scs.h               |   91 +++
- src/ap/sta_info.c               |    2 +
- src/ap/sta_info.h               |    5 +
+ src/ap/mscs_scs.c               | 1160 +++++++++++++++++++++++++++++++
+ src/ap/mscs_scs.h               |  116 ++++
+ src/ap/sta_info.c               |    5 +
+ src/ap/sta_info.h               |   13 +
  src/drivers/driver.h            |   10 +
  src/drivers/driver_nl80211.c    |   32 +
  src/drivers/driver_nl80211.h    |    2 +
- tests/hwsim/test_ap_mscs_scs.py |  360 +++++++++++
+ tests/hwsim/test_ap_mscs_scs.py |  513 ++++++++++++++
  wpa_supplicant/Android.mk       |    1 +
  wpa_supplicant/Makefile         |    1 +
- 21 files changed, 1608 insertions(+)
+ 21 files changed, 1924 insertions(+)
  create mode 100644 src/ap/mscs_scs.c
  create mode 100644 src/ap/mscs_scs.h
  create mode 100644 tests/hwsim/test_ap_mscs_scs.py
@@ -135,10 +148,10 @@ index 6b6fa5143..cc213cda2 100644
  	} else {
  		wpa_printf(MSG_ERROR,
 diff --git a/hostapd/hostapd.conf b/hostapd/hostapd.conf
-index 551df07f7..0d3600c66 100644
+index f4e63d0a3..c6f825665 100644
 --- a/hostapd/hostapd.conf
 +++ b/hostapd/hostapd.conf
-@@ -3737,6 +3737,30 @@ own_ip_addr=127.0.0.1
+@@ -3740,6 +3740,33 @@ own_ip_addr=127.0.0.1
  # 1 = enabled
  #enable_dscp_policy_capa=0
  #
@@ -159,7 +172,10 @@ index 551df07f7..0d3600c66 100644
 +# within 0.5 s of its request: with the service's answer, or, without an "ok"
 +# by then, its Add and Change declined (a Remove always succeeds); hostapd then
 +# sends the STA's classification again, so that the service holds what the STA
-+# was answered with, and a STA that leaves gets a del.
++# was answered with, and a STA that leaves gets a del. MSCS requested in the
++# (Re)Association Request is accepted in the response without the service, which
++# is asked once the STA is authorized; if it does not say "ok", hostapd cancels
++# the session with an unsolicited MSCS Response frame.
 +# Both are advertised (Extended Capabilities bits 85 and 54) only with PMF and
 +# a socket. 0 = disabled (default), 1 = enabled
 +#mscs=0
@@ -210,7 +226,7 @@ index ba9b548fc..0c37ae593 100644
  
  	unsigned int gas_max_peers;
 diff --git a/src/ap/beacon.c b/src/ap/beacon.c
-index 098d69b37..60ec20928 100644
+index 011d15926..26af3b6c9 100644
 --- a/src/ap/beacon.c
 +++ b/src/ap/beacon.c
 @@ -35,6 +35,7 @@
@@ -221,7 +237,7 @@ index 098d69b37..60ec20928 100644
  
  
  #ifdef NEED_AP_MLME
-@@ -2857,6 +2858,11 @@ int ieee802_11_build_ap_params(struct hostapd_data *hapd,
+@@ -2860,6 +2861,11 @@ int ieee802_11_build_ap_params(struct hostapd_data *hapd,
  		}
  	}
  
@@ -234,7 +250,7 @@ index 098d69b37..60ec20928 100644
  	if (hapd->conf->mld_ap) {
  		params->mld_ap = true;
 diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
-index 337bb4d03..f4f48cc44 100644
+index 337bb4d03..183d58efc 100644
 --- a/src/ap/hostapd.c
 +++ b/src/ap/hostapd.c
 @@ -58,6 +58,7 @@
@@ -263,17 +279,16 @@ index 337bb4d03..f4f48cc44 100644
  	if (hapd->driver && hapd->driver->set_operstate)
  		hapd->driver->set_operstate(hapd->drv_priv, 1);
  
-@@ -4222,6 +4227,8 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
+@@ -4222,6 +4227,7 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
  #endif /* CONFIG_IEEE80211BE */
  
  	sta->post_csa_sa_query = 0;
-+	/* A (re)association ends the MSCS and SCS streams of the one before */
-+	hostapd_mscs_scs_sta_removed(hapd, sta);
++	hostapd_mscs_scs_new_assoc(hapd, sta);
  
  #ifdef CONFIG_P2P
  	if (sta->p2p_ie == NULL && !sta->no_p2p_set) {
 diff --git a/src/ap/ieee802_11.c b/src/ap/ieee802_11.c
-index c1814069c..b83e4d932 100644
+index c1814069c..a3016a6e9 100644
 --- a/src/ap/ieee802_11.c
 +++ b/src/ap/ieee802_11.c
 @@ -63,6 +63,7 @@
@@ -284,7 +299,18 @@ index c1814069c..b83e4d932 100644
  
  
  #ifdef CONFIG_FILS
-@@ -8982,6 +8983,12 @@ static int handle_action(struct hostapd_data *hapd,
+@@ -7750,6 +7751,10 @@ rsnxe_done:
+ 		p = hostapd_eid_vendor_vht(hapd, p);
+ #endif /* CONFIG_IEEE80211AC */
+ 
++	if (sta && status_code == WLAN_STATUS_SUCCESS)
++		p = hostapd_eid_mscs_assoc_resp(hapd, sta, p, buf + buflen - p,
++						ies, ies_len);
++
+ 	if (sta && (sta->flags & WLAN_STA_WMM))
+ 		p = hostapd_eid_wmm(hapd, p);
+ 
+@@ -8982,6 +8987,12 @@ static int handle_action(struct hostapd_data *hapd,
  		hostapd_handle_radio_measurement(hapd, (const u8 *) mgmt, len);
  		return 1;
  #endif /* CONFIG_NO_RRM */
@@ -298,7 +324,7 @@ index c1814069c..b83e4d932 100644
  	case WLAN_ACTION_PROTECTED_EHT:
  		ieee802_11_rx_protected_eht_action(hapd, mgmt, len);
 diff --git a/src/ap/ieee802_11_shared.c b/src/ap/ieee802_11_shared.c
-index e7f70c43c..2df144c7b 100644
+index 563b4faa8..f02195a2b 100644
 --- a/src/ap/ieee802_11_shared.c
 +++ b/src/ap/ieee802_11_shared.c
 @@ -21,6 +21,7 @@
@@ -309,7 +335,7 @@ index e7f70c43c..2df144c7b 100644
  #include "ieee802_11.h"
  
  
-@@ -429,6 +430,8 @@ static void hostapd_ext_capab_byte(struct hostapd_data *hapd, u8 *pos, int idx,
+@@ -440,6 +441,8 @@ static void hostapd_ext_capab_byte(struct hostapd_data *hapd, u8 *pos, int idx,
  	case 6: /* Bits 48-55 */
  		if (hapd->conf->ssid.utf8_ssid)
  			*pos |= 0x01; /* Bit 48 - UTF-8 SSID */
@@ -318,7 +344,7 @@ index e7f70c43c..2df144c7b 100644
  		break;
  	case 7: /* Bits 56-63 */
  		break;
-@@ -474,6 +477,8 @@ static void hostapd_ext_capab_byte(struct hostapd_data *hapd, u8 *pos, int idx,
+@@ -485,6 +488,8 @@ static void hostapd_ext_capab_byte(struct hostapd_data *hapd, u8 *pos, int idx,
  		if (mbssid_complete)
  			*pos |= 0x01; /* Bit 80 - Complete List of NonTxBSSID
  				       * Profiles */
@@ -329,10 +355,10 @@ index e7f70c43c..2df144c7b 100644
  #ifdef CONFIG_SAE_PK
 diff --git a/src/ap/mscs_scs.c b/src/ap/mscs_scs.c
 new file mode 100644
-index 000000000..cb9c31a7a
+index 000000000..29d6a5cc2
 --- /dev/null
 +++ b/src/ap/mscs_scs.c
-@@ -0,0 +1,1039 @@
+@@ -0,0 +1,1160 @@
 +/*
 + * hostapd / MSCS and SCS (Wi-Fi QoS Management) for an AP
 + *
@@ -356,6 +382,11 @@ index 000000000..cb9c31a7a
 + * the STA was answered with (a late "ok", a lost answer, a Remove the service
 + * did not confirm), the STA's classification is sent again, and a STA that
 + * leaves has the service remove whatever it may hold.
++ *
++ * A (Re)Association Request may ask for MSCS as well. The service has no part
++ * in the association: hostapd accepts a request that it can apply in the
++ * (Re)Association Response, asks the service once the STA is authorized, and
++ * its VLAN known, and cancels the session if the service does not apply it.
 + */
 +
 +#include "utils/includes.h"
@@ -606,28 +637,58 @@ index 000000000..cb9c31a7a
 +}
 +
 +
++/* The MSCS Descriptor element of a request, or NULL unless it has exactly one
++ * with the fixed fields */
++static const struct element * get_mscs_desc(const u8 *pos, size_t len)
++{
++	const struct element *elem, *desc = NULL;
++
++	for_each_element_extid(elem, WLAN_EID_EXT_MSCS_DESCRIPTOR, pos, len) {
++		if (desc)
++			return NULL;
++		desc = elem;
++	}
++	return desc && desc->datalen >= MSCS_DESC_FIXED_LEN ? desc : NULL;
++}
++
++
++/* The session that an MSCS Descriptor element asks for with Add or Change */
++static u16 parse_mscs_session(const struct element *desc,
++			      struct mscs_session **res)
++{
++	struct mscs_session session;
++	u16 status;
++
++	os_memset(&session, 0, sizeof(session));
++	session.up_bitmap = desc->data[2];
++	session.up_limit = desc->data[3] & 0x07;
++	session.stream_timeout = WPA_GET_LE32(&desc->data[4]);
++	if (!session.up_bitmap || !session.stream_timeout)
++		return WLAN_STATUS_INVALID_PARAMETERS;
++	status = parse_mscs_tclas_mask(desc->data + MSCS_DESC_FIXED_LEN,
++				       desc->datalen - MSCS_DESC_FIXED_LEN,
++				       &session.classifier_mask);
++	if (status != WLAN_STATUS_SUCCESS)
++		return status;
++	*res = os_memdup(&session, sizeof(session));
++	return *res ? WLAN_STATUS_SUCCESS :
++		WLAN_STATUS_INSUFFICIENT_TCLAS_PROCESSING_RESOURCES;
++}
++
++
 +/* Checks an MSCS Request against the STA's session into w: the session the
 + * STA is to have (none for a Remove). SUCCESS means the service is to be
 + * asked. */
 +static u16 handle_mscs_req(struct sta_info *sta, const u8 *pos, size_t len,
 +			   struct qos_mgmt_work *w)
 +{
-+	const struct element *elem;
-+	const u8 *desc = NULL;
-+	size_t desc_len = 0;
-+	struct mscs_session session;
-+	u16 status;
++	const struct element *desc;
 +
-+	for_each_element_extid(elem, WLAN_EID_EXT_MSCS_DESCRIPTOR, pos, len) {
-+		if (desc)
-+			return WLAN_STATUS_INVALID_PARAMETERS;
-+		desc = elem->data;
-+		desc_len = elem->datalen;
-+	}
-+	if (!desc || desc_len < MSCS_DESC_FIXED_LEN)
++	desc = get_mscs_desc(pos, len);
++	if (!desc)
 +		return WLAN_STATUS_INVALID_PARAMETERS;
 +
-+	w->mscs_type = desc[1];
++	w->mscs_type = desc->data[1];
 +	if (w->mscs_type == SCS_REQ_REMOVE)
 +		return sta->mscs ? WLAN_STATUS_SUCCESS :
 +			WLAN_STATUS_REQUEST_DECLINED;
@@ -636,21 +697,7 @@ index 000000000..cb9c31a7a
 +	if ((w->mscs_type == SCS_REQ_ADD) != !sta->mscs)
 +		return WLAN_STATUS_REQUEST_DECLINED;
 +
-+	os_memset(&session, 0, sizeof(session));
-+	session.up_bitmap = desc[2];
-+	session.up_limit = desc[3] & 0x07;
-+	session.stream_timeout = WPA_GET_LE32(&desc[4]);
-+	if (!session.up_bitmap || !session.stream_timeout)
-+		return WLAN_STATUS_INVALID_PARAMETERS;
-+	status = parse_mscs_tclas_mask(desc + MSCS_DESC_FIXED_LEN,
-+				       desc_len - MSCS_DESC_FIXED_LEN,
-+				       &session.classifier_mask);
-+	if (status != WLAN_STATUS_SUCCESS)
-+		return status;
-+	w->mscs = os_memdup(&session, sizeof(session));
-+	if (!w->mscs)
-+		return WLAN_STATUS_INSUFFICIENT_TCLAS_PROCESSING_RESOURCES;
-+	return WLAN_STATUS_SUCCESS;
++	return parse_mscs_session(desc, &w->mscs);
 +}
 +
 +
@@ -934,6 +981,31 @@ index 000000000..cb9c31a7a
 +}
 +
 +
++/* The STA's MSCS session becomes mscs, or ends with NULL, by an answer to a
++ * request of its own or by qm_cancel_mscs() */
++static void set_mscs(struct sta_info *sta, struct mscs_session *mscs)
++{
++	os_free(sta->mscs);
++	sta->mscs = mscs;
++	sta->mscs_assoc_state = MSCS_ASSOC_NONE;
++}
++
++
++/* The service did not apply the STA's classification: a session accepted in
++ * the (Re)Association Response and not confirmed since is canceled with an
++ * unsolicited MSCS Response frame (11.25.3). Returns whether there was one. */
++static bool qm_cancel_mscs(struct hostapd_data *hapd, struct sta_info *sta)
++{
++	if (sta->mscs_assoc_state != MSCS_ASSOC_ASKED)
++		return false;
++	wpa_printf(MSG_INFO, "MSCS: " MACSTR " canceled",
++		   MAC2STR(sta->addr));
++	set_mscs(sta, NULL);
++	send_mscs_resp(hapd, sta, 0, WLAN_STATUS_TCLAS_PROCESSING_TERMINATED);
++	return true;
++}
++
++
 +/* Answers the STA of the request w: with what it asked for when the service
 + * applied it, otherwise only its Removes succeed and the rest is declined.
 + * The STA then has what it was answered with. */
@@ -959,13 +1031,11 @@ index 000000000..cb9c31a7a
 +			 * confirmed it (11.25.3) */
 +			status = WLAN_STATUS_TCLAS_PROCESSING_TERMINATED;
 +			removed = !applied;
-+			os_free(sta->mscs);
-+			sta->mscs = NULL;
++			set_mscs(sta, NULL);
 +			wpa_printf(MSG_INFO, "MSCS: " MACSTR " removed",
 +				   MAC2STR(sta->addr));
 +		} else if (status == WLAN_STATUS_SUCCESS && applied) {
-+			os_free(sta->mscs);
-+			sta->mscs = w->mscs;
++			set_mscs(sta, w->mscs);
 +			w->mscs = NULL;
 +			wpa_printf(MSG_INFO, "MSCS: " MACSTR
 +				   " UP bitmap 0x%02x limit %u stream timeout %u TU classifier mask 0x%02x",
@@ -1096,12 +1166,16 @@ index 000000000..cb9c31a7a
 +	if (sta && res == QM_OK) {
 +		/* The service holds the line; is that what the STA has? */
 +		line = sta_line(w->hapd, sta);
-+		if (line && os_strcmp(line, w->line) == 0)
++		if (line && os_strcmp(line, w->line) == 0) {
 +			sta->qm_stale = false;
-+		else
++			sta->mscs_assoc_state = MSCS_ASSOC_NONE;
++		} else {
 +			qm_sync(w->hapd, sta);
++		}
 +		os_free(line);
-+	} else if (sta && res == QM_UNKNOWN && w->kind == QM_FRAME) {
++	} else if (sta && (w->kind == QM_FRAME ||
++			   qm_cancel_mscs(w->hapd, sta)) &&
++		   res == QM_UNKNOWN) {
 +		qm_sync(w->hapd, sta);
 +	}
 +
@@ -1208,6 +1282,8 @@ index 000000000..cb9c31a7a
 +		/* Nothing reached the service */
 +		if (ask && w->kind == QM_FRAME)
 +			qm_answer(w, false);
++		else if (w->kind == QM_SYNC && (sta = qm_sta(w)))
++			qm_cancel_mscs(w->hapd, sta);
 +		qm_free(w);
 +	}
 +}
@@ -1301,6 +1377,76 @@ index 000000000..cb9c31a7a
 +}
 +
 +
++/* The MSCS Descriptor element of a (Re)Association Response frame, when the
++ * (Re)Association Request frame has one: whether the STA gets the MSCS session
++ * it asks for (11.25.3). The service is not asked yet. */
++u8 * hostapd_eid_mscs_assoc_resp(struct hostapd_data *hapd,
++				 struct sta_info *sta, u8 *eid, size_t len,
++				 const u8 *req_ies, size_t req_ies_len)
++{
++	const struct element *desc;
++	u16 status;
++
++	os_free(sta->mscs_assoc);
++	sta->mscs_assoc = NULL;
++	if (!hostapd_mscs_enabled(hapd) || len < 2 + MSCS_DESC_FIXED_LEN + 4 ||
++	    !get_ie_ext(req_ies, req_ies_len, WLAN_EID_EXT_MSCS_DESCRIPTOR))
++		return eid;
++
++	desc = get_mscs_desc(req_ies, req_ies_len);
++	if (!desc || desc->data[1] != SCS_REQ_ADD)
++		status = WLAN_STATUS_INVALID_PARAMETERS;
++	else if (!(sta->flags & WLAN_STA_MFP))
++		status = WLAN_STATUS_REQUEST_DECLINED;
++	else
++		status = parse_mscs_session(desc, &sta->mscs_assoc);
++	wpa_printf(MSG_DEBUG, "MSCS: Association Response to " MACSTR
++		   " status %u", MAC2STR(sta->addr), status);
++
++	*eid++ = WLAN_EID_EXTENSION;
++	*eid++ = MSCS_DESC_FIXED_LEN + 4;
++	*eid++ = WLAN_EID_EXT_MSCS_DESCRIPTOR;
++	*eid++ = SCS_REQ_ADD;
++	/* User Priority Control and Stream Timeout are reserved */
++	os_memset(eid, 0, 2 + 4);
++	eid += 2 + 4;
++	*eid++ = MCSC_SUBELEM_STATUS;
++	*eid++ = 2;
++	WPA_PUT_LE16(eid, status);
++	return eid + 2;
++}
++
++
++/* A STA has associated: the streams of the association before end, and the
++ * MSCS session this one was accepted with starts. */
++void hostapd_mscs_scs_new_assoc(struct hostapd_data *hapd,
++				struct sta_info *sta)
++{
++	struct mscs_session *mscs = sta->mscs_assoc;
++
++	sta->mscs_assoc = NULL;
++	hostapd_mscs_scs_sta_removed(hapd, sta);
++	if (!mscs)
++		return;
++	sta->mscs = mscs;
++	sta->mscs_assoc_state = MSCS_ASSOC_ACCEPTED;
++	if (sta->flags & WLAN_STA_AUTHORIZED)
++		hostapd_mscs_scs_authorized(hapd, sta);
++}
++
++
++/* A STA is authorized: its VLAN is known, and it has the keys to receive a
++ * response to a session the service does not apply. */
++void hostapd_mscs_scs_authorized(struct hostapd_data *hapd,
++				 struct sta_info *sta)
++{
++	if (sta->mscs_assoc_state != MSCS_ASSOC_ACCEPTED)
++		return;
++	sta->mscs_assoc_state = MSCS_ASSOC_ASKED;
++	qm_sync(hapd, sta);
++}
++
++
 +/* A STA that leaves, or associates again, ends its MSCS and SCS streams
 + * (11.25.2, 11.25.3): its waiting requests are dropped, one with the service
 + * gets no answer, and the service is told to remove whatever it may hold of
@@ -1326,10 +1472,11 @@ index 000000000..cb9c31a7a
 +		asked = true;
 +	}
 +
++	os_free(sta->mscs_assoc);
++	sta->mscs_assoc = NULL;
 +	if (!sta->mscs && !sta->num_scs && !sta->qm_stale && !asked)
 +		return;
-+	os_free(sta->mscs);
-+	sta->mscs = NULL;
++	set_mscs(sta, NULL);
 +	os_free(sta->scs);
 +	sta->scs = NULL;
 +	sta->num_scs = 0;
@@ -1374,10 +1521,10 @@ index 000000000..cb9c31a7a
 +}
 diff --git a/src/ap/mscs_scs.h b/src/ap/mscs_scs.h
 new file mode 100644
-index 000000000..5f92402c3
+index 000000000..ac976c7bd
 --- /dev/null
 +++ b/src/ap/mscs_scs.h
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,116 @@
 +/*
 + * hostapd / MSCS and SCS (Wi-Fi QoS Management) for an AP
 + *
@@ -1430,6 +1577,13 @@ index 000000000..5f92402c3
 +bool hostapd_scs_enabled(struct hostapd_data *hapd);
 +void hostapd_robust_av_action(struct hostapd_data *hapd, struct sta_info *sta,
 +			      const u8 *data, size_t len);
++u8 * hostapd_eid_mscs_assoc_resp(struct hostapd_data *hapd,
++				 struct sta_info *sta, u8 *eid, size_t len,
++				 const u8 *req_ies, size_t req_ies_len);
++void hostapd_mscs_scs_new_assoc(struct hostapd_data *hapd,
++				struct sta_info *sta);
++void hostapd_mscs_scs_authorized(struct hostapd_data *hapd,
++				 struct sta_info *sta);
 +void hostapd_mscs_scs_sta_removed(struct hostapd_data *hapd,
 +				  struct sta_info *sta);
 +void hostapd_mscs_scs_flush(struct hostapd_data *hapd);
@@ -1453,6 +1607,24 @@ index 000000000..5f92402c3
 +{
 +}
 +
++static inline u8 *
++hostapd_eid_mscs_assoc_resp(struct hostapd_data *hapd, struct sta_info *sta,
++			    u8 *eid, size_t len, const u8 *req_ies,
++			    size_t req_ies_len)
++{
++	return eid;
++}
++
++static inline void hostapd_mscs_scs_new_assoc(struct hostapd_data *hapd,
++					      struct sta_info *sta)
++{
++}
++
++static inline void hostapd_mscs_scs_authorized(struct hostapd_data *hapd,
++					       struct sta_info *sta)
++{
++}
++
 +static inline void hostapd_mscs_scs_sta_removed(struct hostapd_data *hapd,
 +						struct sta_info *sta)
 +{
@@ -1470,7 +1642,7 @@ index 000000000..5f92402c3
 +
 +#endif /* MSCS_SCS_H */
 diff --git a/src/ap/sta_info.c b/src/ap/sta_info.c
-index 34dfee101..50308ab03 100644
+index 34dfee101..b76e19f9f 100644
 --- a/src/ap/sta_info.c
 +++ b/src/ap/sta_info.c
 @@ -42,6 +42,7 @@
@@ -1489,15 +1661,33 @@ index 34dfee101..50308ab03 100644
  
  #ifdef CONFIG_TESTING_OPTIONS
  	os_free(sta->sae_postponed_commit);
+@@ -1929,6 +1931,9 @@ void ap_sta_set_authorized_event(struct hostapd_data *hapd,
+ 					  AP_STA_DISCONNECTED "%s", buf);
+ 	}
+ 
++	if (authorized)
++		hostapd_mscs_scs_authorized(hapd, sta);
++
+ 	if (hapd->sta_authorized_cb)
+ 		hapd->sta_authorized_cb(hapd->sta_authorized_cb_ctx,
+ 					sta->addr, authorized, dev_addr,
 diff --git a/src/ap/sta_info.h b/src/ap/sta_info.h
-index a223007aa..0d67722a6 100644
+index a223007aa..2628f6a9a 100644
 --- a/src/ap/sta_info.h
 +++ b/src/ap/sta_info.h
-@@ -367,6 +367,11 @@ struct sta_info {
+@@ -367,6 +367,19 @@ struct sta_info {
  	bool dscp_reset;
  	u8 unsolicited_dialog_token;
  	struct dscp_policy_state dscp_state;
 +	struct mscs_session *mscs;
++	struct mscs_session *mscs_assoc; /* from an association under way */
++	/* A session accepted in the (Re)Association Response until the
++	 * classification service, asked once the STA is authorized, applied it */
++	enum {
++		MSCS_ASSOC_NONE,
++		MSCS_ASSOC_ACCEPTED,
++		MSCS_ASSOC_ASKED
++	} mscs_assoc_state;
 +	struct scs_stream *scs;
 +	unsigned int num_scs;
 +	/* The classification service may hold another classification */
@@ -1598,10 +1788,10 @@ index 53faf2ef8..9453b58cf 100644
  	u8 prev_addr[ETH_ALEN];
 diff --git a/tests/hwsim/test_ap_mscs_scs.py b/tests/hwsim/test_ap_mscs_scs.py
 new file mode 100644
-index 000000000..ff9e8f446
+index 000000000..26b96e3a7
 --- /dev/null
 +++ b/tests/hwsim/test_ap_mscs_scs.py
-@@ -0,0 +1,360 @@
+@@ -0,0 +1,513 @@
 +# Test cases for MSCS and SCS on an AP that leaves classification to a service
 +#
 +# This software may be distributed under the terms of the BSD license.
@@ -1613,7 +1803,9 @@ index 000000000..ff9e8f446
 +import time
 +
 +import hostapd
++import hwsim_utils
 +from utils import *
++from test_ap_ft import ft_params1, ft_params2
 +
 +class QosMgmtService:
 +    """The classification service on qos_mgmt_socket: records each request
@@ -1962,6 +2154,157 @@ index 000000000..ff9e8f446
 +    scs(dev, SCS_ADD, 37)
 +    if service.lines:
 +        raise Exception("The service was asked: " + str(service.lines))
++
++def mscs_result(dev, expect_status, timeout=3):
++    ev = dev.wait_event(["CTRL-EVENT-MSCS-RESULT"], timeout=timeout)
++    if ev is None or "status_code=%d" % expect_status not in ev:
++        raise Exception("Unexpected MSCS result: " + str(ev))
++
++def connect_mscs(dev, expect_status):
++    """Ask for MSCS in the Association Request"""
++    if "OK" not in dev.request(MSCS_ADD):
++        raise Exception("MSCS add failed")
++    dev.connect("qm", psk="12345678", ieee80211w="2", scan_freq="2412",
++                wait_connect=False)
++    # The association does not wait for the service
++    mscs_result(dev, expect_status, timeout=2)
++    dev.wait_connected(timeout=1)
++
++def test_ap_mscs_assoc(dev, apdev):
++    """AP MSCS requested in the Association Request"""
++    run_qm(dev, apdev, run_ap_mscs_assoc)
++
++def run_ap_mscs_assoc(dev, hapd, service):
++    ifname = hapd.ifname
++    sta = dev.own_addr()
++
++    connect_mscs(dev, 0)
++    line = service.wait_line("set ")
++    if line != "set %s 0 %s mscs=f0/7/12641/5f\n" % (ifname, sta):
++        raise Exception("Unexpected request: " + line)
++    service.wait_held(ifname, sta, line)
++    # The session is active, so it can be changed
++    mscs(dev, "change", 0)
++    line = service.wait_line("set ")
++    service.wait_held(ifname, sta, line)
++
++    # A session ends with its association
++    dev.request("DISCONNECT")
++    dev.wait_disconnected()
++    service.wait_held(ifname, sta, None)
++
++    # The next one asks again, with a classifier that is not supported (a
++    # mask with the IP version alone)
++    service.wait_line("del ")
++    dev.request("REMOVE_NETWORK all")
++    if "OK" not in dev.request(MSCS_ADD.replace("045F", "0401")):
++        raise Exception("MSCS add failed")
++    dev.connect("qm", psk="12345678", ieee80211w="2", scan_freq="2412",
++                wait_connect=False)
++    mscs_result(dev, 56)
++    dev.wait_connected()
++    mscs(dev, "add", 0)
++    line = service.wait_line("set ")
++    service.wait_held(ifname, sta, line)
++
++def test_ap_mscs_assoc_refused(dev, apdev):
++    """AP MSCS requested in the Association Request and refused by the service"""
++    run_qm(dev, apdev, run_ap_mscs_assoc_refused)
++
++def run_ap_mscs_assoc_refused(dev, hapd, service):
++    ifname = hapd.ifname
++    sta = dev.own_addr()
++
++    # The session is canceled with a protected MSCS Response frame
++    service.answer = "err refused\n"
++    connect_mscs(dev, 0)
++    mscs_result(dev, 97)
++    service.wait_line("set ")
++    service.answer = "ok\n"
++
++    # No session is left to change, and a new one can be added
++    mscs(dev, "add", 0)
++    line = service.wait_line("set ")
++    service.wait_held(ifname, sta, line)
++
++    # The same without a service
++    dev.request("DISCONNECT")
++    dev.wait_disconnected()
++    service.wait_held(ifname, sta, None)
++    dev.request("REMOVE_NETWORK all")
++    os.rename(service.path, service.path + ".off")
++    try:
++        connect_mscs(dev, 0)
++        mscs_result(dev, 97)
++    finally:
++        os.rename(service.path + ".off", service.path)
++    hwsim_utils.test_connectivity(dev, hapd)
++
++def test_ap_mscs_assoc_late(dev, apdev):
++    """AP MSCS requested in the Association Request and a slow service"""
++    run_qm(dev, apdev, run_ap_mscs_assoc_late)
++
++def run_ap_mscs_assoc_late(dev, hapd, service):
++    ifname = hapd.ifname
++    sta = dev.own_addr()
++
++    # A late "ok" is not too late: the STA already has its session
++    service.delay = 2
++    connect_mscs(dev, 0)
++    hwsim_utils.test_connectivity(dev, hapd)
++    line = service.wait_line("set ")
++    service.delay = 0
++    service.wait_held(ifname, sta, line)
++    ev = dev.wait_event(["CTRL-EVENT-MSCS-RESULT"], timeout=0.5)
++    if ev is not None:
++        raise Exception("Unexpected MSCS result: " + ev)
++    dev.request("DISCONNECT")
++    dev.wait_disconnected()
++    service.wait_held(ifname, sta, None)
++
++    # hostapd gives up on a service that does not answer in 10 s, and has it
++    # remove what it applied after that
++    dev.request("REMOVE_NETWORK all")
++    service.wait_line("del ")
++    service.delay = 12
++    connect_mscs(dev, 0)
++    service.wait_line("set ")
++    service.delay = 0
++    hwsim_utils.test_connectivity(dev, hapd)
++    mscs_result(dev, 97, timeout=11)
++    service.wait_line("del ", timeout=4)
++    service.wait_held(ifname, sta, None)
++    hwsim_utils.test_connectivity(dev, hapd)
++
++def test_ap_mscs_assoc_ft(dev, apdev):
++    """AP MSCS requested when roaming with FT"""
++    path = "/tmp/hwsim-qos-mgmt-%d" % os.getpid()
++    service = QosMgmtService(path)
++    try:
++        hapd = []
++        for i, params in enumerate([ft_params1(ssid="qm", passphrase="12345678"),
++                                    ft_params2(ssid="qm", passphrase="12345678")]):
++            params.update({"ieee80211w": "2", "mscs": "1",
++                           "qos_mgmt_socket": path})
++            hapd.append(hostapd.add_ap(apdev[i], params))
++        sta = dev[0].own_addr()
++        if "OK" not in dev[0].request(MSCS_ADD):
++            raise Exception("MSCS add failed")
++        dev[0].scan_for_bss(hapd[1].own_addr(), freq="2412")
++        dev[0].connect("qm", psk="12345678", key_mgmt="FT-PSK", ieee80211w="2",
++                       scan_freq="2412", bssid=hapd[0].own_addr())
++        line = service.wait_line("set " + hapd[0].ifname)
++        service.wait_held(hapd[0].ifname, sta, line)
++        dev[0].set_network(0, "bssid", "")
++        dev[0].dump_monitor()
++        for h in [hapd[1], hapd[0]]:
++            dev[0].roam(h.own_addr())
++            line = service.wait_line("set " + h.ifname)
++            service.wait_held(h.ifname, sta, line)
++        mscs(dev[0], "change", 0)
++    finally:
++        dev[0].request("MSCS remove")
++        service.stop()
 diff --git a/wpa_supplicant/Android.mk b/wpa_supplicant/Android.mk
 index 8efd0c979..5097f8750 100644
 --- a/wpa_supplicant/Android.mk
@@ -1986,3 +2329,6 @@ index 6de5ce571..de50e132c 100644
  endif
  
  CFLAGS += -DEAP_SERVER -DEAP_SERVER_IDENTITY
+-- 
+2.47.3
+
