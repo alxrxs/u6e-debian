@@ -258,7 +258,7 @@ How it reads:
 | Paging | Each page goes on from the newest line returned, a verdict or not, so lines that are none cannot hold the reader in place. A full page of one instant is stepped past, the rest of that instant unread, said in the journal. |
 | Per poll | At most 10 pages of 1000 lines; each answer within 10 s and 4 MiB |
 | Overlap | Each poll starts 5 minutes before the newest line returned once it read to the end, or where it stopped when it hit its cap |
-| Rescan | Every hour, the last two hours again, for lines stamped behind the reader (a shipper's backlog, the repeated hour of the autumn clock change) |
+| Rescan | Every hour, the last two hours again, over as many polls as that takes, for lines stamped behind the reader (a shipper's backlog, the repeated hour of the autumn clock change) |
 | At start | From the newest line the history holds, at most 7 days back |
 | Once only | The lines delivered over the last two hours and since the reader's position are remembered (at most 200 000), and only once a whole poll worked |
 

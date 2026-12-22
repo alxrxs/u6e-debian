@@ -15,7 +15,7 @@
 //! client chooses (User-Name, the reason that may quote it, the CN) is
 //! escaped by FreeRADIUS's `%{escape:}`, every byte outside its safe set
 //! written `=XX`, so no field holds a `|`; they are read back here. A line of
-//! seven fields is one from before (unescaped, nothing after the detail); a
+//! seven fields, without the last two, is taken as it stands, unescaped. A
 //! line of any other count, or whose expiry is neither empty nor a time, is
 //! no verdict: it cannot be one the log wrote. Only lines whose
 //! Calling-Station-Id is a MAC are asked for.
@@ -30,25 +30,21 @@
 //! pages of [`PAGE`] lines, so a flood cannot hold it in place either. The
 //! first poll goes on from the newest line the clients' history holds, or
 //! back [`BACKFILL`]. Every [`RESCAN_EVERY`] the last [`RESCAN`] are read
-//! again, for lines stamped behind the cursor (the shipper stamps each with
-//! its own local time, so on the autumn clock change the repeated hour's
-//! lines land an hour early, and a shipper that was down sends its backlog
-//! late). A line is handed over once: the lines delivered over the rescan's
-//! window and the cursor's are remembered (at most [`TAKEN_MAX`]), and only
-//! once the whole poll worked, so a poll that fails part way hands its lines
-//! over at the next. Each answer is at most [`BODY_MAX`] bytes within
-//! [`TIMEOUT`].
+//! again, over as many polls as that takes, for lines stamped behind the
+//! cursor (the shipper stamps each with its own local time, so on the autumn
+//! clock change the repeated hour's lines land an hour early, and a shipper
+//! that was down sends its backlog late). So a line may be read more than
+//! once; the timelines take it once. A poll that fails part way is read whole
+//! at the next. Each answer is at most [`BODY_MAX`] bytes within [`TIMEOUT`].
 //!
 //! Several Lokis that each receive the whole log (`[radius] loki`, a list)
 //! are taken in turn: each page is asked of the one that answered last, and
-//! of the next only when it fails, the change logged once. The cursor and
-//! what was delivered are the lines', whichever Loki gave them, so a poll
-//! read partly from each is the same poll. With `[radius] tls` every Loki
+//! of the next only when it fails, the change logged once. The cursor is of
+//! the lines, whichever Loki gave them, so a poll read partly from each is
+//! the same poll. With `[radius] tls` every Loki
 //! is read over mutual TLS (`mtls`), its failures counted.
 
 use std::collections::HashSet;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
@@ -69,11 +65,14 @@ const BACKFILL: Duration = Duration::from_secs(7 * 24 * 3600);
 /// How often, and how far back, the log is read again.
 const RESCAN_EVERY: Duration = Duration::from_secs(3600);
 const RESCAN: Duration = Duration::from_secs(2 * 3600);
+/// The lines asked for at once: under the 5000 a Loki allows unless set.
 const PAGE: usize = 1000;
+/// The pages one poll reads of a window: a flood of 160 lines a second is
+/// kept up with, and a poll of a slow Loki still ends.
 const PAGES: usize = 10;
-/// The most lines remembered as delivered.
-const TAKEN_MAX: usize = 200_000;
+/// The longest a page may take, before the next Loki is asked for it.
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// The largest page read: 4 KiB a line, several times the longest verdict.
 const BODY_MAX: usize = 4 << 20;
 /// The longest field kept of a line: User-Name's own limit.
 const FIELD_MAX: usize = 253;
@@ -279,14 +278,13 @@ fn lines(answer: &str) -> Option<Page> {
 struct Cursor {
     /// Where the next poll starts, in nanoseconds since the epoch.
     from_ns: u64,
-    /// The lines delivered from `from_ns` on and over the last [`RESCAN`],
-    /// by time and hash, at most [`TAKEN_MAX`]: what is never handed over
-    /// twice.
-    taken: HashSet<(u64, u64)>,
-    /// When the last hours are read again next.
+    /// When the last hours are read again next, and where that goes on from
+    /// while it is under way.
     rescan_at: SystemTime,
-    /// The instants stepped past over the same span as `taken`: each
-    /// held more lines than a page, whose rest Loki cannot be asked for.
+    rescan_ns: Option<u64>,
+    /// The instants stepped past from `from_ns` on and over the last
+    /// [`RESCAN`]: each held more lines than a page, whose rest Loki cannot
+    /// be asked for.
     skipped: HashSet<u64>,
     /// How many instants were stepped past since the start.
     skips: u64,
@@ -299,6 +297,7 @@ struct Cursor {
 /// What one read of a window found: whether it reached the window's end,
 /// where reading goes on from, and the instants it stepped past, oldest
 /// first, which the cursor never goes back to.
+#[derive(Default)]
 struct Read {
     reached: bool,
     next_ns: u64,
@@ -307,13 +306,6 @@ struct Read {
 
 fn nanos(t: SystemTime) -> u64 {
     unix(t).as_nanos() as u64
-}
-
-fn key(ns: u64, l: &Line) -> (u64, u64) {
-    let mut h = DefaultHasher::new();
-    let fields = (&l.user, &l.node, &l.nas, &l.detail, &l.cert_cn);
-    (l.mac, l.accept, fields, l.cert_expires).hash(&mut h);
-    (ns, h.finish())
 }
 
 impl Cursor {
@@ -326,8 +318,8 @@ impl Cursor {
         });
         Cursor {
             from_ns: back.max(resume),
-            taken: HashSet::new(),
             rescan_at: now + RESCAN_EVERY,
+            rescan_ns: None,
             skipped: HashSet::new(),
             skips: 0,
             at: 0,
@@ -335,26 +327,24 @@ impl Cursor {
         }
     }
 
-    /// One poll at `now`: the lines not delivered before, or why it failed.
-    /// What it read is kept as delivered only when the whole poll worked, so
-    /// a poll that fails part way hands its lines over at the next.
+    /// One poll at `now`: the lines it read, some of them read before, or
+    /// why it failed.
     async fn poll(&mut self, s: &Settings, now: SystemTime) -> Result<Vec<Line>, String> {
         let end = nanos(now);
-        let (mut new, mut fresh) = (HashSet::new(), Vec::new());
-        let read = self
-            .read(s, self.from_ns, end, &mut new, &mut fresh)
-            .await?;
-        let mut stepped = read.stepped.clone();
+        let mut lines = Vec::new();
+        let read = self.read(s, self.from_ns, end, &mut lines).await?;
         if now >= self.rescan_at {
             let back = end.saturating_sub(RESCAN.as_nanos() as u64);
-            stepped.extend(self.read(s, back, end, &mut new, &mut fresh).await?.stepped);
+            self.rescan_ns.get_or_insert(back);
             self.rescan_at = now + RESCAN_EVERY;
         }
-        self.taken.extend(new);
-        let stepped = stepped
-            .into_iter()
-            .filter(|&t| self.skipped.insert(t))
-            .count();
+        let mut again = Read::default();
+        if let Some(from) = self.rescan_ns {
+            again = self.read(s, from, end, &mut lines).await?;
+            self.rescan_ns = (!again.reached).then_some(again.next_ns);
+        }
+        let stepped = read.stepped.iter().chain(&again.stepped);
+        let stepped = stepped.filter(|t| self.skipped.insert(**t)).count();
         if stepped > 0 {
             self.skips += stepped as u64;
             eprintln!(
@@ -371,37 +361,23 @@ impl Cursor {
         let past = read.stepped.last().map_or(0, |t| t + 1);
         let next = read.next_ns.saturating_sub(lag).max(past);
         self.from_ns = self.from_ns.max(next);
-        self.prune(end);
-        Ok(fresh)
-    }
-
-    /// Keeps what may be read again: from `from_ns` on, and the last
-    /// [`RESCAN`]; at most [`TAKEN_MAX`], the oldest dropped first.
-    fn prune(&mut self, end: u64) {
-        let cutoff = self
-            .from_ns
-            .min(end.saturating_sub(RESCAN.as_nanos() as u64));
-        self.taken.retain(|(ns, _)| *ns >= cutoff);
+        // What may be read again: from `from_ns` on, and the last RESCAN.
+        let back = end.saturating_sub(RESCAN.as_nanos() as u64);
+        let cutoff = self.from_ns.min(self.rescan_ns.unwrap_or(back).min(back));
         self.skipped.retain(|ns| *ns >= cutoff);
-        if let Some(excess) = self.taken.len().checked_sub(TAKEN_MAX).filter(|&n| n > 0) {
-            let mut times: Vec<u64> = self.taken.iter().map(|(ns, _)| *ns).collect();
-            let (_, &mut oldest_kept, _) = times.select_nth_unstable(excess);
-            self.taken.retain(|(ns, _)| *ns >= oldest_kept);
-        }
+        Ok(lines)
     }
 
-    /// The lines from `start` to `end` neither delivered nor in `new`,
-    /// into `fresh` (their keys into `new`), at most [`PAGES`] pages. A page
-    /// goes on from the newest line returned, a verdict or not; a full page
-    /// of one instant (Loki pages by time alone, so the rest of it cannot be
-    /// asked for) goes on a nanosecond past it.
+    /// The lines from `start` to `end` into `lines`, at most [`PAGES`] pages.
+    /// A page goes on from the newest line returned, a verdict or not; a full
+    /// page of one instant (Loki pages by time alone, so the rest of it cannot
+    /// be asked for) goes on a nanosecond past it.
     async fn read(
         &mut self,
         s: &Settings,
         mut start: u64,
         end: u64,
-        new: &mut HashSet<(u64, u64)>,
-        fresh: &mut Vec<Line>,
+        lines: &mut Vec<Line>,
     ) -> Result<Read, String> {
         let q = fetch::query_value(&query(&s.selector));
         let mut stepped = Vec::new();
@@ -411,12 +387,7 @@ impl Cursor {
                 "/loki/api/v1/query_range?query={q}&start={start}&end={end}&limit={PAGE}&direction=forward"
             );
             let page = self.ask(s, &target).await?;
-            for (ns, l) in page.verdicts {
-                let k = key(ns, &l);
-                if !self.taken.contains(&k) && new.insert(k) {
-                    fresh.push(l);
-                }
-            }
+            lines.extend(page.verdicts.into_iter().map(|(_, l)| l));
             newest = newest.max(page.newest);
             if page.returned < PAGE {
                 let next_ns = newest.unwrap_or(end).max(start);
@@ -494,7 +465,10 @@ pub async fn supervise(state: Shared, settings: Settings) {
         let was = st.radius.as_ref().and_then(|h| h.up);
         if was != Some(read.is_ok()) {
             match &read {
-                Ok(l) => eprintln!("u6e-controller: RADIUS log from {lokis}: {} lines", l.len()),
+                Ok(l) => eprintln!(
+                    "u6e-controller: RADIUS log from {lokis}: {} lines read",
+                    l.len()
+                ),
                 Err(e) => eprintln!("u6e-controller: RADIUS log from {lokis}: {e}"),
             }
         }
@@ -512,6 +486,8 @@ mod tests {
 
     use crate::mtls::Reason;
     use crate::mtls::testing::{acceptor, files};
+    use crate::sessions::Sessions;
+    use crate::timeline::{Entry, What};
 
     const MAC: [u8; 6] = [2, 0, 0, 0, 0, 0x21];
     const OLD: &str =
@@ -590,7 +566,7 @@ mod tests {
         }
     }
 
-    /// The lines FreeRADIUS 3.2.7 wrote through the role's linelog for a
+    /// The lines FreeRADIUS 3.2.7 wrote through its linelog module for a
     /// User-Name holding pipes, a certificate whose CN holds `|` and `=`, a
     /// reject whose reason and Calling-Station-Id hold `|`, and a plain
     /// login (recorded on loopback).
@@ -629,7 +605,7 @@ mod tests {
     fn what_is_not_a_verdict_is_none() {
         for l in [
             "t|UNKNOWN|u|02-00-00-00-00-21|ap1|192.0.2.16|",
-            "t|ACCEPT|u|192.0.2.99|vpn1|192.0.2.1|kcbridge",
+            "t|ACCEPT|u|192.0.2.99|vpn1|192.0.2.1|pap",
             "t|ACCEPT|u",
             "",
         ] {
@@ -771,8 +747,42 @@ mod tests {
         }
     }
 
+    /// The `n`th verdict, each thousand of them of another client.
     fn verdict(n: u64) -> String {
-        format!("t|ACCEPT|user{n}|02-00-00-00-00-21|ap1|192.0.2.16|eap||")
+        let client = n / 1000;
+        format!("t|ACCEPT|user{n}|02-00-00-00-{client:02x}-21|ap1|192.0.2.16|eap||")
+    }
+
+    /// A cursor and the timelines its lines go into.
+    struct Reader {
+        cursor: Cursor,
+        sessions: Sessions,
+    }
+
+    impl Reader {
+        fn new(now: SystemTime) -> Reader {
+            Reader {
+                cursor: Cursor::new(now, None),
+                sessions: Sessions::default(),
+            }
+        }
+
+        /// How many verdicts one poll at `now` brings the timelines.
+        async fn poll(&mut self, s: &Settings, now: SystemTime) -> Result<usize, String> {
+            let before = self.sessions.timeline.total();
+            self.sessions.radius(&self.cursor.poll(s, now).await?);
+            Ok(self.sessions.timeline.total() - before)
+        }
+
+        /// The users of the verdicts taken, by the client and time.
+        fn users(&self) -> Vec<String> {
+            let of = |e: &Entry| match &e.what {
+                What::Radius { user, .. } => user.clone(),
+                other => panic!("{other:?}"),
+            };
+            let all = self.sessions.timeline.clients();
+            all.flat_map(|(_, l)| l.iter().map(of)).collect()
+        }
     }
 
     /// The second poll overlaps the first by the lag and takes only what
@@ -787,19 +797,15 @@ mod tests {
         ]));
         let asked = Arc::new(Mutex::new(Vec::new()));
         let s = settings(loki(Arc::clone(&log), Arc::clone(&asked)).await);
-        let mut cursor = Cursor::new(now, None);
-        assert_eq!(cursor.poll(&s, now).await.unwrap().len(), 2);
+        let mut r = Reader::new(now);
+        assert_eq!(r.poll(&s, now).await, Ok(2));
         let req = asked.lock().unwrap()[0].clone();
         let q = "GET /loki/api/v1/query_range?query=%7Bjob%3D%22radius%22%7D%20%7C~%20%22%5E";
         assert!(req.starts_with(q), "{req}");
         let backfill = ns - BACKFILL.as_nanos() as u64;
         assert!(req.contains(&format!("&start={backfill}&")), "{req}");
         log.lock().unwrap().push((ns + 30_000_000_000, verdict(3)));
-        let second = cursor
-            .poll(&s, now + Duration::from_secs(60))
-            .await
-            .unwrap();
-        assert_eq!(second.len(), 1);
+        assert_eq!(r.poll(&s, now + Duration::from_secs(60)).await, Ok(1));
         let req = asked.lock().unwrap().last().unwrap().clone();
         let from = ns - 1_000_000_000 - LAG.as_nanos() as u64;
         assert!(req.contains(&format!("&start={from}&")), "{req}");
@@ -817,19 +823,12 @@ mod tests {
             .collect();
         let log = Arc::new(Mutex::new(flood));
         let s = settings(loki(log, Arc::new(Mutex::new(Vec::new()))).await);
-        let mut cursor = Cursor::new(now, None);
-        let mut taken = 0;
-        let mut polls = 0;
-        while polls < 6 {
-            polls += 1;
-            let n = cursor.poll(&s, now).await.unwrap().len();
-            if n == 0 {
-                break;
-            }
-            taken += n;
+        let mut r = Reader::new(now);
+        for _ in 0..4 {
+            r.poll(&s, now).await.unwrap();
         }
-        assert_eq!(taken, 25_000);
-        assert!(polls <= 5, "{polls} polls");
+        assert_eq!(r.sessions.timeline.total(), 25_000);
+        assert_eq!(r.poll(&s, now).await, Ok(0));
     }
 
     /// Lines that match the query and are no verdict (a client can make
@@ -845,10 +844,9 @@ mod tests {
             .collect();
         log.push((ns - 1_000_000_000, verdict(7)));
         let s = settings(loki(Arc::new(Mutex::new(log)), Arc::new(Mutex::new(Vec::new()))).await);
-        let mut cursor = Cursor::new(now, None);
-        let got = cursor.poll(&s, now).await.unwrap();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].user, "user7");
+        let mut r = Reader::new(now);
+        r.poll(&s, now).await.unwrap();
+        assert_eq!(r.users(), ["user7"]);
     }
 
     /// More lines in one second (as the shipper stamps them) than a page
@@ -862,29 +860,24 @@ mod tests {
         let mut log: Vec<(u64, String)> = (0..1200u64).map(|i| (sec, verdict(i))).collect();
         log.push((ns - 1_000_000_000, verdict(99_999)));
         let s = settings(loki(Arc::new(Mutex::new(log)), Arc::new(Mutex::new(Vec::new()))).await);
-        let mut cursor = Cursor::new(now, None);
-        let mut got = 0;
+        let mut r = Reader::new(now);
         for i in 0..5 {
-            got += cursor
-                .poll(&s, now + Duration::from_secs(60 * i))
-                .await
-                .unwrap()
-                .len();
+            let t = now + Duration::from_secs(60 * i);
+            r.poll(&s, t).await.unwrap();
         }
         // The first page of the instant, and the verdict after it.
-        assert_eq!(got, 1001);
-        assert_eq!(cursor.skips, 1);
+        assert_eq!(r.sessions.timeline.total(), 1001);
+        assert_eq!(r.cursor.skips, 1);
         // The hourly re-read steps past it again, and neither counts it
-        // nor hands anything over twice.
-        let hour = now + RESCAN_EVERY;
-        assert!(cursor.poll(&s, hour).await.unwrap().is_empty());
-        assert_eq!(cursor.skips, 1);
+        // nor brings anything twice.
+        assert_eq!(r.poll(&s, now + RESCAN_EVERY).await, Ok(0));
+        assert_eq!(r.cursor.skips, 1);
     }
 
-    /// A poll that fails part way keeps nothing as delivered: the next one
-    /// hands its lines over.
+    /// A poll that fails part way brings nothing: the next one brings its
+    /// lines.
     #[tokio::test]
-    async fn a_poll_that_fails_part_way_hands_its_lines_over_at_the_next() {
+    async fn a_poll_that_fails_part_way_is_read_whole_at_the_next() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let ns = nanos(now);
         let log: Vec<(u64, String)> = (0..1500u64)
@@ -893,28 +886,26 @@ mod tests {
         let log = Arc::new(Mutex::new(log));
         let asked = Arc::new(Mutex::new(Vec::new()));
         let s = settings(loki_failing(log, asked, &[2]).await);
-        let mut cursor = Cursor::new(now, None);
-        assert!(cursor.poll(&s, now).await.is_err());
-        let got = cursor.poll(&s, now).await.unwrap();
-        assert_eq!(got.len(), 1500);
+        let mut r = Reader::new(now);
+        assert!(r.poll(&s, now).await.is_err());
+        assert_eq!(r.poll(&s, now).await, Ok(1500));
     }
 
-    /// The hourly re-read hands over only what was not delivered before.
+    /// The hourly re-read brings only what was not taken before.
     #[tokio::test]
-    async fn the_hourly_reread_hands_over_nothing_twice() {
+    async fn the_hourly_reread_brings_nothing_twice() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let ns = nanos(now);
         let log = Arc::new(Mutex::new(vec![(ns - 1_000_000_000, verdict(1))]));
         let s = settings(loki(Arc::clone(&log), Arc::new(Mutex::new(Vec::new()))).await);
-        let mut cursor = Cursor::new(now, None);
-        assert_eq!(cursor.poll(&s, now).await.unwrap().len(), 1);
+        let mut r = Reader::new(now);
+        assert_eq!(r.poll(&s, now).await, Ok(1));
         log.lock()
             .unwrap()
             .push((ns + 1_200_000_000_000, verdict(2)));
         let t = now + Duration::from_secs(1260);
-        assert_eq!(cursor.poll(&s, t).await.unwrap().len(), 1);
-        let hour = now + RESCAN_EVERY;
-        assert!(cursor.poll(&s, hour).await.unwrap().is_empty());
+        assert_eq!(r.poll(&s, t).await, Ok(1));
+        assert_eq!(r.poll(&s, now + RESCAN_EVERY).await, Ok(0));
     }
 
     /// A line stamped behind the cursor (sent late, or in the repeated hour
@@ -925,35 +916,46 @@ mod tests {
         let ns = nanos(now);
         let log = Arc::new(Mutex::new(vec![(ns - 1_000_000_000, verdict(1))]));
         let s = settings(loki(Arc::clone(&log), Arc::new(Mutex::new(Vec::new()))).await);
-        let mut cursor = Cursor::new(now, None);
-        assert_eq!(cursor.poll(&s, now).await.unwrap().len(), 1);
+        let mut r = Reader::new(now);
+        assert_eq!(r.poll(&s, now).await, Ok(1));
         // An hour early, after the cursor passed.
         let late = (ns - 3_600_000_000_000, verdict(2));
         log.lock().unwrap().push(late);
         log.lock().unwrap().sort();
         let later = now + Duration::from_secs(60);
-        assert!(cursor.poll(&s, later).await.unwrap().is_empty());
-        let hour = now + RESCAN_EVERY;
-        let got = cursor.poll(&s, hour).await.unwrap();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].user, "user2");
+        assert_eq!(r.poll(&s, later).await, Ok(0));
+        assert_eq!(r.poll(&s, now + RESCAN_EVERY).await, Ok(1));
+        assert_eq!(r.users(), ["user2", "user1"]);
     }
 
-    /// A Loki that answers nonsense, or nothing, is an error in time, and
-    /// the window it failed on is read again.
+    /// A shipper that was down sends a backlog of more lines than one poll
+    /// reads: the re-read goes on at the next polls until it has them all.
     #[tokio::test]
-    async fn a_broken_loki_is_an_error_in_time() {
-        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = silent.local_addr().unwrap().to_string();
+    async fn a_backlog_past_the_page_cap_is_read_through() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let ns = nanos(now);
+        let log = Arc::new(Mutex::new(vec![(ns - 1_000_000_000, verdict(99_000))]));
+        let s = settings(loki(Arc::clone(&log), Arc::new(Mutex::new(Vec::new()))).await);
+        let mut r = Reader::new(now);
+        assert_eq!(r.poll(&s, now).await, Ok(1));
+        let late = |i: u64| (ns - 3_000_000_000_000 + i * 1_000_000, verdict(i));
+        log.lock().unwrap().extend((0..12_000).map(late));
+        log.lock().unwrap().sort();
+        let hour = now + RESCAN_EVERY;
+        // Each page goes on from the last line of the one before.
+        assert_eq!(r.poll(&s, hour).await, Ok(9991));
+        let next = hour + Duration::from_secs(60);
+        assert_eq!(r.poll(&s, next).await, Ok(2009));
+        assert_eq!(r.cursor.rescan_ns, None);
+    }
+
+    /// A Loki that answers nonsense is an error, and the window it failed on
+    /// is read again.
+    #[tokio::test]
+    async fn a_broken_loki_is_an_error() {
         let now = SystemTime::now();
         let mut cursor = Cursor::new(now, None);
         let from = cursor.from_ns;
-        let t = std::time::Instant::now();
-        let wait = Duration::from_millis(300);
-        let silent = Server::parse(&addr, None).unwrap();
-        let r = mtls::get(None, &silent, "/", BODY_MAX, wait).await;
-        assert!(r.is_err());
-        assert!(t.elapsed() < Duration::from_secs(2));
         let garbage = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = garbage.local_addr().unwrap().to_string();
         tokio::spawn(async move {
@@ -1000,7 +1002,7 @@ mod tests {
         assert_eq!(cursor.poll(&s, now).await.unwrap().len(), 1);
         assert_eq!((cursor.at, reasons(&cursor)), (1, vec![None]));
         let later = now + Duration::from_secs(60);
-        assert!(cursor.poll(&s, later).await.unwrap().is_empty());
+        assert_eq!(cursor.poll(&s, later).await.unwrap().len(), 1);
         assert_eq!(
             cursor.failures.len(),
             1,
@@ -1011,7 +1013,7 @@ mod tests {
 
     /// A poll whose second page one Loki fails to give (an answer that is
     /// no list of lines) reads it from the other: the poll is one, each
-    /// line delivered once.
+    /// line taken once.
     #[tokio::test]
     async fn a_poll_read_partly_from_each_loki_delivers_each_line_once() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
@@ -1027,15 +1029,13 @@ mod tests {
         let a = loki_failing(Arc::clone(&log), Arc::clone(&first), &[2]).await;
         let b = loki(log, Arc::clone(&second)).await;
         let s = lokis(vec![a, b], None);
-        let mut cursor = Cursor::new(now, None);
-        let got = cursor.poll(&s, now).await.unwrap();
-        let users: HashSet<&str> = got.iter().map(|l| l.user.as_str()).collect();
-        assert_eq!((got.len(), users.len()), (1500, 1500));
+        let mut r = Reader::new(now);
+        assert_eq!(r.poll(&s, now).await, Ok(1500));
         assert_eq!(
             (first.lock().unwrap().len(), second.lock().unwrap().len()),
             (2, 1)
         );
-        assert!(cursor.poll(&s, now).await.unwrap().is_empty());
+        assert_eq!(r.poll(&s, now).await, Ok(0));
     }
 
     /// A Loki that takes the connection and never answers is given up
