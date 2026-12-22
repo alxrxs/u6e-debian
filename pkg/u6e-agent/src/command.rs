@@ -1,5 +1,6 @@
 //! The operator's commands, carried out through hostapd's control sockets:
-//! kick (deauthenticate), block and unblock (every BSS's deny ACL) and steer
+//! kick (deauthenticate), block and unblock (every BSS's deny ACL, which
+//! disconnects the client it comes to hold) and steer
 //! (an 802.11v BSS Transition Management Request). All a command names is
 //! checked before hostapd is told to do anything: the address must be a
 //! station's, the station must be associated with a BSS of this AP as
@@ -14,8 +15,8 @@
 //! a beacon request's acknowledgement awaited for a second, and a thread of
 //! its own waits for the client's report, which goes out as an event.
 //! Blocks live in RAM: on each connection the controller sends the whole set
-//! (`SyncBlocks`), which every BSS's deny ACL is made to hold exactly, and
-//! they go back onto a BSS whose hostapd started again without them. A
+//! (`SyncBlocks`), which every BSS's deny ACL is made to hold exactly, then
+//! and again after a hostapd started without them or did not take a change. A
 //! channel switch or a power for a radio goes to `apply::Radios`, which
 //! checks it against the radio and the regulatory domain.
 
@@ -27,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use u6e_proto::log::Failures;
 use u6e_proto::mac;
 use u6e_proto::msg::{Band, Command, CommandKind, CommandResult, Event, Measure, Snapshot};
 
@@ -47,8 +49,26 @@ const NOT_HERE: &str = "not associated here";
 /// The most blocks a sync may set: each one is a request to every BSS.
 pub const SYNC_MAX: usize = 1024;
 
-/// The blocked addresses, held while each is in every BSS's deny ACL.
-pub type Blocks = Mutex<BTreeSet<[u8; 6]>>;
+/// The blocks the controller gave, held while a BSS's deny ACL is changed so
+/// that no two changes of one interleave.
+pub type Blocks = Mutex<Blocked>;
+
+pub struct Blocked {
+    macs: BTreeSet<[u8; 6]>,
+    /// A BSS may still deny an address beyond them, as a change failed.
+    unsure: bool,
+    failed: Failures,
+}
+
+impl Default for Blocked {
+    fn default() -> Self {
+        Blocked {
+            macs: BTreeSet::new(),
+            unsure: false,
+            failed: Failures::new("u6e-agent: blocks"),
+        }
+    }
+}
 
 pub struct Commands {
     hostapd: Hostapd,
@@ -86,8 +106,7 @@ impl Commands {
     }
 
     /// Carries out `c` where hostapd has its station now. `last`, the
-    /// snapshot the link sent last, names the BSSs' BSSIDs for a steer, and
-    /// the stations a sync looks for.
+    /// snapshot the link sent last, names the BSSs' BSSIDs for a steer.
     pub fn run(&mut self, c: &Command, last: Option<&Snapshot>) -> CommandResult {
         let (ok, detail) = match self.carry_out(c.id, &c.kind, last) {
             Ok(d) => (true, d),
@@ -103,32 +122,33 @@ impl Commands {
                 let iface = self.current_bss(mac)?;
                 self.kick(&iface, mac)
             }
+            // hostapd disconnects a station it comes to deny.
             CommandKind::Block { mac } => {
                 let mac = station(mac)?;
-                // Looked up first: a deny ACL entry makes hostapd drop the
-                // station, after which it is on no BSS to kick it from.
-                let on = self.current_bss(mac);
-                // Held through the change, so a reassertion never interleaves.
                 let blocks = Arc::clone(&self.blocks);
                 let mut held = crate::lock(&blocks);
-                held.insert(mac);
-                let acl = self.on_every_bss(&format!("DENY_ACL ADD_MAC {}", mac::format(mac)));
-                let kick = match on {
-                    Ok(iface) => self.kick(&iface, mac),
-                    Err(e) if e == NOT_HERE => Ok(e),
-                    Err(e) => Err(e),
-                };
-                let label = |d| format!("kick: {d}");
-                both(acl, kick.map(label).map_err(label))
+                held.macs.insert(mac);
+                self.on_every_bss(&format!("DENY_ACL ADD_MAC {}", mac::format(mac)))
             }
             CommandKind::Unblock { mac } => {
                 let mac = station(mac)?;
                 let blocks = Arc::clone(&self.blocks);
                 let mut held = crate::lock(&blocks);
-                held.remove(&mac);
-                self.on_every_bss(&format!("DENY_ACL DEL_MAC {}", mac::format(mac)))
+                held.macs.remove(&mac);
+                let done = self.on_every_bss(&format!("DENY_ACL DEL_MAC {}", mac::format(mac)));
+                held.unsure |= done.is_err();
+                done
             }
-            CommandKind::SyncBlocks { ref macs } => self.sync(macs, last),
+            CommandKind::SyncBlocks { ref macs } => {
+                if macs.len() > SYNC_MAX {
+                    return Err(format!("more than {SYNC_MAX} blocks"));
+                }
+                let macs: Result<_, _> = macs.iter().map(|&m| station(m)).collect();
+                let blocks = Arc::clone(&self.blocks);
+                let mut held = crate::lock(&blocks);
+                held.macs = macs?;
+                held.enforce(&mut self.hostapd)
+            }
             CommandKind::ChannelSwitch {
                 radio,
                 channel,
@@ -261,39 +281,6 @@ impl Commands {
         Ok(format!("{iface}: {what} request {token} sent{acked}"))
     }
 
-    /// Makes the blocks exactly `macs`. Each BSS's deny ACL gets those it
-    /// lacks and loses those it holds beyond them: hostapd's own list, so a
-    /// block an earlier agent left there goes too. A client of `macs` the
-    /// last snapshot has on the AP is kicked where hostapd has it now.
-    fn sync(&mut self, macs: &[[u8; 6]], last: Option<&Snapshot>) -> Outcome {
-        if macs.len() > SYNC_MAX {
-            return Err(format!("more than {SYNC_MAX} blocks"));
-        }
-        for &m in macs {
-            station(m)?;
-        }
-        let want: BTreeSet<[u8; 6]> = macs.iter().copied().collect();
-        let on: Vec<([u8; 6], String)> = want
-            .iter()
-            .filter(|&&m| listed(last, m))
-            .filter_map(|&m| Some((m, self.current_bss(m).ok()?)))
-            .collect();
-        let blocks = Arc::clone(&self.blocks);
-        let mut held = crate::lock(&blocks);
-        held.clone_from(&want);
-        let acl = self
-            .hostapd
-            .bsss()
-            .iter()
-            .map(|iface| self.sync_bss(iface, &want))
-            .reduce(both)
-            .unwrap_or_else(|| Err("no BSS".into()));
-        let label = |d| format!("kick: {d}");
-        on.iter()
-            .map(|(m, iface)| self.kick(iface, *m).map(label).map_err(label))
-            .fold(acl, both)
-    }
-
     /// The BSS `mac` is associated with now.
     fn current_bss(&mut self, mac: [u8; 6]) -> Result<String, String> {
         Ok(self.association(mac)?.0)
@@ -325,29 +312,6 @@ impl Commands {
             Some((_, on)) => Ok(on),
             None if silent.is_empty() => Err(NOT_HERE.into()),
             None => Err(silent.join("; ")),
-        }
-    }
-
-    /// One BSS's deny ACL made to hold exactly `want`.
-    fn sync_bss(&mut self, iface: &str, want: &BTreeSet<[u8; 6]>) -> Outcome {
-        let listed = deny_list(&self.request(iface, "DENY_ACL SHOW")?);
-        let mut fails = Vec::new();
-        let (mut added, mut removed) = (0, 0);
-        for m in want.difference(&listed) {
-            match self.ask(iface, &format!("DENY_ACL ADD_MAC {}", mac::format(*m))) {
-                Ok(_) => added += 1,
-                Err(e) => fails.push(e),
-            }
-        }
-        for m in listed.difference(want) {
-            match self.ask(iface, &format!("DENY_ACL DEL_MAC {}", mac::format(*m))) {
-                Ok(_) => removed += 1,
-                Err(e) => fails.push(e),
-            }
-        }
-        match fails.into_iter().next() {
-            None => Ok(format!("{iface}: {added} added, {removed} removed")),
-            Some(first) => Err(first),
         }
     }
 
@@ -389,21 +353,60 @@ fn deny_list(reply: &str) -> BTreeSet<[u8; 6]> {
         .collect()
 }
 
-/// Puts each held block back on a BSS whose deny ACL lacks it, as after a
-/// Wi-Fi restart; asks hostapd nothing while none is held.
-pub fn reassert(h: &mut Hostapd, blocks: &Blocks) {
-    let held = crate::lock(blocks);
-    if held.is_empty() {
-        return;
+impl Blocked {
+    /// Makes every BSS deny exactly these addresses.
+    fn enforce(&mut self, h: &mut Hostapd) -> Outcome {
+        let bsss = h.bsss();
+        let each = bsss.iter().map(|iface| deny(h, iface, &self.macs));
+        let done = each.reduce(both).unwrap_or_else(|| Err("no BSS".into()));
+        self.unsure = done.is_err();
+        done
     }
-    for iface in h.bsss() {
-        let Ok(list) = h.request(&iface, "DENY_ACL SHOW") else {
-            continue;
-        };
-        for m in held.difference(&deny_list(&list)) {
-            let _ = h.request(&iface, &format!("DENY_ACL ADD_MAC {}", mac::format(*m)));
+}
+
+/// Makes `iface`'s deny ACL hold exactly `want`: hostapd's own list, so that a
+/// block an earlier agent left there goes too. One that stops answering is
+/// asked nothing more.
+fn deny(h: &mut Hostapd, iface: &str, want: &BTreeSet<[u8; 6]>) -> Outcome {
+    let list = h.request(iface, "DENY_ACL SHOW");
+    let listed = deny_list(&list.map_err(|e| format!("{iface}: {e}"))?);
+    let (mut added, mut removed, mut failure) = (0, 0, None);
+    let missing = want.difference(&listed).map(|m| ("ADD_MAC", m));
+    let changes: Vec<_> = missing
+        .chain(listed.difference(want).map(|m| ("DEL_MAC", m)))
+        .collect();
+    for &(change, m) in &changes {
+        match h.command(iface, &format!("DENY_ACL {change} {}", mac::format(*m))) {
+            Ok(()) if change == "ADD_MAC" => added += 1,
+            Ok(()) => removed += 1,
+            Err(e) => {
+                let silent = e.kind() == io::ErrorKind::TimedOut;
+                failure = Some(e);
+                if silent {
+                    break;
+                }
+            }
         }
     }
+    let done = format!("{iface}: {added} added, {removed} removed");
+    match failure {
+        None => Ok(done),
+        Some(e) => {
+            let left = changes.len() - added - removed;
+            Err(format!("{done}, {left} not: {e}"))
+        }
+    }
+}
+
+/// Makes the deny ACLs hold the blocks again, as after a Wi-Fi restart or a
+/// change that failed; asks hostapd nothing while there is nothing to hold.
+pub fn reassert(h: &mut Hostapd, blocks: &Blocks) {
+    let mut held = crate::lock(blocks);
+    if held.macs.is_empty() && !held.unsure {
+        return;
+    }
+    let failure = held.enforce(h).err();
+    held.failed.note(failure);
 }
 
 /// `m`, refused unless it is a station's address: hostapd deauthenticates
@@ -414,11 +417,6 @@ fn station(m: [u8; 6]) -> Result<[u8; 6], String> {
     } else {
         Err("not a station address".into())
     }
-}
-
-/// Whether `last` has `mac` among its stations.
-fn listed(last: Option<&Snapshot>, mac: [u8; 6]) -> bool {
-    last.is_some_and(|s| s.stations.iter().any(|st| st.mac == mac))
 }
 
 /// How long `mac` has been connected, in seconds, by hostapd's answer to
@@ -476,6 +474,7 @@ fn both(a: Outcome, b: Outcome) -> Outcome {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::sync::mpsc::{Receiver, sync_channel};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -484,7 +483,7 @@ pub mod tests {
         BeaconMode, Bss, EventKind, LinkReport, MeasureReport, Measurement, Radio, Station,
     };
 
-    use crate::hostapd::tests::fake_with_events;
+    use crate::hostapd::tests::{fake, fake_with_events};
     use crate::neighbors::Element;
     use u6e_proto::testing::TestDir;
 
@@ -891,7 +890,7 @@ pub mod tests {
             }
         }
         assert!(r.requests().is_empty());
-        assert!(r.blocks.lock().unwrap().is_empty());
+        assert!(r.blocks.lock().unwrap().macs.is_empty());
 
         // Each byte goes out as two lowercase hex digits, and nothing else.
         let mac = [0x02, 0xff, 0x0a, 0xa0, 0x7f, 0x80];
@@ -1034,30 +1033,19 @@ pub mod tests {
     }
 
     #[test]
-    fn block_denies_on_every_bss_then_kicks() {
+    fn block_denies_on_every_bss() {
         let mut r = Rig::new(ok);
         let res = r.run(CommandKind::Block { mac: STA });
         assert_eq!(
             (res.ok, res.detail.as_str()),
-            (
-                true,
-                "wlan24: OK; wlan5: OK; wlan5-1: OK; wlan6: OK; kick: wlan5-1: OK"
-            )
+            (true, "wlan24: OK; wlan5: OK; wlan5-1: OK; wlan6: OK")
         );
-        let mut want: Vec<String> = BSSS
+        let want: Vec<String> = BSSS
             .iter()
             .map(|b| format!("{b} DENY_ACL ADD_MAC 02:00:00:00:00:01"))
             .collect();
-        want.push("wlan5-1 DEAUTHENTICATE 02:00:00:00:00:01 reason=3".into());
         assert_eq!(r.requests(), want);
-        assert!(r.blocks.lock().unwrap().contains(&STA));
-
-        // A client blocked while elsewhere is denied here all the same.
-        let away = [0x02, 0, 0, 0, 0, 0x99];
-        let res = r.run(CommandKind::Block { mac: away });
-        assert!(res.ok);
-        assert!(res.detail.ends_with("wlan6: OK; kick: not associated here"));
-        assert_eq!(r.requests().len(), want.len() + BSSS.len());
+        assert!(r.blocks.lock().unwrap().macs.contains(&STA));
     }
 
     #[test]
@@ -1075,7 +1063,7 @@ pub mod tests {
             .map(|b| format!("{b} DENY_ACL DEL_MAC 02:00:00:00:00:01"))
             .collect();
         assert_eq!(r.requests(), want);
-        assert!(r.blocks.lock().unwrap().is_empty());
+        assert!(r.blocks.lock().unwrap().macs.is_empty());
     }
 
     #[test]
@@ -1283,13 +1271,10 @@ pub mod tests {
         let res = r.run(CommandKind::Block { mac: STA });
         assert_eq!(
             (res.ok, res.detail.as_str()),
-            (
-                false,
-                "wlan24: OK; wlan5: FAIL; wlan5-1: OK; wlan6: OK; kick: wlan5-1: OK"
-            )
+            (false, "wlan24: OK; wlan5: FAIL; wlan5-1: OK; wlan6: OK")
         );
         // Held all the same: the reassertion tries the BSS that refused again.
-        assert!(r.blocks.lock().unwrap().contains(&STA));
+        assert!(r.blocks.lock().unwrap().macs.contains(&STA));
 
         let mut r = Rig::new(|_, _| Some("UNKNOWN COMMAND\n".into()));
         let res = r.run(CommandKind::Kick { mac: STA });
@@ -1327,7 +1312,7 @@ pub mod tests {
 
     /// A stale block (a client unblocked while the AP could not be told) is
     /// on wlan5 and wlan6, `STA` is new: the sync adds `STA` where it is
-    /// missing, removes the stale one, and kicks `STA`.
+    /// missing and removes the stale one.
     #[test]
     fn sync_makes_the_blocks_exactly_the_list() {
         fn acl(iface: &str, req: &str) -> Option<String> {
@@ -1342,14 +1327,14 @@ pub mod tests {
         }
         let stale = [0x02, 0, 0, 0, 0, 0x55];
         let mut r = Rig::new(acl);
-        r.blocks.lock().unwrap().insert(stale);
+        r.blocks.lock().unwrap().macs.insert(stale);
         let res = r.run(CommandKind::SyncBlocks { macs: vec![STA] });
         assert_eq!(
             (res.ok, res.detail.as_str()),
             (
                 true,
                 "wlan24: 0 added, 0 removed; wlan5: 1 added, 1 removed; \
-                 wlan5-1: 1 added, 0 removed; wlan6: 1 added, 1 removed; kick: wlan5-1: OK"
+                 wlan5-1: 1 added, 0 removed; wlan6: 1 added, 1 removed"
             )
         );
         let add = |b| format!("{b} DENY_ACL ADD_MAC 02:00:00:00:00:01");
@@ -1367,10 +1352,9 @@ pub mod tests {
                 show("wlan6"),
                 add("wlan6"),
                 del("wlan6"),
-                "wlan5-1 DEAUTHENTICATE 02:00:00:00:00:01 reason=3".into(),
             ]
         );
-        assert_eq!(*r.blocks.lock().unwrap(), BTreeSet::from([STA]));
+        assert_eq!(r.blocks.lock().unwrap().macs, BTreeSet::from([STA]));
     }
 
     /// What the ACLs hold already is asked for and left alone.
@@ -1394,13 +1378,13 @@ pub mod tests {
         r.log.lock().unwrap().clear();
         assert!(r.run(CommandKind::SyncBlocks { macs: Vec::new() }).ok);
         assert_eq!(r.requests().len(), 2 * BSSS.len());
-        assert!(r.blocks.lock().unwrap().is_empty());
+        assert!(r.blocks.lock().unwrap().macs.is_empty());
     }
 
     #[test]
     fn a_sync_beyond_the_cap_is_refused_before_any_request() {
         let mut r = Rig::new(ok);
-        r.blocks.lock().unwrap().insert(STA);
+        r.blocks.lock().unwrap().macs.insert(STA);
         let macs: Vec<[u8; 6]> = (0..=SYNC_MAX as u16)
             .map(|i| {
                 let [hi, lo] = i.to_be_bytes();
@@ -1413,7 +1397,7 @@ pub mod tests {
             (false, "more than 1024 blocks")
         );
         assert!(r.requests().is_empty());
-        assert_eq!(*r.blocks.lock().unwrap(), BTreeSet::from([STA]));
+        assert_eq!(r.blocks.lock().unwrap().macs, BTreeSet::from([STA]));
     }
 
     /// A hostapd started again has an empty deny ACL: each held block goes
@@ -1433,10 +1417,77 @@ pub mod tests {
         reassert(&mut h, &r.blocks);
         assert!(r.requests().is_empty());
 
-        r.blocks.lock().unwrap().insert(STA);
+        r.blocks.lock().unwrap().macs.insert(STA);
         reassert(&mut h, &r.blocks);
         let mut want: Vec<String> = BSSS.iter().map(|b| format!("{b} DENY_ACL SHOW")).collect();
         want.insert(2, "wlan5 DENY_ACL ADD_MAC 02:00:00:00:00:01".into());
         assert_eq!(r.requests(), want);
+    }
+
+    /// hostapds that keep their deny ACLs, but for wlan5, which does not
+    /// answer a change of one while `busy`.
+    fn acls(busy: Arc<Mutex<bool>>) -> impl FnMut(&str, &str) -> Option<String> {
+        let mut acls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        move |iface, req| {
+            let acl = acls.entry(iface.to_owned()).or_default();
+            match req.strip_prefix("DENY_ACL ")?.split_once(' ') {
+                None => {
+                    let lines = acl.iter().map(|m| format!("{m} VLAN_ID=0\n"));
+                    return Some(lines.collect());
+                }
+                Some(_) if iface == "wlan5" && *busy.lock().unwrap() => return None,
+                Some(("ADD_MAC", m)) => acl.insert(m.to_owned()),
+                Some((_, m)) => acl.remove(m),
+            };
+            Some("OK\n".into())
+        }
+    }
+
+    /// The last block lifted while a BSS did not answer: it goes from there
+    /// once the BSS does, though no block is held.
+    #[test]
+    fn an_unblock_a_bss_missed_is_made_good() {
+        let t = TestDir::new();
+        let busy = Arc::new(Mutex::new(false));
+        fake(t.path(), &["wlan24", "wlan5"], acls(Arc::clone(&busy)));
+        let (run, blocks) = (t.path().join("run"), Arc::new(Blocks::default()));
+        let mut c = Commands::open(
+            &run,
+            t.path(),
+            Arc::default(),
+            Arc::clone(&blocks),
+            Radios::open(&run, t.path()).unwrap(),
+            sync_channel(1).0,
+        )
+        .unwrap();
+        let mut run = |kind| c.run(&Command { id: 1, kind }, None);
+        assert!(run(CommandKind::Block { mac: STA }).ok);
+        *busy.lock().unwrap() = true;
+        let res = run(CommandKind::Unblock { mac: STA });
+        assert_eq!(res.detail, "wlan24: OK; wlan5: no answer");
+        *busy.lock().unwrap() = false;
+        let mut h = Hostapd::bind(&t.path().join("run"), "ctrl", t.path()).unwrap();
+        reassert(&mut h, &blocks);
+        assert_eq!(h.request("wlan5", "DENY_ACL SHOW").unwrap(), "");
+        assert!(!blocks.lock().unwrap().unsure);
+    }
+
+    /// A hostapd that stops answering ends its BSS's part of a sync, which
+    /// says how far it came.
+    #[test]
+    fn a_sync_stops_at_a_bss_that_does_not_answer() {
+        let mut r = Rig::new(|_, req| {
+            (!req.contains("ADD_MAC 02:00:00:00:00:02")).then(|| match req {
+                "DENY_ACL SHOW" => String::new(),
+                _ => "OK\n".into(),
+            })
+        });
+        let start = Instant::now();
+        let macs = (1..=20).map(|n| [2, 0, 0, 0, 0, n]).collect();
+        let res = r.run(CommandKind::SyncBlocks { macs });
+        assert!(!res.ok);
+        let first = "wlan24: 1 added, 0 removed, 19 not: no answer; ";
+        assert!(res.detail.starts_with(first), "{}", res.detail);
+        assert!(start.elapsed() < Duration::from_secs(8));
     }
 }

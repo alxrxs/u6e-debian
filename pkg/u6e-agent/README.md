@@ -116,7 +116,7 @@ A client is asked to move only if it said when it associated that it supports BS
 | Command | Behaviour |
 |---|---|
 | Kick | Deauthenticates the station on the BSS hostapd has it on |
-| Block, unblock | Every BSS's deny list; blocks live in RAM and go back onto a BSS whose hostapd started again without them |
+| Block, unblock | Every BSS's deny list, which disconnects a client it comes to hold; blocks live in RAM and are made good on a BSS whose hostapd started again without them or missed a change |
 | Sync blocks | Makes every deny list hold exactly the controller's list (at most 1024) |
 | Steer | An 802.11v BSS Transition Management request naming the target; the client may decline and stay. Forced: disassociation imminent, about 10 s later. An Agile Multiband client is also sent a transition reason (0, unspecified) and, when forced, told to stay off the BSS for 30 s. The answer is awaited 3 s. |
 | Channel switch | Announced over 5 beacons; refused onto a DFS channel that still needs its radar check, which a switch cannot run |
