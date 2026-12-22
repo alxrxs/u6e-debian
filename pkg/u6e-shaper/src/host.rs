@@ -7,7 +7,15 @@ use std::path::PathBuf;
 use u6e_proto::shaper::Netdev;
 use u6e_proto::{cmd, ecm, netdev, nft};
 
+/// Why an AP is given no shaper tree, and so no limit: one hung while it was
+/// given a limit on trees of this shape, and why is not known (README,
+/// "Known issue"). To be `None` only once it is.
+const HELD_OFF: Option<&str> =
+    Some("rate limits are held off: the NSS shaper can hang the access point");
+
 pub trait Host {
+    /// Why no shaper tree may be built, if none may.
+    fn held_off(&self) -> Option<&'static str>;
     /// Runs `tc` with `args`: what it printed, or the first line of its
     /// complaint.
     fn tc(&mut self, args: &[String]) -> Result<String, String>;
@@ -37,6 +45,10 @@ impl Default for System {
 }
 
 impl Host for System {
+    fn held_off(&self) -> Option<&'static str> {
+        HELD_OFF
+    }
+
     fn tc(&mut self, args: &[String]) -> Result<String, String> {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         cmd::run(&self.tc, &args, "")

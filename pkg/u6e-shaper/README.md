@@ -93,7 +93,7 @@ What the agent asks is checked before anything runs:
 
 ## Known issue
 
-Every limit is currently refused. Each class gets a leaf qdisc, the line-rate class (`x:1`) included, and that leaf's handle is `1:`, the download tree's own root on a BSS, so tc refuses it ("Cannot move an existing qdisc to a different parent") and the whole limit is taken back. Giving the line-rate class no leaf avoids the error, but an access point running that change hung while it applied a limit, so the change is not in the image until that hang is understood.
+Every limit is refused, on purpose. An access point hung while it applied a limit on trees of the shape above, and why is not understood. Until it is, the helper builds no tree on an access point (`HELD_OFF` in `src/host.rs`): each limit is refused with that reason, before `tc` or nftables runs. The tests run the rest against a faked host.
 
 ## Failure behaviour
 

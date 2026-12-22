@@ -99,6 +99,10 @@ fn add_class<H: Host>(
     ]);
     a.extend(rate_args(kbit));
     h.tc(&a)?;
+    // The line-rate class holds classes, so it has no leaf.
+    if minor == TOP {
+        return Ok(());
+    }
     let qdisc = if minor == DEFAULT {
         "nssfq_codel target 5ms interval 100ms set_default accel_mode 0"
     } else {
@@ -193,6 +197,9 @@ fn nss_root<H: Host>(h: &mut H, dev: &str) -> bool {
 /// Builds the tree `major:` on `dev` whole: root, line-rate class, default
 /// class and its leaf; nothing of it stays when a step is refused.
 fn build<H: Host>(h: &mut H, dev: &str, major: u16) -> Result<(), String> {
+    if let Some(why) = h.held_off() {
+        return Err(why.into());
+    }
     if nss_root(h, dev) {
         // A tree no state knows of (the state's file was lost): made afresh.
         del_root(h, dev)?;
@@ -668,6 +675,8 @@ pub mod tests {
     pub struct Fake {
         pub devs: Vec<Netdev>,
         pub roots: BTreeSet<String>,
+        /// Each qdisc's handle, on its netdev.
+        pub handles: BTreeSet<(String, String)>,
         pub classes: BTreeSet<(String, String)>,
         pub table: Option<String>,
         pub decel: Vec<String>,
@@ -690,9 +699,20 @@ pub mod tests {
                 ..Fake::default()
             }
         }
+
+        /// The tree on `dev` goes, with all that is in it.
+        fn lose(&mut self, dev: &str) {
+            self.roots.remove(dev);
+            self.classes.retain(|(d, _)| d != dev);
+            self.handles.retain(|(d, _)| d != dev);
+        }
     }
 
     impl Host for Fake {
+        fn held_off(&self) -> Option<&'static str> {
+            None
+        }
+
         fn tc(&mut self, a: &[String]) -> Result<String, String> {
             self.log.push(a.join(" "));
             let s: Vec<&str> = a.iter().map(String::as_str).collect();
@@ -702,16 +722,27 @@ pub mod tests {
                 } else {
                     "qdisc noqueue 0: root refcnt 2 \n".into()
                 }),
-                ["qdisc", "add", "dev", d, "root", ..] => {
+                ["qdisc", "add", "dev", d, "root", "handle", q, ..] => {
                     if self.refuse.iter().any(|r| r == d) || self.roots.contains(d) {
                         return Err("RTNETLINK answers: Invalid argument".into());
                     }
                     self.roots.insert(d.into());
+                    self.handles.insert((d.into(), q.into()));
                     Ok(String::new())
                 }
                 ["qdisc", "del", "dev", d, "root"] => {
-                    self.roots.remove(d);
-                    self.classes.retain(|(dev, _)| dev != d);
+                    self.lose(d);
+                    Ok(String::new())
+                }
+                // A handle is one qdisc's on its netdev, as the kernel has it.
+                ["qdisc", "add", "dev", d, "parent", _, "handle", q, ..] => {
+                    if !self.handles.insert((d.into(), q.into())) {
+                        return Err("Error: Cannot move an existing qdisc.".into());
+                    }
+                    Ok(String::new())
+                }
+                ["qdisc", "del", "dev", d, "parent", _, "handle", q] => {
+                    self.handles.remove(&(d.into(), q.into()));
                     Ok(String::new())
                 }
                 ["class", "add", "dev", d, "parent", _, "classid", c, ..] => {
@@ -747,7 +778,6 @@ pub mod tests {
                         String::new()
                     })
                 }
-                ["qdisc", "add", ..] | ["qdisc", "del", ..] => Ok(String::new()),
                 _ => panic!("tc {s:?}"),
             }
         }
@@ -776,6 +806,37 @@ pub mod tests {
     }
 
     const C1: &str = "02:00:00:00:00:01";
+
+    /// On an AP every limit is refused before anything runs: `tc` and `nft`
+    /// here would fail with another reason.
+    #[test]
+    fn on_an_ap_every_limit_is_held_off() {
+        let t = u6e_proto::testing::TestDir::new();
+        let mut devs = Fake::new().devs;
+        devs.sort();
+        for d in &devs {
+            let dir = t.path().join(&d.name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("ifindex"), format!("{}\n", d.ifindex)).unwrap();
+        }
+        let mut ap = crate::host::System {
+            tc: "/nonexistent/tc".into(),
+            nft: "/nonexistent/nft".into(),
+            net: t.path().into(),
+        };
+        assert_eq!(ap.netdevs(), devs);
+        for (down, up) in [(Some(1_000), None), (None, Some(1_000))] {
+            let mut s = spec();
+            s.clients[0].rate = rate(down, up);
+            s.ssids[0].rate = rate(down, up);
+            let out = sync(&mut ap, &State::default(), &s, false).unwrap();
+            assert_eq!(out.state.outcomes.len(), 2);
+            for o in &out.state.outcomes {
+                assert!(!o.ok && o.detail.contains("held off"), "{o:?}");
+            }
+            assert!(!out.built && out.state.trees.is_empty());
+        }
+    }
 
     fn synced(h: &mut Fake, cur: &State, s: &Spec) -> Synced {
         sync(h, cur, s, false).unwrap()
@@ -910,8 +971,7 @@ pub mod tests {
         let mut h = Fake::new();
         let first = synced(&mut h, &State::default(), &spec());
         // wlan5 came back with a new index, without its tree.
-        h.roots.remove("wlan5");
-        h.classes.retain(|(d, _)| d != "wlan5");
+        h.lose("wlan5");
         h.devs.retain(|d| d.name != "wlan5");
         h.devs.push(nd("wlan5", 40));
         let mut s = spec();
