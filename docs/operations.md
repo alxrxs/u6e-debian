@@ -98,7 +98,7 @@ With `CONFIG_KEY` set and a controller with `[configs]`, the controller can chan
 | A new channel or width | A channel switch announced over 5 beacons |
 | A DFS channel that needs a radar check first | A restart of `u6e-wifi`, whose hostapd runs the check off the air (a minute, ten on weather-radar channels) |
 | A new power alone | Set through nl80211 |
-| Anything else | A restart of `u6e-wifi`, after every client is asked to move to another access point (802.11v) |
+| Anything else | A restart of `u6e-wifi`, after every client that supports it is asked to move to another access point (802.11v) |
 
 A step that fails is undone, and the previous configuration is put back if the radios do not come up after a restart. hostapd's own reloads are not used: they disconnect the clients or give their networks new group keys without telling them.
 

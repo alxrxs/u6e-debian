@@ -16,8 +16,8 @@
 //! channel or width, a channel switch announcement; the power alone, which
 //! the helper sets; anything else, and a move onto a DFS channel that needs
 //! a radar check (CAC) first, which hostapd runs as it starts, a restart of
-//! u6e-wifi by the helper, after every client is asked to move to the other
-//! AP.
+//! u6e-wifi by the helper, after every client that can be is asked to move to
+//! the other AP.
 //! hostapd's own reloads would not do: RELOAD re-reads no file and
 //! deauthenticates every station of the radio; RELOAD_CONFIG re-reads it but
 //! deauthenticates the stations of every BSS without an unchanged
@@ -41,14 +41,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use u6e_proto::config;
+use u6e_proto::mac;
 use u6e_proto::msg::{Band, ConfigApplied, Mechanism, RadioApplied, SignedConfig, Snapshot};
 
-use crate::command::steer_request;
 use crate::helper::{self, Reply, Request};
 use crate::link::ConfigApplier;
 use crate::neighbors::{Hostapd, Target};
 use crate::nl80211::{self, Nl80211};
 use crate::regdomain::{self, RadioState, Switch};
+use crate::steer::Client;
 use crate::wificonf::{self, Class, Conf, Set};
 
 /// Beacons a channel switch is announced in before it happens.
@@ -436,7 +437,9 @@ impl Apply {
                 Err(d) => (false, d),
             };
             done.ok = ok;
-            done.detail = format!("restart ({why}), {steered} clients steered first: {said}");
+            let clients = last.map_or(0, |s| s.stations.len());
+            done.detail =
+                format!("restart ({why}), {steered} of {clients} clients steered first: {said}");
             return;
         }
         self.last_seq = seq;
@@ -534,8 +537,9 @@ impl Apply {
         }
     }
 
-    /// Asks every client of `last` to move to the other AP's BSS of its
-    /// SSID, of its band if there is one; the number asked.
+    /// Asks every client of `last` that may be asked (`steer`) to move to the
+    /// other AP's BSS of its SSID, of its band if there is one; the number
+    /// asked.
     fn steer_all(&mut self, last: Option<&Snapshot>) -> usize {
         let Some(s) = last else { return 0 };
         let targets = crate::lock(&self.targets).clone();
@@ -549,12 +553,17 @@ impl Apply {
                 continue;
             };
             let band = band_group(own.nr.op_class);
-            let to = targets
+            let sta_cmd = format!("STA {}", mac::format(sta.mac));
+            let answer = self.hostapd.request(&bss.ifname, &sta_cmd);
+            let Some(client) = Client::read(&answer, sta.mac) else {
+                continue;
+            };
+            let req = targets
                 .iter()
                 .filter(|t| t.ssid == own.ssid && !ours.contains(&t.nr.bssid))
-                .max_by_key(|t| band_group(t.nr.op_class) == band);
-            if let Some(t) = to {
-                let req = steer_request(sta.mac, &t.nr, true);
+                .filter_map(|t| Some((t.nr.op_class, client.request(&t.nr, true).ok()?)))
+                .max_by_key(|&(class, _)| band_group(class) == band);
+            if let Some((_, req)) = req {
                 asked += usize::from(ask(&mut self.hostapd, &bss.ifname, &req).is_ok());
             }
         }
@@ -675,11 +684,12 @@ mod tests {
         "wlan24", "wlan24-1", "wlan5", "wlan5-1", "wlan5-2", "wlan6", "wlan6-1",
     ];
 
-    /// What the fake hostapds answer: a command that fails, and where each
-    /// radio operates.
+    /// What the fake hostapds answer: a command that fails, what a client
+    /// said when it associated, and where each radio operates.
     #[derive(Default)]
     struct Hostapds {
         fail: Option<String>,
+        said: &'static str,
         freq: HashMap<String, u32>,
         log: Vec<String>,
     }
@@ -692,6 +702,9 @@ mod tests {
                 return format!(
                     "state=ENABLED\nfreq={freq}\nieee80211n=1\nieee80211ac=1\nieee80211ax=1\n"
                 );
+            }
+            if let Some(mac) = req.strip_prefix("STA ") {
+                return format!("{mac}\nflags=[AUTH][ASSOC][AUTHORIZED]\n{}", self.said);
             }
             self.log.push(format!("{iface} {req}"));
             if self.fail.as_deref() == Some(req) {
@@ -766,7 +779,10 @@ mod tests {
                 .unwrap()
                 .commit()
                 .unwrap();
-            let hostapds = Arc::new(Mutex::new(Hostapds::default()));
+            let hostapds = Arc::new(Mutex::new(Hostapds {
+                said: "ext_capab=0400080000400040000010\n",
+                ..Hostapds::default()
+            }));
             hostapds.lock().unwrap().freq = [("wlan24", 2472), ("wlan5", 5745), ("wlan6", 6215)]
                 .map(|(i, f)| (i.to_owned(), f))
                 .into();
@@ -1280,7 +1296,7 @@ mod tests {
         assert_eq!(mechanisms(&done), [Restart, Restart, Restart]);
         assert_eq!(
             done.detail,
-            "restart (wlan5: ssid changed), 1 clients steered first: installed and restarted"
+            "restart (wlan5: ssid changed), 1 of 1 clients steered first: installed and restarted"
         );
         let reqs = r.requests();
         assert!(
@@ -1290,6 +1306,21 @@ mod tests {
         assert_eq!(r.helper(), "restart\n");
         assert_eq!(r.installed(), new);
         assert_eq!(config_sha256(&r.installed()), done.sha256);
+    }
+
+    /// A client that cannot be asked to move gets no request, and the answer
+    /// counts it.
+    #[test]
+    fn a_restart_steers_only_the_clients_it_may() {
+        let mut r = Rig::new();
+        r.hostapds.lock().unwrap().said = "ext_capab=0000000001\n";
+        let new = with5(&edit(WLAN5, "ssid=", "ssid=other"), 20);
+        let done = r.run(signed(1, new));
+        assert_eq!(
+            done.detail,
+            "restart (wlan5: ssid changed), 0 of 1 clients steered first: installed and restarted"
+        );
+        assert!(r.requests().is_empty(), "{:?}", r.requests());
     }
 
     /// One apply at a time, each on its own thread; answers wait for the

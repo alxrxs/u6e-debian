@@ -5,14 +5,14 @@
 //! station's, the station must be associated with a BSS of this AP as
 //! hostapd has it at that moment (a snapshot can be a tick old, and a client
 //! that changed bands since is no longer where it says), and a steer target
-//! must be a BSS of the latest 802.11k round, of the station's SSID. A steer
-//! asks politely (the client may decline and stays where it is) unless it is
-//! forced (a client that declines is disassociated about 10 s later), and
-//! reports the client's answer. A measurement (802.11k) is asked of the
-//! client where it is (see `measure`): the command is answered once hostapd
-//! sent the request, a beacon request's acknowledgement awaited for a
-//! second, and a thread of its own waits for the client's report, which
-//! goes out as an event.
+//! must be a BSS of the latest 802.11k round, of the station's SSID, that
+//! the client can be asked to move to (see `steer`). A steer asks politely
+//! (the client may decline and stays where it is) unless it is forced (a
+//! client that declines is disassociated about 10 s later), and reports the
+//! client's answer. A measurement (802.11k) is asked of the client where it
+//! is (see `measure`): the command is answered once hostapd sent the request,
+//! a beacon request's acknowledgement awaited for a second, and a thread of
+//! its own waits for the client's report, which goes out as an event.
 //! Blocks live in RAM: on each connection the controller sends the whole set
 //! (`SyncBlocks`), which every BSS's deny ACL is made to hold exactly, and
 //! they go back onto a BSS whose hostapd started again without them. A
@@ -34,15 +34,11 @@ use u6e_proto::msg::{Band, Command, CommandKind, CommandResult, Event, Measure, 
 use crate::apply::Radios;
 use crate::clientsock::ClientSocket;
 use crate::measure::{self, Claim, Collect, Running};
-use crate::neighbors::{ANSWER_WAIT, Element, Hostapd, Target};
+use crate::neighbors::{ANSWER_WAIT, Hostapd, Target};
 use crate::regdomain;
-use crate::{collect, events};
+use crate::stainfo::Answer;
+use crate::{collect, events, steer};
 
-/// TBTTs for which a steer's candidate list stays valid, and a forced
-/// steer's client has before hostapd disassociates it: ~10 s at the default
-/// beacon interval, time for a few scans and a reassociation. hostapd's
-/// default validity, 1 TBTT, expires before a client's scan ends.
-const STEER_TBTT: u16 = 100;
 /// How long a steer waits for the client's BSS Transition Management
 /// Response; the controller waits 5 s for the whole command.
 const BTM_WAIT: Duration = Duration::from_secs(3);
@@ -183,7 +179,7 @@ impl Commands {
                 let targets = crate::lock(&self.targets).clone();
                 let find = |bssid| targets.iter().find(|t| t.nr.bssid == bssid);
                 let target = find(target_bssid).ok_or("unknown target")?;
-                let iface = self.current_bss(mac)?;
+                let (iface, answer) = self.association(mac)?;
                 let bss = last
                     .and_then(|s| s.bsss.iter().find(|b| b.ifname == iface))
                     .ok_or_else(|| format!("{iface}: not in the last snapshot"))?;
@@ -193,18 +189,20 @@ impl Commands {
                 if find(bss.bssid).map(|t| &t.ssid) != Some(&target.ssid) {
                     return Err("the target serves another SSID".into());
                 }
-                self.steer(&bss.ifname, mac, &target.nr, force)
+                let client = steer::Client::read(&answer, mac).ok_or(NOT_HERE)?;
+                self.steer(&iface, mac, &client.request(&target.nr, force)?, force)
             }
         }
     }
 
-    /// Asks `mac` on `iface` to move to `to`, and waits up to [`BTM_WAIT`]
-    /// for its answer: a decline fails the steer with the client's reason,
-    /// unless it was forced, when the client goes all the same.
-    fn steer(&mut self, iface: &str, mac: [u8; 6], to: &Element, force: bool) -> Outcome {
+    /// Asks `mac` on `iface` to move, by `request`, and waits up to
+    /// [`BTM_WAIT`] for its answer: a decline fails the steer with the
+    /// client's reason, unless it was forced, when the client goes all the
+    /// same.
+    fn steer(&mut self, iface: &str, mac: [u8; 6], request: &str, force: bool) -> Outcome {
         // Attached before the request, so its answer cannot come first.
         let events = self.attach(iface, "btm");
-        let sent = self.ask(iface, &steer_request(mac, to, force))?;
+        let sent = self.ask(iface, request)?;
         let Some(events) = events else {
             return Ok(format!("{sent}, the client's answer not watched"));
         };
@@ -327,13 +325,19 @@ impl Commands {
             .fold(acl, both)
     }
 
-    /// The BSS `mac` is associated with now, by hostapd's `STA`: of the BSSs
-    /// that list it as associated, the one it joined last (an entry lingers
-    /// on the old BSS for a moment after a roam). Not here when every BSS
-    /// answered and none has it, the silent ones' failures otherwise.
+    /// The BSS `mac` is associated with now.
     fn current_bss(&mut self, mac: [u8; 6]) -> Result<String, String> {
+        Ok(self.association(mac)?.0)
+    }
+
+    /// The BSS `mac` is associated with now and hostapd's answer to `STA`
+    /// there: of the BSSs that list it as associated, the one it joined last
+    /// (an entry lingers on the old BSS for a moment after a roam). Not here
+    /// when every BSS answered and none has it, the silent ones' failures
+    /// otherwise.
+    fn association(&mut self, mac: [u8; 6]) -> Result<(String, String), String> {
         let cmd = format!("STA {}", mac::format(mac));
-        let mut newest: Option<(u64, String)> = None;
+        let mut newest: Option<(u32, (String, String))> = None;
         let mut silent = Vec::new();
         for iface in collect::bss_order(&self.dir) {
             match self.request(&iface, &cmd) {
@@ -342,14 +346,14 @@ impl Commands {
                         continue;
                     };
                     if newest.as_ref().is_none_or(|(a, _)| age < *a) {
-                        newest = Some((age, iface));
+                        newest = Some((age, (iface, reply)));
                     }
                 }
                 Err(e) => silent.push(e),
             }
         }
         match newest {
-            Some((_, iface)) => Ok(iface),
+            Some((_, on)) => Ok(on),
             None if silent.is_empty() => Err(NOT_HERE.into()),
             None => Err(silent.join("; ")),
         }
@@ -452,46 +456,11 @@ fn listed(last: Option<&Snapshot>, mac: [u8; 6]) -> bool {
 }
 
 /// How long `mac` has been connected, in seconds, by hostapd's answer to
-/// `STA <mac>`: its address, then `flags=[AUTH][ASSOC]...` and, among the
-/// rest, `connected_time=`. `None` unless that answer is about `mac` and it
-/// is associated ("FAIL" for a station hostapd does not know).
-fn associated_for(reply: &str, mac: [u8; 6]) -> Option<u64> {
-    let mut lines = reply.lines();
-    if lines.next().and_then(mac::parse) != Some(mac) {
-        return None;
-    }
-    let mut assoc = false;
-    let mut age = u64::MAX;
-    for l in lines {
-        if let Some(flags) = l.strip_prefix("flags=") {
-            assoc = flags.contains("[ASSOC]");
-        } else if let Some(t) = l.strip_prefix("connected_time=") {
-            age = t.parse().unwrap_or(u64::MAX);
-        }
-    }
-    assoc.then_some(age)
-}
-
-/// A request naming `to` as the one candidate, most preferred (its BSS
-/// Transition Candidate Preference subelement, 255), every other BSS excluded
-/// (abridged). No disassociation is imminent, so a client that declines
-/// stays, unless `force`: then hostapd disassociates it after [`STEER_TBTT`].
-pub fn steer_request(mac: [u8; 6], to: &Element, force: bool) -> String {
-    let force = if force {
-        format!(" disassoc_imminent=1 disassoc_timer={STEER_TBTT}")
-    } else {
-        String::new()
-    };
-    format!(
-        "BSS_TM_REQ {} neighbor={},0x{:08x},{},{},{},0301ff pref=1 abridged=1 \
-         valid_int={STEER_TBTT}{force}",
-        mac::format(mac),
-        mac::format(to.bssid),
-        to.bssid_info,
-        to.op_class,
-        to.channel,
-        to.phy_type,
-    )
+/// `STA <mac>`; `None` unless that answer is about `mac` and it is associated.
+fn associated_for(reply: &str, mac: [u8; 6]) -> Option<u32> {
+    let a = Answer::read(reply, mac)?;
+    let assoc = a.get("flags")?.contains("[ASSOC]");
+    assoc.then(|| a.number("connected_time").unwrap_or(u32::MAX))
 }
 
 /// The status of `mac`'s BSS Transition Management Response, from the
@@ -559,6 +528,7 @@ pub mod tests {
         Station,
     };
 
+    use crate::neighbors::Element;
     use crate::testdir::TestDir;
 
     const STA: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
@@ -612,6 +582,7 @@ pub mod tests {
         t: TestDir,
         log: Arc<Mutex<Vec<String>>>,
         on: Arc<Mutex<Vec<Entry>>>,
+        said: Arc<Mutex<&'static str>>,
         targets: Arc<Mutex<Vec<Target>>>,
         blocks: Arc<Blocks>,
         cmds: Commands,
@@ -619,14 +590,18 @@ pub mod tests {
         events: Receiver<Event>,
     }
 
-    /// hostapd's answer to `STA <mac>` on `iface`, in its layout.
-    fn sta_reply(on: &[Entry], iface: &str, req: &str) -> String {
+    /// What a phone that supports BSS transition said when it associated.
+    const PHONE: &str = "ext_capab=0400080000400040000010\n";
+
+    /// hostapd's answer to `STA <mac>` on `iface`, in its layout; a station
+    /// it has there said `said`.
+    fn sta_reply(on: &[Entry], said: &str, iface: &str, req: &str) -> String {
         let mac = req.strip_prefix("STA ").and_then(mac::parse);
         on.iter().find(|e| e.0 == iface && Some(e.1) == mac).map_or(
             "FAIL\n".into(),
             |&(_, m, flags, age)| {
                 format!(
-                    "{}\nflags={flags}\naid=1\ncapability=0x0\nconnected_time={age}\n",
+                    "{}\nflags={flags}\naid=1\ncapability=0x0\nconnected_time={age}\n{said}",
                     mac::format(m)
                 )
             },
@@ -645,9 +620,10 @@ pub mod tests {
             let log = Arc::new(Mutex::new(Vec::new()));
             // `STA` on wlan5-1, as the snapshot has it.
             let on = Arc::new(Mutex::new(vec![("wlan5-1", STA, ASSOC, 60)]));
+            let said = Arc::new(Mutex::new(PHONE));
             for iface in BSSS {
                 let server = UnixDatagram::bind(dir.join(iface)).unwrap();
-                let (log, on) = (Arc::clone(&log), Arc::clone(&on));
+                let (log, on, said) = (Arc::clone(&log), Arc::clone(&on), Arc::clone(&said));
                 thread::spawn(move || {
                     let mut buf = [0; 4096];
                     let mut attached = Vec::new();
@@ -655,7 +631,9 @@ pub mod tests {
                         let req = String::from_utf8_lossy(&buf[..n]).into_owned();
                         log.lock().unwrap().push(format!("{iface} {req}"));
                         let r = reply(iface, &req).map(|r| match req.starts_with("STA ") {
-                            true => sta_reply(&on.lock().unwrap(), iface, &req),
+                            true => {
+                                sta_reply(&on.lock().unwrap(), &said.lock().unwrap(), iface, &req)
+                            }
                             false => r,
                         });
                         let (Some(r), Some(from)) = (r, from.as_pathname()) else {
@@ -700,6 +678,7 @@ pub mod tests {
                 t,
                 log,
                 on,
+                said,
                 targets,
                 blocks,
                 cmds,
@@ -1142,7 +1121,7 @@ pub mod tests {
         assert_eq!(associated_for("FAIL\n", STA), None);
         assert_eq!(associated_for("", STA), None);
         let no_time = "02:00:00:00:00:01\nflags=[AUTH][ASSOC]\n";
-        assert_eq!(associated_for(no_time, STA), Some(u64::MAX));
+        assert_eq!(associated_for(no_time, STA), Some(u32::MAX));
         let auth_only = "02:00:00:00:00:01\nflags=[AUTH]\nconnected_time=1\n";
         assert_eq!(associated_for(auth_only, STA), None);
     }
@@ -1305,6 +1284,29 @@ pub mod tests {
             (res.ok, res.detail.as_str()),
             (true, "wlan5-1: OK, the client's answer not watched")
         );
+    }
+
+    /// A client that did not say it supports BSS transition is not asked,
+    /// forced or not, and the operator reads why.
+    #[test]
+    fn a_client_that_cannot_be_steered_is_refused_with_the_reason() {
+        let mut r = Rig::new(ok);
+        *r.said.lock().unwrap() = "ext_capab=0000000001\n";
+        for force in [false, true] {
+            let res = r.run(CommandKind::Steer {
+                mac: STA,
+                target_bssid: TARGET,
+                force,
+            });
+            assert_eq!(
+                (res.ok, res.detail.as_str()),
+                (
+                    false,
+                    "the client does not support BSS transition management"
+                )
+            );
+        }
+        assert!(r.requests().is_empty());
     }
 
     #[test]

@@ -52,6 +52,7 @@ mod spectrum;
 mod speedtest;
 mod stainfo;
 mod stats;
+mod steer;
 #[cfg(test)]
 mod testdir;
 mod wificonf;

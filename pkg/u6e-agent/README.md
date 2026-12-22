@@ -111,6 +111,8 @@ The identity is the client's own text. Keys hostapd prints before the identity k
 
 All of a command is checked before hostapd is told anything: the address must be a station's, associated with a BSS of this access point as hostapd has it at that moment, and a steer target must be a BSS of the latest 802.11k round, of the station's SSID.
 
+A client is asked to move only if it said when it associated that it supports BSS transition management; the standard forbids asking any other. A steer it rules out, forced or not, fails with the reason, and nothing is sent. The same rule holds for the clients steered before a [live configuration](#live-wi-fi-configuration) restarts the Wi-Fi.
+
 | Command | Behaviour |
 |---|---|
 | Kick | Deauthenticates the station on the BSS hostapd has it on |
@@ -183,7 +185,7 @@ With `--config-key`, the agent applies the Wi-Fi configurations the controller s
 
 1. **Check** the whole request before anything is installed: signed by the pinned configuration key, for this access point, with a sequence number past the last applied and the image's build time, within its validity by a synchronized clock, its SHA-256, each radio's file, and any new channel or power one the radio may take now.
 2. **Ask the helper** how each radio takes it, since only the helper reads the installed configuration.
-3. **Apply each radio** the least disruptive way: settings hostapd rereads at each use are `SET` on their BSS and the beacons rebuilt; a channel or width change is a channel switch announced over 5 beacons; a power change alone is set by the helper; anything else, and a move onto a DFS channel that needs a radar check, is a restart of `u6e-wifi` by the helper, after every client is asked to move to another access point.
+3. **Apply each radio** the least disruptive way: settings hostapd rereads at each use are `SET` on their BSS and the beacons rebuilt; a channel or width change is a channel switch announced over 5 beacons; a power change alone is set by the helper; anything else, and a move onto a DFS channel that needs a radar check, is a restart of `u6e-wifi` by the helper, after every client that may be is asked to move to another access point (the answer counts them).
 4. **Answer** in this session or the next. A step that fails is undone and the previous configuration put back.
 
 Applies run on a thread of their own, because a restart takes most of a minute and the link goes on meanwhile. The configuration passes through the agent in memory only: it goes to the helper's socket and nowhere else, is never shown or logged, and is wiped after use.
@@ -232,7 +234,7 @@ hostapd's own `RELOAD` and `RELOAD_CONFIG` are not used: `RELOAD` deauthenticate
 | `events.rs`, `kmsg.rs`, `clientsock.rs` | Events and hostapd sockets |
 | `ecm.rs` | Flows from ECM |
 | `link.rs`, `deadline.rs`, `passed.rs` | The controller link |
-| `command.rs`, `measure.rs`, `spectrum.rs`, `capture.rs`, `limits.rs`, `guards.rs`, `speedtest.rs` | Commands, radio measurements and helpers' clients |
+| `command.rs`, `steer.rs`, `measure.rs`, `spectrum.rs`, `capture.rs`, `limits.rs`, `guards.rs`, `speedtest.rs` | Commands, radio measurements and helpers' clients |
 | `apply.rs`, `helper.rs`, `wificonf.rs` | Live configuration and the config helper |
 | `examples/record.rs` | Run on an access point: records the collectors' raw inputs (nl80211 replies, hostapd status, part of ECM's dump) as test fixtures, with MACs, addresses, SSIDs and the country replaced by neutral values |
 | `tests/fixtures/` | Recorded replies for the parsers' tests |

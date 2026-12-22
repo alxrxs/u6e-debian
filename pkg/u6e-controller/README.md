@@ -274,7 +274,7 @@ Metrics: `wifi_radius_log_up`, `wifi_radius_log_last_success_timestamp_seconds`,
 | Steer | `POST /api/clients/{mac}/steer` with `{"target_bssid": "<mac>"}` | An 802.11v request to move to another network of its SSID; `"force": true` disassociates it about 10 s later if it declines |
 
 - Each access point's result is awaited 5 s (504 past it). Each action is an event and a journal line.
-- A steer's result says whether the client accepted, declined and why, or did not answer within 3 s.
+- A steer's result says whether the client accepted, declined and why, or did not answer within 3 s; or that it was not asked, and why (it does not support BSS transition management).
 - Access points keep blocks in RAM only. On every connection the controller sends its whole list, which every network's deny list is then made to hold exactly, so a client unblocked while an access point could not be told is let on there too.
 - The UI lists every blocked client, associated or not, so one kept off every access point can still be found and unblocked.
 

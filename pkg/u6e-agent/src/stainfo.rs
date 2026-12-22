@@ -9,12 +9,10 @@
 //! once per association and again when the BSS changes width (see `collect`).
 //!
 //! The identity is the client's own text, and hostapd prints it as it came,
-//! so an identity holding a newline could forge the lines after it. A key
-//! hostapd prints before the identity keeps its first value and one it
-//! prints after keeps its last, so whatever an identity adds is overridden.
-//! The capability lines come after it, but which of them count goes by the
-//! flags, which come before: an identity can claim no mode its client did
-//! not, and the client's own lines, printed later, win.
+//! so an identity holding a newline could forge the lines after it, which
+//! [`Answer`] guards against. The capability lines come after it, but which
+//! of them count goes by the flags, which come before: an identity can claim
+//! no mode its client did not, and the client's own lines, printed later, win.
 
 use std::collections::HashMap;
 
@@ -27,66 +25,95 @@ const USER_NAME: &str = "dot1xAuthSessionUserName";
 /// The longest hex value read: an HE capabilities element is 54 bytes.
 const HEX_MAX: usize = 128;
 
+/// hostapd's answer to `STA <mac>`, read by its lines' keys. A key hostapd
+/// prints before the identity keeps its first value and one it prints after
+/// keeps its last, so whatever lines an identity adds are overridden.
+pub struct Answer<'a> {
+    lines: HashMap<&'a str, &'a str>,
+    identity: Option<&'a str>,
+}
+
+impl<'a> Answer<'a> {
+    /// `None` for an answer that is not about `mac` (hostapd's `FAIL`,
+    /// nothing, or a late answer to an earlier question about another
+    /// station).
+    pub fn read(answer: &'a str, mac: [u8; 6]) -> Option<Self> {
+        let mut rows = answer.lines();
+        (u6e_proto::mac::parse(rows.next()?.trim())? == mac).then_some(())?;
+        let mut before: HashMap<&str, &str> = HashMap::new();
+        let mut lines: HashMap<&str, &str> = HashMap::new();
+        let mut identity = None;
+        for (key, value) in rows.filter_map(|l| l.split_once('=')) {
+            if identity.is_some() {
+                lines.insert(key, value);
+            } else if key == USER_NAME {
+                identity = Some(value);
+            } else {
+                before.entry(key).or_insert(value);
+            }
+        }
+        lines.extend(before);
+        Some(Answer { lines, identity })
+    }
+
+    pub fn get(&self, key: &str) -> Option<&'a str> {
+        self.lines.get(key).copied()
+    }
+
+    /// The number a line starts with.
+    pub fn number(&self, key: &str) -> Option<u32> {
+        self.get(key)?.split_whitespace().next()?.parse().ok()
+    }
+
+    /// A line of hex, as [`hex`] reads it.
+    pub fn bytes(&self, key: &str) -> Option<Vec<u8>> {
+        hex(self.get(key)?)
+    }
+}
+
 /// The channel of a station's BSS: its band and its width in MHz.
 pub type Channel = (Band, u16);
 
 /// The authentication of the station `mac`, what it supports on `channel`
 /// when the answer says, and its VLAN (0 for none); `None` for an answer that
-/// is not about it (hostapd's `FAIL`, nothing, or a late answer to an earlier
-/// question about another station).
+/// is not about it.
 pub fn parse(
     answer: &str,
     mac: [u8; 6],
     channel: Option<Channel>,
 ) -> Option<(StationAuth, Option<StationCaps>, u16)> {
-    let mut lines = answer.lines();
-    (u6e_proto::mac::parse(lines.next()?.trim())? == mac).then_some(())?;
-    let mut before: HashMap<&str, &str> = HashMap::new();
-    let mut after: HashMap<&str, &str> = HashMap::new();
-    let mut identity = None;
-    for (key, value) in lines.filter_map(|l| l.split_once('=')) {
-        if identity.is_none() && key == USER_NAME {
-            identity = Some(value);
-        } else if identity.is_none() {
-            before.entry(key).or_insert(value);
-        } else if !before.contains_key(key) {
-            after.insert(key, value);
-        }
-    }
-    let get = |k: &str| before.get(k).or_else(|| after.get(k)).copied();
-    let number = |k: &str| get(k).and_then(|v| v.split_whitespace().next()?.parse::<u32>().ok());
-    let reauth = get("dot1xAuthReAuthEnabled") == Some("TRUE");
+    let a = Answer::read(answer, mac)?;
+    let reauth = a.get("dot1xAuthReAuthEnabled") == Some("TRUE");
     let auth = StationAuth {
-        akm: get("AKMSuiteSelector").and_then(suite).unwrap_or(0),
-        auth_alg: number("auth_alg")
+        akm: a.get("AKMSuiteSelector").and_then(suite).unwrap_or(0),
+        auth_alg: a
+            .number("auth_alg")
             .and_then(|n| u16::try_from(n).ok())
             .unwrap_or(0),
-        authorized: get("flags").is_some_and(|f| f.contains("[AUTHORIZED]")),
-        identity: identity.map(clean).unwrap_or_default(),
-        eap_method: number("last_eap_type_sta")
+        authorized: a.get("flags").is_some_and(|f| f.contains("[AUTHORIZED]")),
+        identity: a.identity.map(clean).unwrap_or_default(),
+        eap_method: a
+            .number("last_eap_type_sta")
             .and_then(|n| u8::try_from(n).ok())
             .unwrap_or(0),
         reauth_s: if reauth {
-            number("dot1xAuthReAuthPeriod").unwrap_or(0)
+            a.number("dot1xAuthReAuthPeriod").unwrap_or(0)
         } else {
             0
         },
     };
-    let vlan = number("vlan_id").and_then(|n| u16::try_from(n).ok());
-    Some((auth, channel.and_then(|c| caps(get, c)), vlan.unwrap_or(0)))
+    let vlan = a.number("vlan_id").and_then(|n| u16::try_from(n).ok());
+    Some((auth, channel.and_then(|c| caps(&a, c)), vlan.unwrap_or(0)))
 }
 
 /// What the station supports on `channel`, by the newest mode its flags name
 /// that its capability lines describe; `None` when they describe none of
 /// the modes the flags name.
-fn caps<'a>(
-    get: impl Fn(&str) -> Option<&'a str>,
-    (band, channel_mhz): Channel,
-) -> Option<StationCaps> {
-    let flags = get("flags").unwrap_or_default();
+fn caps(a: &Answer, (band, channel_mhz): Channel) -> Option<StationCaps> {
+    let flags = a.get("flags").unwrap_or_default();
     let has = |f: &str| flags.contains(f);
     let he = || {
-        let c = hex(get("he_capab")?)?;
+        let c = a.bytes("he_capab")?;
         // MAC (6 bytes) and PHY capabilities (11), whose first byte holds the
         // widths; then the HE-MCS maps, receive before transmit: those up to
         // 80 MHz, and those at 160 MHz, which are there when that width is.
@@ -109,8 +136,8 @@ fn caps<'a>(
         })
     };
     let vht = || {
-        let (nss, code) = streams(u16::from_str_radix(get("rx_vht_mcs_map")?, 16).ok()?)?;
-        let info = u32::from_str_radix(get("vht_caps_info")?.strip_prefix("0x")?, 16).ok()?;
+        let (nss, code) = streams(u16::from_str_radix(a.get("rx_vht_mcs_map")?, 16).ok()?)?;
+        let info = u32::from_str_radix(a.get("vht_caps_info")?.strip_prefix("0x")?, 16).ok()?;
         // Its supported channel width set: 0 is up to 80 MHz. Extended NSS
         // BW support (bits 30-31) is not read: it gives such a client 160 MHz
         // with only a half or three quarters of its streams, which is never
@@ -126,9 +153,9 @@ fn caps<'a>(
     };
     let ht = || {
         // A byte of MCS indices per stream.
-        let set = hex(get("ht_mcs_bitmask")?)?;
+        let set = a.bytes("ht_mcs_bitmask")?;
         let nss = set.iter().take(4).take_while(|&&b| b != 0).count() as u8;
-        let info = u16::from_str_radix(get("ht_caps_info")?.strip_prefix("0x")?, 16).ok()?;
+        let info = u16::from_str_radix(a.get("ht_caps_info")?.strip_prefix("0x")?, 16).ok()?;
         (nss > 0).then_some(StationCaps {
             mode: RateMode::Ht,
             nss,
