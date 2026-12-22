@@ -57,7 +57,7 @@ use u6e_proto::PROTOCOL;
 use u6e_proto::mac;
 use u6e_proto::msg::{Radio, Snapshot, Station, radio};
 
-use crate::experience::{self, PARTS};
+use crate::experience;
 use crate::limits;
 use crate::mtls;
 use crate::policy::Outcome;
@@ -921,10 +921,8 @@ fn experience(m: &mut Text, state: &State) {
         "The mean of each part (0 to 100) of the experience score of the AP's clients.",
     );
     for (ap, e) in &site.aps {
-        for (part, v) in PARTS.iter().zip(e.parts) {
-            if let Some(v) = v {
-                m.sample(&[("ap", ap), ("part", part)], v);
-            }
+        for (part, v) in &e.parts {
+            m.sample(&[("ap", ap), ("part", part)], *v);
         }
     }
     let named = named(&site.clients, |mac| {

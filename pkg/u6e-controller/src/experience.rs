@@ -1,29 +1,15 @@
 //! The Wi-Fi experience score: how well the Wi-Fi serves a client now, from
-//! 0 to 100, from five parts each from 0 to 100, every one shown with the
-//! figure it comes from. All of it is worked out from the client's AP's last
-//! two snapshots and what `roaming` knows of the client, so it costs the APs
-//! nothing:
+//! 0 to 100, from parts each from 0 to 100 ([`RULES`]), every one shown with
+//! the figure it comes from. All of it is worked out from the client's AP's
+//! last two snapshots and what `roaming` knows of the client, so it costs the
+//! APs nothing.
 //!
-//! - signal: its average signal, −60 dBm and better 100, −80 and worse 0;
-//! - retries: its retries as a share of every transmission to it (the frames
-//!   sent and their retries), 0 % 100, 40 % and more 0, when at least
-//!   [`FRAMES_MIN`] frames were sent;
-//! - contention: the share of its radio's time busy with anything but the
-//!   radio's own transmissions, 20 % and less 100, 70 % and more 0;
-//! - rate: the AP's last transmit rate to it over the best its capabilities
-//!   allow on its radio ([`best_rate_kbps`]), three quarters and more 100,
-//!   when at least [`FRAMES_MIN`] were sent and its capabilities have a best
-//!   rate;
-//! - roaming: 100, less its share of the last hour spent sticky (its last
-//!   twelve 5-minute buckets, so up to 5 minutes more), less 25 for each roam
-//!   of it that failed in the last hour.
-//!
-//! The score is the mean of the parts it has, weighted ([`WEIGHTS`]), but
-//! never more than [`ABOVE_WORST`] above its worst part, so that one bad part
-//! does not hide behind good ones. A part without its figure (an idle client
-//! sends no frames) is left out, not counted as 0. An AP's score is the mean
-//! of its clients' scores, each of its parts the mean of theirs; an AP
-//! without clients has none.
+//! The score is the mean of the parts it has, weighted, but never more than
+//! [`ABOVE_WORST`] above its worst part, so that one bad part does not hide
+//! behind good ones. A part without its figure (an idle client sends no
+//! frames) is left out, not counted as 0. An AP's score is the mean of its
+//! clients' scores, each of its parts the mean of theirs; an AP without
+//! clients has none.
 //!
 //! Under the NSS offload an AP's retry counter seldom moves (measured: 7 of
 //! 674 readings of 17 clients over 10 minutes above 0 %, at most 3.9 %), so
@@ -37,16 +23,67 @@ use u6e_proto::msg::{RateMode, Snapshot, Station, StationCaps};
 use crate::roaming::Facts;
 use crate::state::{ClientView, State};
 
+/// What makes a part of the score: its name, its weight in the mean, and the
+/// figure at which it is 0 and the one at which it is 100, linear between.
+#[derive(Debug, PartialEq)]
+pub struct Rule {
+    pub name: &'static str,
+    weight: f64,
+    zero: f64,
+    full: f64,
+}
+
+/// The client's average signal, in dBm: from hardly a link to all a phone's
+/// best rates.
+const SIGNAL: Rule = Rule {
+    name: "signal",
+    weight: 30.0,
+    zero: -80.0,
+    full: -60.0,
+};
+/// Its retries, in percent of every transmission to it (the frames sent and
+/// their retries), when [`FRAMES_MIN`] frames were sent.
+const RETRIES: Rule = Rule {
+    name: "retries",
+    weight: 20.0,
+    zero: 40.0,
+    full: 0.0,
+};
+/// The percentage of its radio's time busy with anything but the radio's own
+/// transmissions.
+const CONTENTION: Rule = Rule {
+    name: "contention",
+    weight: 15.0,
+    zero: 70.0,
+    full: 20.0,
+};
+/// The AP's last transmit rate to it, in percent of the best its capabilities
+/// allow on its radio ([`best_rate_kbps`]), when [`FRAMES_MIN`] frames were
+/// sent and they have a best rate. Rate control seldom stays at the very best.
+const RATE: Rule = Rule {
+    name: "rate",
+    weight: 20.0,
+    zero: 0.0,
+    full: 75.0,
+};
+/// The percentage of the last hour it spent sticky (its last twelve 5-minute
+/// buckets, so up to 5 minutes more), and [`PER_FAILURE`] for each roam of it
+/// that failed in that hour; the figure shown is the sticky time alone.
+const ROAMING: Rule = Rule {
+    name: "roaming",
+    weight: 15.0,
+    zero: 100.0,
+    full: 0.0,
+};
 /// The parts, in the order they are shown.
-pub const PARTS: [&str; 5] = ["signal", "retries", "contention", "rate", "roaming"];
-/// Each part's weight, in [`PARTS`]' order.
-pub const WEIGHTS: [f64; 5] = [30.0, 20.0, 15.0, 20.0, 15.0];
+pub const RULES: [&Rule; 5] = [&SIGNAL, &RETRIES, &CONTENTION, &RATE, &ROAMING];
 /// The most the score is above its worst part.
 pub const ABOVE_WORST: f64 = 40.0;
 /// The fewest frames sent to a client in the window for its retries and its
 /// rate to say anything.
 pub const FRAMES_MIN: u64 = 20;
-/// What each of a client's failed roams in the last hour costs.
+/// What each of a client's failed roams in the last hour costs: four of them
+/// are an hour of sticking.
 const PER_FAILURE: f64 = 25.0;
 
 /// What a client's parts are worked out from.
@@ -71,60 +108,54 @@ pub struct Inputs {
     pub failed_roams: u32,
 }
 
-/// The parts in [`PARTS`]' order, each with the figure it came from; `None`
-/// for a part without one.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Parts(pub [Option<Part>; 5]);
-
+/// A part of a client's score, and the figure it came from.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Part {
+    pub rule: &'static Rule,
     pub score: f64,
-    /// The figure: dBm, a percentage, or the rate's share in percent.
     pub value: f64,
 }
 
-/// `x` mapped linearly from `zero` (0) to `full` (100), clamped.
-fn scale(x: f64, zero: f64, full: f64) -> f64 {
-    ((x - zero) / (full - zero) * 100.0).clamp(0.0, 100.0)
+impl Rule {
+    /// The part for `figure`, shown as `value`.
+    fn part(&'static self, figure: f64, value: f64) -> Part {
+        let score = (figure - self.zero) / (self.full - self.zero) * 100.0;
+        Part {
+            rule: self,
+            score: score.clamp(0.0, 100.0).round(),
+            value: (value * 10.0).round() / 10.0,
+        }
+    }
 }
 
-/// The parts of a client.
-pub fn parts(i: &Inputs) -> Parts {
+/// The parts of a client that have their figure, in [`RULES`]' order.
+pub fn parts(i: &Inputs) -> Vec<Part> {
     let signal = f64::from(i.signal);
     let busy = i.sent >= FRAMES_MIN;
     let retries = busy.then(|| i.retries as f64 * 100.0 / (i.sent + i.retries) as f64);
+    let contention = i.contention.map(|c| c * 100.0);
     let best = i.caps.and_then(|c| best_rate_kbps(c, i.radio_width_mhz));
     let share = best
         .filter(|&b| busy && b > 0 && i.tx_rate_kbps > 0)
         .map(|b| f64::from(i.tx_rate_kbps) * 100.0 / f64::from(b));
-    let roaming = 100.0 - i.sticky * 100.0 - PER_FAILURE * f64::from(i.failed_roams);
-    let part = |score: f64, value: f64| Part {
-        score: score.round(),
-        value: (value * 10.0).round() / 10.0,
-    };
-    Parts([
-        Some(part(scale(signal, -80.0, -60.0), signal)),
-        retries.map(|r| part(scale(r, 40.0, 0.0), r)),
-        i.contention
-            .map(|c| part(scale(c * 100.0, 70.0, 20.0), c * 100.0)),
-        share.map(|s| part(scale(s, 0.0, 75.0), s)),
-        Some(part(roaming.clamp(0.0, 100.0), i.sticky * 100.0)),
-    ])
+    let sticky = i.sticky * 100.0;
+    let failed = PER_FAILURE * f64::from(i.failed_roams);
+    let parts = [
+        Some(SIGNAL.part(signal, signal)),
+        retries.map(|r| RETRIES.part(r, r)),
+        contention.map(|c| CONTENTION.part(c, c)),
+        share.map(|s| RATE.part(s, s)),
+        Some(ROAMING.part(sticky + failed, sticky)),
+    ];
+    parts.into_iter().flatten().collect()
 }
 
 /// The score of `parts`: their weighted mean, at most [`ABOVE_WORST`] above
 /// the worst of them; `None` without any.
-pub fn score(parts: &Parts) -> Option<u8> {
-    let present = || {
-        parts
-            .0
-            .iter()
-            .zip(WEIGHTS)
-            .filter_map(|(p, w)| Some((p.as_ref()?.score, w)))
-    };
-    let weight: f64 = present().map(|(_, w)| w).sum();
-    let worst = present().map(|(s, _)| s).reduce(f64::min)?;
-    let mean = present().map(|(s, w)| s * w).sum::<f64>() / weight;
+pub fn score(parts: &[Part]) -> Option<u8> {
+    let worst = parts.iter().map(|p| p.score).reduce(f64::min)?;
+    let weight: f64 = parts.iter().map(|p| p.rule.weight).sum();
+    let mean = parts.iter().map(|p| p.score * p.rule.weight).sum::<f64>() / weight;
     Some(mean.min(worst + ABOVE_WORST).round() as u8)
 }
 
@@ -166,13 +197,16 @@ fn modulation(mcs: u8) -> Option<(u32, u32, u32)> {
     TABLE.get(usize::from(mcs)).copied()
 }
 
+/// The best rate of a client without HT: OFDM's (802.11a and g).
+const LEGACY_KBPS: u32 = 54_000;
+
 /// The best rate, kbit/s, a client of `caps` gets on a radio of
 /// `radio_width_mhz`: its mode, streams and highest MCS on the narrower of
-/// its and the radio's widths, with the short guard interval; 54 Mbit/s for
-/// a legacy client; none for a width or MCS no table holds.
+/// its and the radio's widths, with the short guard interval; none for a width
+/// or MCS no table holds.
 pub fn best_rate_kbps(caps: StationCaps, radio_width_mhz: u16) -> Option<u32> {
     if caps.mode == RateMode::Legacy {
-        return Some(54_000);
+        return Some(LEGACY_KBPS);
     }
     let width = caps.width_mhz.min(radio_width_mhz);
     let (sd, ns) = ofdm(caps.mode, width)?;
@@ -185,17 +219,18 @@ pub fn best_rate_kbps(caps: StationCaps, radio_width_mhz: u16) -> Option<u32> {
 /// its roaming part's figure (its sticky share) does not say.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Experience {
-    pub parts: Parts,
+    pub parts: Vec<Part>,
     pub score: Option<u8>,
     pub failed_roams: u32,
 }
 
-/// An AP's: the mean of its clients' scores, each part's mean, its clients
-/// counted, and its three weakest (MAC and score, lowest first).
+/// An AP's: the mean of its clients' scores, the mean of each part any has
+/// (by name), its clients counted, and its weakest (MAC and score, lowest
+/// first).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ApExperience {
     pub score: Option<u8>,
-    pub parts: [Option<f64>; 5],
+    pub parts: Vec<(&'static str, f64)>,
     pub clients: usize,
     pub weakest: Vec<([u8; 6], u8)>,
 }
@@ -207,7 +242,7 @@ pub struct Site {
     pub aps: BTreeMap<String, ApExperience>,
 }
 
-/// The weakest clients an AP names.
+/// The weakest clients an AP names: a line of its card.
 const WEAKEST: usize = 3;
 
 /// The experience of every associated client and of each AP with clients,
@@ -241,9 +276,10 @@ pub fn site(state: &State, now_ms: u64) -> Site {
             .filter_map(|(_, e)| e.score)
             .map(f64::from)
             .collect();
-        let part = |i: usize| {
-            let v = list.iter().filter_map(|(_, e)| Some(e.parts.0[i]?.score));
-            mean(v.collect()).map(|m| m.round())
+        let part = |rule: &'static Rule| {
+            let of = list.iter().flat_map(|(_, e)| &e.parts);
+            let of = of.filter(|p| p.rule.name == rule.name);
+            Some((rule.name, mean(of.map(|p| p.score).collect())?.round()))
         };
         let mut weakest: Vec<([u8; 6], u8)> = list
             .iter()
@@ -253,7 +289,7 @@ pub fn site(state: &State, now_ms: u64) -> Site {
         weakest.truncate(WEAKEST);
         let a = ApExperience {
             score: mean(scores).map(|m| m.round() as u8),
-            parts: [0, 1, 2, 3, 4].map(part),
+            parts: RULES.into_iter().filter_map(part).collect(),
             clients: list.len(),
             weakest,
         };
@@ -315,11 +351,8 @@ pub fn json(e: &Experience) -> Value {
 
 /// An AP's experience as the UI and the API show it.
 pub fn ap_json(a: &ApExperience) -> Value {
-    let parts: Map<String, Value> = PARTS
-        .iter()
-        .zip(a.parts)
-        .filter_map(|(name, p)| Some(((*name).into(), p?.into())))
-        .collect();
+    let parts = a.parts.iter().map(|(n, p)| ((*n).into(), (*p).into()));
+    let parts: Map<String, Value> = parts.collect();
     let weakest: Vec<Value> = a
         .weakest
         .iter()
@@ -328,19 +361,12 @@ pub fn ap_json(a: &ApExperience) -> Value {
     json!({ "score": a.score, "parts": parts, "clients": a.clients, "weakest": weakest })
 }
 
-fn parts_json(parts: &Parts) -> Value {
-    let o: Map<String, Value> = PARTS
-        .iter()
-        .zip(&parts.0)
-        .filter_map(|(name, p)| {
-            let p = p.as_ref()?;
-            Some((
-                (*name).into(),
-                json!({ "score": p.score, "value": p.value }),
-            ))
-        })
-        .collect();
-    Value::Object(o)
+fn parts_json(parts: &[Part]) -> Value {
+    let part = |p: &Part| {
+        let v = json!({ "score": p.score, "value": p.value });
+        (p.rule.name.to_owned(), v)
+    };
+    Value::Object(parts.iter().map(part).collect())
 }
 
 #[cfg(test)]
@@ -357,13 +383,17 @@ mod tests {
     }
 
     /// Each part's score, `None` for one left out.
-    fn scores(p: &Parts) -> [Option<f64>; 5] {
-        p.0.map(|p| p.map(|p| p.score))
+    fn scores(parts: &[Part]) -> [Option<f64>; 5] {
+        RULES.map(|r| Some(part(parts, r.name)?.score))
+    }
+
+    fn part(parts: &[Part], name: &str) -> Option<Part> {
+        parts.iter().find(|p| p.rule.name == name).copied()
     }
 
     /// The rate tables give the rates the APs report at the top MCS:
     /// HT MCS 7 of one stream at 20 MHz, VHT MCS 9 of two at 80 MHz, HE MCS
-    /// 9 of two at 160 MHz (as the phone of the recorded cases was sent at),
+    /// 9 of two at 160 MHz,
     /// and HE MCS 11 of two at 160 MHz.
     #[test]
     fn the_best_rate_is_the_standards_rate_at_the_narrower_width() {
@@ -391,7 +421,7 @@ mod tests {
             sticky: 0.0,
             failed_roams: 0,
         };
-        assert_eq!(parts(&odd).0[3], None);
+        assert_eq!(part(&parts(&odd), "rate"), None);
     }
 
     #[test]
@@ -429,15 +459,15 @@ mod tests {
             scores(&half),
             [Some(50.0), Some(50.0), Some(50.0), Some(50.0), Some(100.0)]
         );
-        assert_eq!(half.0[1].unwrap().value, 20.0);
-        assert_eq!(half.0[2].unwrap().value, 45.0);
+        assert_eq!(part(&half, "retries").unwrap().value, 20.0);
+        assert_eq!(part(&half, "contention").unwrap().value, 45.0);
         // The roaming part: 15 minutes sticky and a failed roam.
         let mut i = at(-60, 0, 0.2, best);
         i.sticky = 0.25;
         i.failed_roams = 1;
-        assert_eq!(parts(&i).0[4].unwrap().score, 50.0);
+        assert_eq!(part(&parts(&i), "roaming").unwrap().score, 50.0);
         i.failed_roams = 5;
-        assert_eq!(parts(&i).0[4].unwrap().score, 0.0);
+        assert_eq!(part(&parts(&i), "roaming").unwrap().score, 0.0);
     }
 
     /// An idle client (fewer than 20 frames sent it) has no retries or rate
@@ -465,33 +495,30 @@ mod tests {
             ..idle
         };
         assert_eq!(scores(&parts(&unknown))[3], None);
-        assert_eq!(score(&Parts::default()), None);
+        assert_eq!(score(&[]), None);
     }
 
     /// One bad part is not hidden by good ones: the score is at most 40
     /// above the worst.
     #[test]
     fn the_score_is_never_far_above_its_worst_part() {
-        let part = |score| Some(Part { score, value: 0.0 });
-        let good_but_one = Parts([
-            part(0.0),
-            part(100.0),
-            part(100.0),
-            part(100.0),
-            part(100.0),
-        ]);
-        assert_eq!(score(&good_but_one), Some(40));
-        let even = Parts([part(60.0), part(80.0), part(100.0), part(80.0), part(100.0)]);
+        let scored = |scores: [f64; 5]| {
+            let parts = RULES.into_iter().zip(scores);
+            let part = |(rule, score)| Part {
+                rule,
+                score,
+                value: 0.0,
+            };
+            score(&parts.map(part).collect::<Vec<_>>())
+        };
+        assert_eq!(scored([0.0, 100.0, 100.0, 100.0, 100.0]), Some(40));
         // (60·30 + 80·20 + 100·15 + 80·20 + 100·15) / 100 = 80.
-        assert_eq!(score(&even), Some(80));
+        assert_eq!(scored([60.0, 80.0, 100.0, 80.0, 100.0]), Some(80));
     }
 
-    /// Clients as the controller saw them on 2026-11-23 (10 minutes of its
-    /// live state, 40 readings of 17 clients; the median of each figure),
-    /// each pinned to its parts and score; and the speakers' complaint:
-    /// one stuck far for 50 minutes of the hour, with a failed roam.
+    /// What the parts and the score make of the clients a home has.
     #[test]
-    fn recorded_clients_score_as_pinned() {
+    fn everyday_clients_are_told_apart() {
         struct Case {
             what: &'static str,
             inputs: Inputs,
