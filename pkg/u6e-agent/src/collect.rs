@@ -22,7 +22,9 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use u6e_proto::msg::{Bss, Flows, Radio, Snapshot, Station, StationAuth, StationCaps, Temp};
+use u6e_proto::msg::{
+    Band, Bss, Flows, PowerLimit, Radio, Snapshot, Station, StationAuth, StationCaps, Temp,
+};
 use u6e_proto::netdev::bridge_vlan;
 use u6e_proto::{capture, mac};
 
@@ -255,6 +257,33 @@ impl Regs {
         }
         self.0.get(&wiphy).map(|(_, r)| r)
     }
+
+    /// Fills in the most each of `radios` sends, by the channel of its
+    /// interface (`iface`) and the power `asked` of it; the limits of all its
+    /// channels.
+    fn limits<'a>(
+        &mut self,
+        radios: &mut [Radio],
+        iface: impl Fn(&str) -> Option<&'a Iface>,
+        asked: &[(Band, i8)],
+        mut read: impl FnMut(u32, Band) -> io::Result<Reg>,
+        failed: &mut Option<io::Error>,
+    ) -> Vec<PowerLimit> {
+        let mut all = Vec::new();
+        for r in radios {
+            let Some(i) = iface(&r.phy) else { continue };
+            let read = || read(i.wiphy, r.band);
+            let Some((caps, rules)) = self.get(i.wiphy, Instant::now(), read, failed) else {
+                continue;
+            };
+            all.extend(regdomain::power_limits(r.band, caps, rules));
+            let asked = asked.iter().find(|(b, _)| *b == r.band).map(|(_, d)| *d);
+            let sends = i8::try_from((r.txpower_mbm + 50).div_euclid(100)).unwrap_or(0);
+            let limit = regdomain::limit_at(caps, rules, i.freq_mhz);
+            r.max_txpower_dbm = limit.map_or(0, |l| regdomain::held_to(l, asked, sends));
+        }
+        all
+    }
 }
 
 /// Collects the state; whatever cannot be read yet reads as empty, so the
@@ -453,27 +482,15 @@ impl Collector {
             authentications(&mut self.auth, &stations, &mut self.ask_from, channel, ask);
         vlans(&self.auth, &mut stations);
         let asked = wificonf::read_asked(&self.paths.wifi);
-        let mut power_limits = Vec::new();
-        for r in &mut radios {
-            let (Some(iface), Some(nl)) = (on_channel(&r.phy, &bsss, ifaces), &mut nl) else {
-                continue;
-            };
-            let read = || {
-                let caps = nl80211::parse_band(nl.dump_wiphy(iface.wiphy)?, r.band);
-                Ok((caps, nl80211::parse_reg(nl.get_reg(iface.wiphy)?)))
-            };
-            let regs = self
-                .regs
-                .get(iface.wiphy, Instant::now(), read, &mut failed);
-            let Some((caps, rules)) = regs else {
-                continue;
-            };
-            power_limits.extend(regdomain::power_limits(r.band, caps, rules));
-            let limit = regdomain::limit_at(caps, rules, iface.freq_mhz);
-            let asked = asked.iter().find(|(b, _)| *b == r.band).map(|(_, d)| *d);
-            let sends = i8::try_from((r.txpower_mbm + 50).div_euclid(100)).unwrap_or(0);
-            r.max_txpower_dbm = limit.map_or(0, |l| regdomain::held_to(l, asked, sends));
-        }
+        let iface = |phy: &str| on_channel(phy, &bsss, ifaces);
+        let read = |wiphy, band| {
+            let nl = nl.as_mut().ok_or(io::ErrorKind::NotFound)?;
+            let caps = nl80211::parse_band(nl.dump_wiphy(wiphy)?, band);
+            Ok((caps, nl80211::parse_reg(nl.get_reg(wiphy)?)))
+        };
+        let power_limits = self
+            .regs
+            .limits(&mut radios, iface, &asked, read, &mut failed);
         match failed {
             Some(e) => self.nl_failed(&e),
             None if self.nl.inner.is_some() => self.nl.ok(),
@@ -858,7 +875,7 @@ mod tests {
     use std::os::unix::net::UnixDatagram;
 
     use crate::hostapd::tests::fake;
-    use u6e_proto::msg::{Band, RateMode};
+    use u6e_proto::msg::RateMode;
     use u6e_proto::testing::TestDir;
 
     const INTERFACES: &[u8] = include_bytes!("../tests/fixtures/interfaces.bin");
@@ -1419,6 +1436,39 @@ mod tests {
         assert_eq!(get(615, false), (Some(2), 3));
         assert_eq!(get(630, true), (Some(4), 4));
         assert!(failed.is_some());
+    }
+
+    /// Each radio's limit is its own channel's, and one that sends less than
+    /// it was asked is held there by itself; a radio whose rules cannot be
+    /// read has none.
+    #[test]
+    fn a_radios_limit_is_that_of_the_channel_it_is_on() {
+        let ifaces = nl80211::parse_interfaces(INTERFACES);
+        let on = |phy: &str| {
+            let name = phy.replace("radio", "wlan");
+            ifaces.iter().find(|i| i.name == name)
+        };
+        let read = |_, band| match band {
+            Band::B5 => {
+                let r = regdomain::tests::radio5();
+                Ok((r.caps, r.rules))
+            }
+            _ => Err(io::Error::other("broken")),
+        };
+        let limits = |sends, asked| {
+            let mut radios = [radio("radio5"), radio("radio6")];
+            radios[0].txpower_mbm = sends;
+            radios[1].band = Band::B6;
+            let (mut regs, mut failed) = (Regs::default(), None);
+            let all = regs.limits(&mut radios, on, &[(Band::B5, asked)], read, &mut failed);
+            assert!(failed.is_some() && all.iter().all(|l| l.band == Band::B5));
+            assert_eq!((all[0].first, all[0].dbm), (36, 23));
+            assert_eq!(radios[1].max_txpower_dbm, 0);
+            radios[0].max_txpower_dbm
+        };
+        // wlan5 is on 149, at 30 dBm.
+        assert_eq!(limits(2300, 23), 30);
+        assert_eq!(limits(1950, 26), 20);
     }
 
     #[test]

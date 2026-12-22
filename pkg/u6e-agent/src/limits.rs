@@ -564,6 +564,8 @@ mod tests {
     use u6e_proto::msg::Bss;
     use u6e_proto::testing::TestDir;
 
+    /// How long a test waits for what should come.
+    const SOON: Duration = Duration::from_secs(5);
     const C1: [u8; 6] = [2, 0, 0, 0, 0, 1];
     const C2: [u8; 6] = [2, 0, 0, 0, 0, 2];
 
@@ -770,7 +772,7 @@ mod tests {
             r.ok && r.detail == "1 enforced, 0 waiting, 0 refused",
             "{r:?}"
         );
-        assert!(matches!(rx.recv().unwrap(), Request::Sync(_)));
+        assert!(matches!(rx.recv_timeout(SOON).unwrap(), Request::Sync(_)));
         let Some(AgentMsg::Limits(s)) = l.update() else {
             panic!()
         };
@@ -778,7 +780,7 @@ mod tests {
         assert!(l.update().is_none(), "sent once");
         // The same AP: nothing to sync, the counters read.
         l.tick(&snap());
-        assert_eq!(rx.recv().unwrap(), Request::Counters);
+        assert_eq!(rx.recv_timeout(SOON).unwrap(), Request::Counters);
         l.tick(&snap());
         assert!(rx.try_recv().is_err(), "once a minute");
         // wlan5 made again: a new index, a sync.
@@ -786,7 +788,7 @@ mod tests {
         devs[0].1 = 40;
         sysfs(&t, &devs);
         l.tick(&snap());
-        let Ok(Request::Sync(spec)) = rx.recv() else {
+        let Ok(Request::Sync(spec)) = rx.recv_timeout(SOON) else {
             panic!()
         };
         assert_eq!(spec.ssids[0].vaps[0], nd("wlan5", 40));
@@ -794,7 +796,7 @@ mod tests {
         let mut roamed = snap();
         roamed.stations[0].bss = 2;
         l.tick(&roamed);
-        let Ok(Request::Sync(spec)) = rx.recv() else {
+        let Ok(Request::Sync(spec)) = rx.recv_timeout(SOON) else {
             panic!()
         };
         assert_eq!(spec.ssids[spec.clients[0].ssid].ssid, "guest");
@@ -816,12 +818,12 @@ mod tests {
             vec![limit(LimitTarget::Client(C1), Some(1_000), Some(500))],
             Some(&snap()),
         );
-        assert!(matches!(rx.recv().unwrap(), Request::Sync(_)));
+        assert!(matches!(rx.recv_timeout(SOON).unwrap(), Request::Sync(_)));
         // The controller goes; the client roams to the guest SSID's BSS.
         let mut roamed = snap();
         roamed.stations[0].bss = 2;
         l.tick_away(&roamed);
-        let Ok(Request::SyncAway(spec)) = rx.recv() else {
+        let Ok(Request::SyncAway(spec)) = rx.recv_timeout(SOON) else {
             panic!()
         };
         assert_eq!(spec.ssids[spec.clients[0].ssid].ssid, "guest");
@@ -830,9 +832,9 @@ mod tests {
         // The next session syncs it again, the uplink's tree with it.
         l.session();
         l.tick(&roamed);
-        assert!(matches!(rx.recv().unwrap(), Request::Sync(_)));
+        assert!(matches!(rx.recv_timeout(SOON).unwrap(), Request::Sync(_)));
         l.tick(&roamed);
-        assert_eq!(rx.recv().unwrap(), Request::Counters);
+        assert_eq!(rx.recv_timeout(SOON).unwrap(), Request::Counters);
     }
 
     #[test]
@@ -848,7 +850,7 @@ mod tests {
             Some(&snap()),
         );
         assert!(!r.ok && r.detail.contains("busy"), "{r:?}");
-        assert!(rx.recv().is_ok());
+        assert!(rx.recv_timeout(SOON).is_ok());
         for _ in 0..3 {
             l.tick(&snap());
             l.tick_away(&snap());
@@ -861,7 +863,7 @@ mod tests {
         let mut roamed = snap();
         roamed.stations[0].bss = 2;
         l.tick(&roamed);
-        assert!(rx.recv().is_ok());
+        assert!(rx.recv_timeout(SOON).is_ok());
     }
 
     #[test]
@@ -881,7 +883,7 @@ mod tests {
         fs::write(sock.with_file_name(STATE), "").unwrap();
         let mut again = Limits::new(sock, sysfs(&t, &DEVS));
         again.command(2, Vec::new(), Some(&snap()));
-        assert!(matches!(rx.recv().unwrap(), Request::Sync(s) if s.clients.is_empty()));
+        assert!(matches!(rx.recv_timeout(SOON).unwrap(), Request::Sync(s) if s.clients.is_empty()));
     }
 
     #[test]
@@ -924,7 +926,7 @@ mod tests {
         l.confirm(Ok(120));
         assert!(l.pending.is_some());
         l.confirm(Ok(0));
-        assert_eq!(ends.recv(), Ok(true));
+        assert_eq!(ends.recv_timeout(SOON), Ok(true));
         assert!(l.pending.is_none() && l.deadline().is_none());
         assert_eq!(l.states[0].status, LimitStatus::Enforced);
     }
@@ -941,12 +943,12 @@ mod tests {
         let mut set = upload(1_000);
         set.push(limit(LimitTarget::Client(C2), Some(500), None));
         l.command(1, set.clone(), Some(&both));
-        assert!(matches!(rx.recv(), Ok(Request::Sync(_))));
+        assert!(matches!(rx.recv_timeout(SOON), Ok(Request::Sync(_))));
         l.pending.as_mut().unwrap().since -= ACKED_WITHIN;
         l.wrote();
         l.confirm(Ok(77));
-        assert_eq!(ends.recv(), Ok(false));
-        assert!(matches!(rx.recv(), Ok(Request::SyncAway(_))));
+        assert_eq!(ends.recv_timeout(SOON), Ok(false));
+        assert!(matches!(rx.recv_timeout(SOON), Ok(Request::SyncAway(_))));
         assert!(l.pending.is_none());
         let status: Vec<_> = l.states.iter().map(|s| s.status).collect();
         assert_eq!(status, [LimitStatus::Refused, LimitStatus::Enforced]);
@@ -960,7 +962,10 @@ mod tests {
         l.tick(&both);
         assert!(rx.try_recv().is_err());
         l.command(3, upload(900), Some(&both));
-        assert!(matches!(rx.recv(), Ok(Request::Sync(_))), "a new set is");
+        assert!(
+            matches!(rx.recv_timeout(SOON), Ok(Request::Sync(_))),
+            "a new set is"
+        );
     }
 
     /// A helper that does not say it kept the tree may have undone it.
@@ -972,9 +977,9 @@ mod tests {
         l.command(1, upload(1_000), Some(&snap()));
         l.wrote();
         l.confirm(Ok(0));
-        assert_eq!(ends.recv(), Ok(true));
-        assert!(matches!(rx.recv(), Ok(Request::Sync(_))));
-        assert!(matches!(rx.recv(), Ok(Request::SyncAway(_))));
+        assert_eq!(ends.recv_timeout(SOON), Ok(true));
+        assert!(matches!(rx.recv_timeout(SOON), Ok(Request::Sync(_))));
+        assert!(matches!(rx.recv_timeout(SOON), Ok(Request::SyncAway(_))));
         assert_eq!(l.states[0].status, LimitStatus::Refused);
         assert!(l.states[0].detail.contains("no confirmation"));
     }
@@ -987,7 +992,7 @@ mod tests {
         let (sock, rx, ends) = building(&t, false);
         let mut l = Limits::new(sock, sysfs(&t, &DEVS));
         l.command(1, upload(1_000), Some(&snap()));
-        assert!(rx.recv().is_ok());
+        assert!(rx.recv_timeout(SOON).is_ok());
         let start = Instant::now();
         let r = l.command(2, upload(900), Some(&snap()));
         assert_eq!(r.detail, "0 enforced, 1 waiting, 0 refused");
@@ -995,9 +1000,9 @@ mod tests {
         assert!(rx.try_recv().is_err() && start.elapsed() < WAIT / 2);
         l.wrote();
         l.confirm(Ok(0));
-        assert_eq!(ends.recv(), Ok(true));
+        assert_eq!(ends.recv_timeout(SOON), Ok(true));
         l.tick(&snap());
-        let Ok(Request::Sync(spec)) = rx.recv() else {
+        let Ok(Request::Sync(spec)) = rx.recv_timeout(SOON) else {
             panic!()
         };
         assert_eq!(spec.clients[0].rate.up_kbit, Some(900));
@@ -1010,20 +1015,20 @@ mod tests {
         let (sock, rx, ends) = building(&t, false);
         let mut l = Limits::new(sock, sysfs(&t, &DEVS));
         l.command(1, upload(1_000), Some(&snap()));
-        assert!(rx.recv().is_ok());
+        assert!(rx.recv_timeout(SOON).is_ok());
         // The session ends before the controller acknowledged anything.
         l.tick_away(&snap());
         assert!(l.pending.is_some(), "it waits its time");
         l.pending.as_mut().unwrap().since -= ACKED_WITHIN;
         l.tick_away(&snap());
-        assert_eq!(ends.recv(), Ok(false));
+        assert_eq!(ends.recv_timeout(SOON), Ok(false));
         assert!(l.pending.is_none());
         assert!(l.states[0].detail.starts_with("undone"));
-        assert!(matches!(rx.recv(), Ok(Request::SyncAway(_))));
+        assert!(matches!(rx.recv_timeout(SOON), Ok(Request::SyncAway(_))));
         let mut roamed = snap();
         roamed.stations[0].bss = 2;
         l.tick_away(&roamed);
-        let Ok(Request::SyncAway(spec)) = rx.recv() else {
+        let Ok(Request::SyncAway(spec)) = rx.recv_timeout(SOON) else {
             panic!()
         };
         assert_eq!(
