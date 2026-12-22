@@ -13,20 +13,18 @@
 //!
 //! Each change is its device's one pending event: a newer change replaces
 //! it, one that undoes it cancels it. [`supervise`] looks every second, and
-//! a sender of its own, woken by it, sends what is pending, one request at
-//! a time over HTTPS (`fetch`, the token read from its file
+//! a sender of its own, woken by each look, sends what is pending, one
+//! request at a time over HTTPS (`fetch`, the token read from its file
 //! at each request and wiped after, the CA bundle at each connection),
-//! backing off from 2 s to a minute while Home Assistant fails, dropping an
-//! event not delivered within [`STALE`] of its change, and stopping at a
-//! 401 or 403 until the token file changes, so a refused token does not get
-//! the controller's address banned. Once an event was dropped, Home
-//! Assistant may hold its device's state wrong: as soon as it may be tried
-//! again (no backoff running), each such device's state now is queued as
-//! its event, so Home Assistant is put right when it is back. Nothing waits
-//! for any of it: Home Assistant away costs the presence events and nothing
-//! else. Each event delivered or dropped is an action `presence` on its
-//! device (its timeline), but for a re-sent state dropped again, which only
-//! the count says.
+//! backing off from [`BACKOFF_MIN`] to [`BACKOFF_MAX`] while Home Assistant
+//! fails, dropping an event not delivered within [`STALE`] of its change, and
+//! stopping at a 401 or 403 until the token file changes, so a refused token
+//! does not get the controller's address banned. Once an event was dropped,
+//! Home Assistant may hold its device's state wrong: the device's state as it
+//! is when it is sent waits as its event, however long, so Home Assistant is
+//! put right when it is back. Nothing waits for any of it: Home Assistant
+//! away costs the presence events and nothing else. Each event delivered or
+//! dropped is an action `presence` on its device (its timeline).
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -35,7 +33,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 use tokio::sync::Notify;
-use tokio::time::{interval, timeout};
+use tokio::time::interval;
 use u6e_proto::mac;
 
 use crate::fetch::{self, Server};
@@ -48,16 +46,20 @@ use crate::view;
 
 /// The event Home Assistant is sent.
 pub const EVENT: &str = "wifi_presence";
-/// An event not delivered this long after its change is dropped.
+/// An event not delivered this long after its change is dropped: an
+/// automation run later than that greets someone long since home.
 pub const STALE: Duration = Duration::from_secs(300);
-/// The longest one request may take.
+/// The longest one request may take: Home Assistant answers at once, and
+/// the next device's event waits behind it.
 const REQUEST_WAIT: Duration = Duration::from_secs(10);
 /// The largest answer read: a line that says the event was fired.
 const ANSWER_MAX: usize = 64 << 10;
-/// The waits after a failed request.
+/// The waits after a failed request: a restart of Home Assistant takes a
+/// minute or two, and within a minute of its end the events go.
 const BACKOFF_MIN: Duration = Duration::from_secs(2);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
-/// The most devices listed.
+/// The most devices listed: the phones of a household or a small office, each
+/// looked up every second.
 pub const DEVICES_MAX: usize = 64;
 
 /// `[presence]`, checked.
@@ -85,14 +87,15 @@ pub struct Told {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pending {
     pub home: bool,
-    /// When the change came.
+    /// When the change came, to show, and to tell its age by.
     pub at: SystemTime,
+    since: Instant,
     pub body: Value,
     /// Why the last try failed.
     pub why: Option<String>,
     /// It re-sends the state Home Assistant lost track of with a dropped
-    /// event, rather than a change.
-    pub resync: bool,
+    /// event, rather than a change: it never goes stale.
+    resync: bool,
     /// Told apart from a later one that replaced it.
     generation: u64,
 }
@@ -124,7 +127,8 @@ pub struct Presence {
     leave_after_ms: u64,
     /// The first look announces nothing.
     looked: bool,
-    next_generation: u64,
+    /// The newest event's.
+    generation: u64,
     /// Events by result, for the metrics.
     pub delivered: u64,
     pub dropped: u64,
@@ -133,6 +137,23 @@ pub struct Presence {
     pub refused: Option<[u8; 32]>,
     backoff: Duration,
     next_try: Option<Instant>,
+}
+
+impl Device {
+    /// Has the device's becoming `home` wait to be sent, under the next
+    /// `generation`.
+    fn queue(&mut self, home: bool, resync: bool, generation: &mut u64) {
+        *generation += 1;
+        self.pending = Some(Pending {
+            home,
+            at: SystemTime::now(),
+            since: Instant::now(),
+            body: event(self, home),
+            why: None,
+            resync,
+            generation: *generation,
+        });
+    }
 }
 
 impl Presence {
@@ -153,7 +174,7 @@ impl Presence {
             devices: devices.collect(),
             leave_after_ms: settings.leave_after.as_millis() as u64,
             looked: false,
-            next_generation: 0,
+            generation: 0,
             delivered: 0,
             dropped: 0,
             last_delivery: None,
@@ -220,34 +241,20 @@ impl Presence {
                 d.pending = None;
                 continue;
             }
-            self.next_generation += 1;
-            d.pending = Some(Pending {
-                home,
-                at: SystemTime::now(),
-                body: event(d, home),
-                why: None,
-                resync: false,
-                generation: self.next_generation,
-            });
+            d.queue(home, false, &mut self.generation);
         }
         changed
     }
 
     /// The pending events to try now, each by its device and generation,
-    /// and the events dropped as stale (a re-sent state dropped again left
-    /// out: only the count says so). With no backoff running, each device
+    /// and the events dropped as stale. With no backoff running, each device
     /// whose state Home Assistant lost track of is queued again first.
     fn due(&mut self, now: Instant) -> (Vec<Try>, Vec<Device>) {
         let mut dropped = Vec::new();
         for d in &mut self.devices {
-            let stale = d
-                .pending
-                .as_ref()
-                .filter(|p| p.at.elapsed().unwrap_or_default() > STALE);
-            if let Some(p) = stale {
-                if !p.resync {
-                    dropped.push(d.clone());
-                }
+            let stale = |p: &Pending| !p.resync && now.duration_since(p.since) > STALE;
+            if d.pending.as_ref().is_some_and(stale) {
+                dropped.push(d.clone());
                 d.pending = None;
                 // What Home Assistant holds is not known now.
                 d.told = None;
@@ -259,80 +266,76 @@ impl Presence {
         }
         for d in &mut self.devices {
             let lost = d.told.is_none() && d.pending.is_none();
-            let Some(home) = d.home.filter(|_| lost) else {
-                continue;
-            };
-            self.next_generation += 1;
-            d.pending = Some(Pending {
-                home,
-                at: SystemTime::now(),
-                body: event(d, home),
-                why: None,
-                resync: true,
-                generation: self.next_generation,
-            });
+            if let Some(home) = d.home.filter(|_| lost) {
+                d.queue(home, true, &mut self.generation);
+            }
         }
         let tries = self.devices.iter().filter_map(|d| {
             let p = d.pending.as_ref()?;
+            let body = if p.resync {
+                event(d, p.home).to_string()
+            } else {
+                p.body.to_string()
+            };
             Some(Try {
                 mac: d.mac,
                 generation: p.generation,
                 home: p.home,
-                body: p.body.to_string(),
+                body,
             })
         });
         (tries.collect(), dropped)
     }
 
-    /// Takes what came of a try.
-    fn tried(&mut self, t: &Try, outcome: &Outcome, now: Instant) -> Option<Device> {
-        match outcome {
-            Outcome::Delivered => {
-                self.backoff = BACKOFF_MIN;
-                self.next_try = None;
-            }
-            Outcome::Failed(_) | Outcome::Refused(_) => {
-                self.next_try = Some(now + self.backoff);
-                self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
-            }
-        }
+    /// Home Assistant took `t`: its device as it was told.
+    fn took(&mut self, t: &Try) -> Option<Device> {
+        self.backoff = BACKOFF_MIN;
+        self.next_try = None;
+        self.refused = None;
+        self.delivered += 1;
+        let at = SystemTime::now();
+        self.last_delivery = Some(at);
         let d = self.devices.iter_mut().find(|d| d.mac == t.mac)?;
-        let ours = |p: &Pending| p.generation == t.generation;
-        match outcome {
-            Outcome::Delivered => {
-                // What Home Assistant holds now, whatever came meanwhile.
-                d.told = Some(Told {
-                    home: t.home,
-                    at: SystemTime::now(),
-                });
-                self.delivered += 1;
-                self.last_delivery = Some(SystemTime::now());
-                let told = d.clone();
-                if d.pending
-                    .as_ref()
-                    .is_some_and(|p| ours(p) || p.home == t.home)
-                {
-                    d.pending = None;
-                }
-                // Undone while it was on its way: the state now goes too.
-                if let Some(home) = d.home.filter(|h| *h != t.home && d.pending.is_none()) {
-                    self.next_generation += 1;
-                    d.pending = Some(Pending {
-                        home,
-                        at: SystemTime::now(),
-                        body: event(d, home),
-                        why: None,
-                        resync: false,
-                        generation: self.next_generation,
-                    });
-                }
-                Some(told)
-            }
-            Outcome::Failed(why) | Outcome::Refused(why) => {
-                if let Some(p) = d.pending.as_mut().filter(|p| ours(p)) {
-                    p.why = Some(why.clone());
-                }
-                None
+        // What Home Assistant holds now, whatever came meanwhile.
+        d.told = Some(Told { home: t.home, at });
+        let told = d.clone();
+        let done = |p: &Pending| p.generation == t.generation || p.home == t.home;
+        if d.pending.as_ref().is_some_and(done) {
+            d.pending = None;
+        }
+        // Undone while it was on its way: the state now goes too.
+        if let Some(home) = d.home.filter(|h| *h != t.home && d.pending.is_none()) {
+            d.queue(home, false, &mut self.generation);
+        }
+        Some(told)
+    }
+
+    /// The `tries` cannot go for `why`: they wait one step of the backoff.
+    /// An outage is logged once, at its start.
+    fn failed(&mut self, tries: &[Try], why: &str, now: Instant) {
+        if self.next_try.is_none() {
+            eprintln!("u6e-controller: presence: {why}; trying again");
+        }
+        self.next_try = Some(now + self.backoff);
+        self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
+        self.wait_for(tries, why);
+    }
+
+    /// Home Assistant refused the token of hash `token`: nothing goes until
+    /// it changes.
+    fn refuse(&mut self, tries: &[Try], why: &str, token: [u8; 32]) {
+        eprintln!("u6e-controller: presence: {why}; no event goes until the token changes");
+        self.backoff = BACKOFF_MIN;
+        self.next_try = None;
+        self.refused = Some(token);
+        self.wait_for(tries, why);
+    }
+
+    /// Notes why the `tries` still wait.
+    fn wait_for(&mut self, tries: &[Try], why: &str) {
+        for p in self.devices.iter_mut().filter_map(|d| d.pending.as_mut()) {
+            if tries.iter().any(|t| t.generation == p.generation) {
+                p.why = Some(why.to_owned());
             }
         }
     }
@@ -427,9 +430,12 @@ fn record(state: &mut crate::state::State, d: &Device, ok: bool) {
     });
 }
 
+/// What the tasks below find in the state, as only `[presence]` starts them.
+const SET: &str = "the presence is set where its tasks are started";
+
 /// Looks at the devices every second, for the life of the process, and
-/// starts the sender, which it wakes when there may be something to send:
-/// the tracker never waits for Home Assistant.
+/// starts the sender, which each look wakes: the tracker never waits for Home
+/// Assistant.
 pub async fn supervise(state: Shared, settings: Settings) {
     let wake = Arc::new(Notify::new());
     tokio::spawn(send(state.clone(), settings, Arc::clone(&wake)));
@@ -438,7 +444,7 @@ pub async fn supervise(state: Shared, settings: Settings) {
         every.tick().await;
         let mut s = state.write();
         let s = &mut *s;
-        let Some(p) = s.presence.as_mut() else { return };
+        let p = s.presence.as_mut().expect(SET);
         if p.tick(now_ms(), &s.sessions) {
             s.notify(Change::Presence);
         }
@@ -446,78 +452,60 @@ pub async fn supervise(state: Shared, settings: Settings) {
     }
 }
 
-/// Sends the events due whenever woken, and at least every second (a
-/// backoff ends, an event goes stale), for the life of the process.
+/// Sends the events due whenever woken, for the life of the process.
 async fn send(state: Shared, settings: Settings, wake: Arc<Notify>) {
     loop {
-        let _ = timeout(Duration::from_secs(1), wake.notified()).await;
-        let tries = {
+        wake.notified().await;
+        let (tries, refused) = {
             let mut s = state.write();
-            let s = &mut *s;
-            let Some(p) = s.presence.as_mut() else { return };
+            let p = s.presence.as_mut().expect(SET);
+            let refused = p.refused;
             let (tries, dropped) = p.due(Instant::now());
             for d in &dropped {
-                record(s, d, false);
+                record(&mut s, d, false);
             }
             if !dropped.is_empty() || !tries.is_empty() {
                 s.notify(Change::Presence);
             }
-            tries
+            (tries, refused)
         };
         if tries.is_empty() {
             continue;
         }
-        let (token, hash) = match fetch::read_token(&settings.token) {
-            Ok(t) => t,
-            Err(why) => {
-                fail_all(&state, &tries, &why);
-                continue;
-            }
-        };
-        let refused = state.read().presence.as_ref().and_then(|p| p.refused);
-        if refused == Some(hash) {
+        let token = fetch::read_token(&settings.token);
+        if token.as_ref().is_ok_and(|(_, hash)| refused == Some(*hash)) {
             continue;
         }
-        for t in &tries {
-            let outcome = post(&settings, &token, &t.body).await;
+        for (i, t) in tries.iter().enumerate() {
+            let outcome = match &token {
+                Ok((token, _)) => post(&settings, token, &t.body).await,
+                Err(why) => Outcome::Failed(why.clone()),
+            };
             let mut s = state.write();
-            let s = &mut *s;
-            let Some(p) = s.presence.as_mut() else { return };
-            // Each outage and each refusal is logged once, at its start.
-            match &outcome {
-                Outcome::Refused(why) => {
-                    if p.refused.replace(hash).is_none() {
-                        eprintln!(
-                            "u6e-controller: presence: {why}; no event goes until the token changes"
-                        );
-                    }
+            let p = s.presence.as_mut().expect(SET);
+            let took = match (outcome, &token) {
+                (Outcome::Delivered, _) => p.took(t),
+                (Outcome::Refused(why), Ok((_, hash))) => {
+                    p.refuse(&tries[i..], &why, *hash);
+                    None
                 }
-                Outcome::Failed(why) => {
-                    if p.next_try.is_none() {
-                        eprintln!("u6e-controller: presence: {why}; trying again");
+                (Outcome::Refused(why) | Outcome::Failed(why), token) => {
+                    if token.is_ok() {
+                        // One Home Assistant has not judged yet.
+                        p.refused = None;
                     }
-                    p.refused = None;
+                    p.failed(&tries[i..], &why, Instant::now());
+                    None
                 }
-                Outcome::Delivered => p.refused = None,
-            }
-            let delivered = p.tried(t, &outcome, Instant::now());
-            if let Some(d) = &delivered {
-                record(s, d, true);
+            };
+            if let Some(d) = &took {
+                record(&mut s, d, true);
             }
             s.notify(Change::Presence);
-            if !matches!(outcome, Outcome::Delivered) {
+            if took.is_none() {
                 break;
             }
         }
-    }
-}
-
-/// Marks every try as failed for `why` (no request was made).
-fn fail_all(state: &Shared, tries: &[Try], why: &str) {
-    let mut s = state.write();
-    let Some(p) = s.presence.as_mut() else { return };
-    for t in tries {
-        p.tried(t, &Outcome::Failed(why.to_owned()), Instant::now());
     }
 }
 
@@ -625,7 +613,7 @@ mod tests {
     fn deliver(p: &mut Presence) {
         let (tries, _) = p.due(Instant::now());
         for t in &tries {
-            p.tried(t, &Outcome::Delivered, Instant::now());
+            p.took(t);
         }
     }
 
@@ -724,9 +712,10 @@ mod tests {
         p.tick(T0 + 13 * MIN, &s);
         let now = Instant::now();
         let (tries, _) = p.due(now);
-        p.tried(&tries[0], &Outcome::Failed("down".into()), now);
-        p.devices[0].pending.as_mut().unwrap().at -= STALE + Duration::from_secs(1);
-        let (tries, dropped) = p.due(now);
+        let late = now + STALE;
+        p.failed(&tries, "down", late);
+        assert_eq!(p.due(now + STALE - Duration::from_secs(1)).1.len(), 0);
+        let (tries, dropped) = p.due(late + Duration::from_secs(1));
         assert!(tries.is_empty());
         assert_eq!(dropped.len(), 1);
         assert_eq!((p.dropped, p.devices[0].told), (1, None));
@@ -742,13 +731,12 @@ mod tests {
         p.tick(T0, &s);
         ev(&mut s, "ap1", T0 + MIN, true);
         p.tick(T0 + MIN, &s);
-        let now = Instant::now();
-        let (tries, _) = p.due(now);
+        let (tries, _) = p.due(Instant::now());
         // On its way, the device leaves again, past its leave time.
         ev(&mut s, "ap1", T0 + 2 * MIN, false);
         p.tick(T0 + 8 * MIN, &s);
         assert!(p.devices[0].pending.is_none(), "undone");
-        let told = p.tried(&tries[0], &Outcome::Delivered, now).unwrap();
+        let told = p.took(&tries[0]).unwrap();
         assert_eq!(told.told.map(|t| t.home), Some(true));
         assert_eq!(p.devices[0].told.map(|t| t.home), Some(true));
         let next = p.devices[0].pending.clone().unwrap();
@@ -756,8 +744,8 @@ mod tests {
     }
 
     /// Home Assistant away for longer than an event waits, while the device
-    /// leaves: once it may be tried again, the device's state now goes again,
-    /// however often it is dropped meanwhile, until Home Assistant takes it.
+    /// leaves: once it may be tried again, the device's state now waits as
+    /// long as it takes, and goes as it is when Home Assistant takes it.
     #[test]
     fn home_assistant_is_put_right_once_it_is_back_after_a_drop() {
         let dir = TestDir::new();
@@ -769,36 +757,50 @@ mod tests {
         p.tick(T0 + 6 * MIN, &s);
         let t0 = Instant::now();
         let (tries, _) = p.due(t0);
-        p.tried(&tries[0], &Outcome::Failed("down".into()), t0);
-        let age = |p: &mut Presence| {
-            p.devices[0].pending.as_mut().unwrap().at -= STALE + Duration::from_secs(1);
-        };
-        age(&mut p);
-        let (tries, dropped) = p.due(t0);
-        assert_eq!((tries.len(), dropped.len()), (0, 1));
+        let late = t0 + STALE + Duration::from_secs(1);
+        p.failed(&tries, "down", late);
+        let (tries, dropped) = p.due(late);
+        assert_eq!((tries.len(), dropped.len(), p.dropped), (0, 1, 1));
         // Past the backoff, the state now is queued again: not home.
-        let (tries, _) = p.due(t0 + Duration::from_secs(3));
-        assert_eq!(tries.len(), 1);
-        let pending = p.devices[0].pending.clone().unwrap();
-        assert!(pending.resync && !pending.home);
-        assert_eq!(pending.body["state"], "not_home");
-        // Still away: dropped again, counted, not on the timeline again.
-        p.tried(
-            &tries[0],
-            &Outcome::Failed("down".into()),
-            t0 + Duration::from_secs(3),
-        );
-        age(&mut p);
-        let (tries, dropped) = p.due(t0 + Duration::from_secs(4));
-        assert_eq!((tries.len(), dropped.len(), p.dropped), (0, 0, 2));
-        // Back: it takes the device's state.
-        let (tries, _) = p.due(t0 + Duration::from_secs(60));
-        assert_eq!(tries.len(), 1);
-        p.tried(&tries[0], &Outcome::Delivered, t0 + Duration::from_secs(60));
+        let mut now = late + BACKOFF_MIN;
+        for _ in 0..3 {
+            let (tries, dropped) = p.due(now);
+            let pending = p.devices[0].pending.as_ref().unwrap();
+            assert!(pending.resync && !pending.home);
+            assert!(tries[0].body.contains("not_home"), "{}", tries[0].body);
+            assert_eq!((tries.len(), dropped.len()), (1, 0));
+            p.failed(&tries, "down", now);
+            // However long it waits, it is not dropped, nor counted so.
+            now += 2 * STALE;
+        }
+        assert_eq!(p.dropped, 1);
+        let (tries, _) = p.due(now);
+        p.took(&tries[0]);
         assert_eq!(p.devices[0].told.map(|t| t.home), Some(false));
         assert!(p.devices[0].pending.is_none());
-        let (tries, _) = p.due(t0 + Duration::from_secs(61));
-        assert!(tries.is_empty(), "nothing more to put right");
+        assert!(p.due(now).0.is_empty(), "nothing more to put right");
+    }
+
+    /// Two events that cannot go for one reason are one failure: one step of
+    /// the backoff, the reason on both.
+    #[test]
+    fn a_failure_is_one_step_of_the_backoff_for_all_that_waits() {
+        let dir = TestDir::new();
+        let mut set = settings(dir.path(), 1);
+        set.devices.push(([2, 0, 0, 0, 0, 2], "phone_bob".into()));
+        let mut p = Presence::new(&set);
+        p.tick(T0, &Sessions::default());
+        for d in &mut p.devices {
+            d.queue(true, false, &mut p.generation);
+        }
+        let now = Instant::now();
+        let (tries, _) = p.due(now);
+        p.failed(&tries, "no token", now);
+        let why: Vec<_> = (p.devices.iter())
+            .map(|d| d.pending.as_ref().unwrap().why.as_deref())
+            .collect();
+        assert_eq!(why, [Some("no token"); 2]);
+        assert_eq!(p.next_try, Some(now + BACKOFF_MIN));
     }
 
     #[derive(Debug, Clone)]
