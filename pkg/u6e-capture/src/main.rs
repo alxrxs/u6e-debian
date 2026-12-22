@@ -20,10 +20,8 @@ mod offload;
 mod pcapng;
 mod serve;
 
-use std::ffi::CStr;
-use std::io;
 use std::os::fd::AsRawFd;
-use std::{env, process};
+use std::{env, fs, io, process};
 
 use u6e_proto::{cmd, file, local};
 
@@ -55,7 +53,6 @@ fn serve(paths: Paths) -> io::Result<()> {
     let cfg = serve::Config {
         paths,
         host: host_name(),
-        netdevs: serve::netdevs,
     };
     serve::run(&cfg, conn, stop.as_raw_fd())
 }
@@ -73,14 +70,10 @@ fn restore(paths: &Paths) -> io::Result<()> {
     Ok(())
 }
 
+/// The AP's name, for the capture's file.
 fn host_name() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: `buf` is valid for the length passed; the name ends with NUL.
-    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
-        return "this AP".into();
-    }
-    CStr::from_bytes_until_nul(&buf)
-        .map_or_else(|_| "this AP".into(), |c| c.to_string_lossy().into_owned())
+    fs::read_to_string("/proc/sys/kernel/hostname")
+        .map_or_else(|_| "this AP".into(), |name| name.trim().to_owned())
 }
 
 #[cfg(test)]
@@ -88,7 +81,6 @@ mod tests {
     use super::*;
     use crate::offload::tests::{ap, nft_log, pending, read};
     use crate::offload::{Devs, take};
-    use std::fs;
     use u6e_proto::capture::RESTORE;
     use u6e_proto::ecm::DEFUNCT_BY_MAC;
     use u6e_proto::msg::CaptureMechanism;

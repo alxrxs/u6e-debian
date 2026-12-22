@@ -52,15 +52,7 @@ pub struct Captures {
 /// The end of a capture the helper did not tell the end of, or that never
 /// began: `bytes` is what the agent forwarded.
 fn ended(id: u64, bytes: u64, reason: String) -> AgentMsg {
-    AgentMsg::Capture(CaptureState {
-        id,
-        running: false,
-        mechanism: None,
-        bytes,
-        packets: 0,
-        dropped: 0,
-        reason,
-    })
+    AgentMsg::Capture(CaptureState::uncounted(id, bytes, reason))
 }
 
 impl Captures {

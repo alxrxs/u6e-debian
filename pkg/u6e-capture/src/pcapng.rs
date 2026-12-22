@@ -5,9 +5,9 @@
 //! is written whole, little endian, so the file can be cut into chunks
 //! anywhere between blocks.
 
-const SHB: u32 = 0x0A0D_0D0A;
-const IDB: u32 = 1;
-const EPB: u32 = 6;
+pub const SHB: u32 = 0x0A0D_0D0A;
+pub const IDB: u32 = 1;
+pub const EPB: u32 = 6;
 const BYTE_ORDER: u32 = 0x1A2B_3C4D;
 const OPT_END: u16 = 0;
 const OPT_COMMENT: u16 = 1;

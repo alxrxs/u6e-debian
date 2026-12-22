@@ -63,7 +63,7 @@ The filter is compiled into classic BPF programs, so the kernel keeps only what 
 The agent sends one `CaptureRequest` frame on the connection and reads back `Capture` state frames and `CaptureChunk` frames, which it forwards to the controller (`u6e_proto::capture`; see [u6e-proto](../u6e-proto/README.md)). Only a member of the agent's group is served.
 
 - Chunks of about 64 KiB (at most 80 KiB) go out at least every second.
-- At most two chunks wait in the helper; packets past them are dropped and counted rather than held. The agent reads them only as the controller acknowledges them.
+- At most two of the largest chunks' bytes wait in the helper; packets past them are dropped and counted rather than held. The agent reads them only as the controller acknowledges them.
 - Shutting the agent's writing side down stops the capture, and its last chunks and state still come. Closing the connection ends it at once.
 
 ## Limits
@@ -74,7 +74,7 @@ The agent sends one `CaptureRequest` frame on the connection and reads back `Cap
 | Size | 1 MB to 50 MB of pcapng (no block written past it) |
 | Snaplen | 64 to 65535 bytes |
 | Captures at once | One per access point |
-| Chunks waiting | 2 |
+| Waiting for the agent | Two of the largest chunks (160 KiB) |
 | Socket receive buffer | 2 MiB |
 
 ## How a capture ends

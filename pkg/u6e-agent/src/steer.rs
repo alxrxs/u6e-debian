@@ -64,11 +64,12 @@ impl Client {
     ///
     /// It names those of `to` the client can operate on as the candidates, all
     /// most preferred (their BSS Transition Candidate Preference subelement,
-    /// 255), every other BSS excluded (abridged). No disassociation is imminent, so a client that declines
-    /// stays, unless `force`: then hostapd disassociates it after
-    /// [`STEER_TBTT`]. An MBO client is owed a transition reason, and with a
-    /// disassociation the time it stays away (Agile Multiband 3.5.2). The
-    /// reason is 0, unspecified: the agent is not told the operator's.
+    /// 255), every other BSS excluded (abridged). No disassociation is
+    /// imminent, so a client that declines stays, unless `force`: then hostapd
+    /// disassociates it after [`STEER_TBTT`]. An MBO client is owed a
+    /// transition reason, and with a disassociation the time it stays away
+    /// (Agile Multiband 3.5.2). The reason is 0, unspecified: the agent is not
+    /// told the operator's.
     pub fn request(&self, to: &[Element], force: bool) -> Result<String, String> {
         // An AP shall not send one unasked to any other (IEEE Std
         // 802.11-2024, 11.21.7.3).

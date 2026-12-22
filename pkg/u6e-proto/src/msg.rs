@@ -1201,6 +1201,22 @@ pub struct CaptureState {
     pub reason: String,
 }
 
+impl CaptureState {
+    /// The end of capture `id` when nobody can say what it held: it was
+    /// refused, or its helper went; `bytes` were passed on.
+    pub fn uncounted(id: u64, bytes: u64, reason: String) -> Self {
+        CaptureState {
+            id,
+            running: false,
+            mechanism: None,
+            bytes,
+            packets: 0,
+            dropped: 0,
+            reason,
+        }
+    }
+}
+
 /// The most devices, offers and queries an AP's mDNS table holds
 /// (`u6e-guard`), which the controller holds of each AP too: a busy home's
 /// several times over, and half a frame when every name is at its longest.

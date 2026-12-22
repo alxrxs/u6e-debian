@@ -26,6 +26,7 @@ use crate::filter::tests::{CLIENT, OTHER, eth, ipv4, ports_l4};
 use crate::offload::tests::{STOP, ap, pending, read};
 use crate::offload::{Paths, TABLE};
 use crate::pcapng::tests::blocks;
+use crate::pcapng::{EPB, IDB, SHB};
 use crate::serve::{self, Config};
 
 /// Runs `test` in a network namespace of its own with the two ports and the
@@ -99,7 +100,6 @@ fn start(paths: &Paths, req: &CaptureRequest) -> (UnixStream, thread::JoinHandle
     let cfg = Config {
         paths: paths.clone(),
         host: "ap1".into(),
-        netdevs: serve::netdevs,
     };
     let (_never, stop) = UnixStream::pair().unwrap();
     let h = thread::spawn(move || {
@@ -207,7 +207,7 @@ fn a_clients_frames_both_ways_are_captured_once_and_only_its_flows_leave_the_off
         let kinds: Vec<u32> = blocks(&f).iter().map(|(k, _)| *k).collect();
         // The header, wlan5's description and its two packets, then
         // wlan6.42's description and its packet.
-        assert_eq!(kinds, [0x0A0D_0D0A, 1, 6, 6, 1, 6]);
+        assert_eq!(kinds, [SHB, IDB, EPB, EPB, IDB, EPB]);
         // The marks are gone and nothing more is marked.
         assert!(nft(&format!("list table {TABLE}")).is_err());
         send(&raw("c5"), &up);

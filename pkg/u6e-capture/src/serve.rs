@@ -4,9 +4,9 @@
 //! (nothing between is missed), and the flows taken (`offload`). Then the
 //! packets become pcapng, cut into chunks of at most
 //! [`u6e_proto::msg::CHUNK_MAX`] sent at least every second, the agent
-//! reading them as the controller acknowledges them: at most two chunks
-//! wait here, and packets past them are dropped and counted rather than
-//! held. The Wi-Fi ports are looked at again every two seconds, so a
+//! reading them as the controller acknowledges them: at most two of the
+//! largest wait here, and packets past them are dropped and counted rather
+//! than held. The Wi-Fi ports are looked at again every two seconds, so a
 //! client's new per-VLAN netdev is read within that, and, off the offload,
 //! its frames marked there too.
 //!
@@ -27,7 +27,7 @@ use u6e_proto::msg::{
     AgentMsg, CHUNK_MAX, CaptureChunk, CaptureMechanism, CaptureRequest, CaptureState,
 };
 use u6e_proto::netdev::wifi_port;
-use u6e_proto::packet::PacketSocket;
+use u6e_proto::packet::{PacketSocket, Received};
 use u6e_proto::{file, mac};
 
 use crate::filter;
@@ -37,8 +37,11 @@ use crate::pcapng::{self, Direction, ETHERNET, RAW};
 /// A chunk is sent once the next block would take it past this; one block
 /// (a packet of the longest snaplen) fits [`CHUNK_MAX`] whatever.
 const CHUNK_TARGET: usize = 64 << 10;
-/// What waits for the agent at most: two chunks' frames.
-const OUT_MAX: usize = 2 * (CHUNK_MAX + 64);
+/// What a chunk's frame takes beyond its data at most: the length before it,
+/// the message's number, the capture's and the chunk's, the data's length.
+const FRAME_ROOM: usize = 4 + 1 + 10 + 10 + 3;
+/// What waits for the agent at most: the frames of two of the largest chunks.
+const OUT_MAX: usize = 2 * (CHUNK_MAX + FRAME_ROOM);
 const FLUSH_EVERY: Duration = Duration::from_secs(1);
 const RESCAN_EVERY: Duration = Duration::from_secs(2);
 /// What each packet socket is to hold for the helper: a burst while it
@@ -48,23 +51,21 @@ const RCVBUF: usize = 2 << 20;
 /// How long the agent may take to send its request, and to take the last
 /// frames once the capture ended.
 const AGENT_WAIT: Duration = Duration::from_secs(5);
-/// Packets read from a socket per wake: the agent's side is served between.
+/// Packets read from a socket per wake, about 3 ms of a full gigabit: the
+/// agent's side is served between.
 const READS_MAX: usize = 256;
 
 pub struct Config {
     pub paths: Paths,
     /// The AP's name, for the file's header.
     pub host: String,
-    /// The AP's Wi-Fi ports and the mirror netdev, by name and index (the
-    /// current network namespace's, as `if_nameindex` lists them).
-    pub netdevs: fn() -> Vec<(String, u32)>,
 }
 
 /// The helper's lock: one capture at a time.
 pub const LOCK: &str = "/run/u6e-capture/lock";
 
-/// The netdevs of this network namespace.
-pub fn netdevs() -> Vec<(String, u32)> {
+/// The netdevs of this network namespace, by name and index.
+fn netdevs() -> Vec<(String, u32)> {
     let mut out = Vec::new();
     // SAFETY: if_nameindex returns an array ended by a zero index, freed
     // below; each name is a NUL-terminated string within it.
@@ -84,30 +85,14 @@ pub fn netdevs() -> Vec<(String, u32)> {
     out
 }
 
-fn state(
-    id: u64,
-    running: bool,
-    mechanism: Option<CaptureMechanism>,
-    reason: impl Into<String>,
-) -> AgentMsg {
-    AgentMsg::Capture(CaptureState {
-        id,
-        running,
-        mechanism,
-        bytes: 0,
-        packets: 0,
-        dropped: 0,
-        reason: reason.into(),
-    })
-}
-
 /// Serves the capture `conn` asks for; `stop` (a signalfd) ends it early.
 pub fn run(cfg: &Config, mut conn: UnixStream, stop: RawFd) -> io::Result<()> {
     conn.set_read_timeout(Some(AGENT_WAIT))?;
     let req: CaptureRequest = read_frame(&mut conn)?;
     let refuse = |conn: &mut UnixStream, why: String| {
         eprintln!("u6e-capture: {} refused: {why}", mac::format(req.mac));
-        write_frame(conn, &state(req.id, false, None, format!("refused: {why}")))
+        let end = CaptureState::uncounted(req.id, 0, format!("refused: {why}"));
+        write_frame(conn, &AgentMsg::Capture(end))
     };
     if let Err(why) = req.check() {
         return refuse(&mut conn, why);
@@ -121,18 +106,16 @@ pub fn run(cfg: &Config, mut conn: UnixStream, stop: RawFd) -> io::Result<()> {
             format!("an earlier capture's offload is not back: {why}"),
         );
     }
-    let devs = (cfg.netdevs)();
-    let mirror_dev = devs.iter().find(|(n, _)| n == MIRROR).map(|(_, i)| *i);
+    let all = netdevs();
+    let mirror_dev = all.iter().find(|(n, _)| n == MIRROR).map(|(_, i)| *i);
     let how = offload::mechanism(&cfg.paths, mirror_dev.is_some());
-    let mut c = match Capture::open(cfg, &req, how, mirror_dev, conn.try_clone()?) {
+    let mut c = match Capture::open(cfg, &req, how, mirror_dev, &all, conn.try_clone()?) {
         Ok(c) => c,
         Err(e) => return refuse(&mut conn, format!("no packet socket: {e}")),
     };
-    let devs = Devs::of(devs.iter().map(|(n, _)| n.as_str()));
-    if let Err(why) = offload::take(&cfg.paths, how, req.mac, req.snaplen, &devs) {
+    if let Err(why) = offload::take(&cfg.paths, how, req.mac, req.snaplen, &c.marked) {
         return refuse(&mut conn, why);
     }
-    c.marked = devs;
     eprintln!(
         "u6e-capture: {} for {} s, at most {} B, {} B a packet, filter {}, {} KiB of socket: {}",
         mac::format(req.mac),
@@ -143,24 +126,24 @@ pub fn run(cfg: &Config, mut conn: UnixStream, stop: RawFd) -> io::Result<()> {
         c.held >> 10,
         how_said(how)
     );
-    let reason = c.serve(stop);
-    let restored = offload::restore_from(&cfg.paths);
-    if let Err(e) = &restored {
-        eprintln!("u6e-capture: the offload is not back: {e}");
+    let mut reason = c.serve(stop);
+    if let Err(e) = offload::restore_from(&cfg.paths) {
+        reason += &format!("; the offload is not back: {e}");
     }
-    let reason = match restored {
-        Ok(_) => reason,
-        Err(e) => format!("{reason}; the offload is not back: {e}"),
-    };
-    let end = c.state(false, &reason);
+    let end = c.state(false, reason);
     eprintln!(
-        "u6e-capture: {}: {reason}; {} B, {} packets, {} dropped",
+        "u6e-capture: {}: {}; {} B, {} packets, {} dropped",
         mac::format(req.mac),
+        end.reason,
         end.bytes,
         end.packets,
         end.dropped
     );
-    c.finish(reason)
+    c.finish(end)
+}
+
+fn devs(netdevs: &[(String, u32)]) -> Devs {
+    Devs::of(netdevs.iter().map(|(n, _)| n.as_str()))
 }
 
 fn how_said(how: CaptureMechanism) -> &'static str {
@@ -176,7 +159,7 @@ struct Capture {
     req: CaptureRequest,
     how: CaptureMechanism,
     paths: Paths,
-    /// Off the offload, the netdevs the client's frames are marked on.
+    /// The netdevs the client's frames are marked on, off the offload.
     marked: Devs,
     conn: UnixStream,
     ports: PacketSocket,
@@ -185,7 +168,6 @@ struct Capture {
     mirror: Option<PacketSocket>,
     /// The Wi-Fi ports by index, as last looked at.
     names: BTreeMap<u32, String>,
-    netdevs: fn() -> Vec<(String, u32)>,
     /// Each interface's description, by index and link type.
     ids: Vec<(u32, u16)>,
     chunk: Vec<u8>,
@@ -208,17 +190,13 @@ fn socket() -> io::Result<(PacketSocket, usize)> {
     Ok((s, held))
 }
 
-/// Why the capture ends.
-enum End {
-    Size,
-}
-
 impl Capture {
     fn open(
         cfg: &Config,
         req: &CaptureRequest,
         how: CaptureMechanism,
         mirror_dev: Option<u32>,
+        netdevs: &[(String, u32)],
         conn: UnixStream,
     ) -> io::Result<Self> {
         let (ports, held) = socket()?;
@@ -234,13 +212,12 @@ impl Capture {
             req: req.clone(),
             how,
             paths: cfg.paths.clone(),
-            marked: Devs::default(),
+            marked: devs(netdevs),
             conn,
             ports,
             held,
             mirror,
             names: BTreeMap::new(),
-            netdevs: cfg.netdevs,
             ids: Vec::new(),
             chunk: Vec::new(),
             out: Vec::new(),
@@ -250,7 +227,7 @@ impl Capture {
             drops: 0,
             started: Instant::now(),
         };
-        c.rescan()?;
+        c.read_from(netdevs)?;
         let comment = format!(
             "{}: client {}, {} s at most, filter {}; {}",
             cfg.host,
@@ -264,23 +241,23 @@ impl Capture {
         Ok(c)
     }
 
-    /// Looks at the netdevs again: a change of the Wi-Fi ports gets the
-    /// program again and, off the offload, of the ports or the VLANs' the
-    /// client's marks.
+    /// Looks at the netdevs again: off the offload, a change of the Wi-Fi
+    /// ports or the VLANs' gets the client's marks.
     fn rescan(&mut self) -> io::Result<()> {
-        let all = (self.netdevs)();
-        if self.how == CaptureMechanism::OffOffload && !self.marked.ports.is_empty() {
-            let devs = Devs::of(all.iter().map(|(n, _)| n.as_str()));
-            if devs != self.marked && !devs.ports.is_empty() {
-                offload::follow(&self.paths, self.req.mac, &devs).map_err(io::Error::other)?;
-                self.marked = devs;
-            }
+        let all = netdevs();
+        let devs = devs(&all);
+        if self.how == CaptureMechanism::OffOffload && devs != self.marked && !devs.ports.is_empty()
+        {
+            offload::follow(&self.paths, self.req.mac, &devs).map_err(io::Error::other)?;
+            self.marked = devs;
         }
-        let now: BTreeMap<u32, String> = all
-            .into_iter()
-            .filter(|(n, _)| wifi_port(n))
-            .map(|(n, i)| (i, n))
-            .collect();
+        self.read_from(&all)
+    }
+
+    /// Has the ports' program read the Wi-Fi ports among `netdevs`.
+    fn read_from(&mut self, netdevs: &[(String, u32)]) -> io::Result<()> {
+        let ports = netdevs.iter().filter(|(n, _)| wifi_port(n));
+        let now: BTreeMap<u32, String> = ports.map(|(n, i)| (*i, n.clone())).collect();
         if now != self.names {
             let idx: Vec<u32> = now.keys().copied().collect();
             let prog = filter::ports(&idx, self.req.mac, &self.req.filter, self.req.snaplen)
@@ -293,10 +270,11 @@ impl Capture {
 
     /// Runs until the capture ends; why it ended.
     fn serve(&mut self, stop: RawFd) -> String {
-        if let Err(e) = self.send_now(&AgentMsg::Capture(self.state(true, "started"))) {
+        let started = AgentMsg::Capture(self.state(true, "started".into()));
+        let sent = write_frame(&mut self.conn, &started);
+        if let Err(e) = sent.and_then(|()| self.conn.set_nonblocking(true)) {
             return format!("the agent went: {e}");
         }
-        let _ = self.conn.set_nonblocking(true);
         let deadline = self.started + Duration::from_secs(u64::from(self.req.secs));
         let (mut flushed, mut scanned) = (Instant::now(), Instant::now());
         let mut buf = vec![0u8; usize::from(self.req.snaplen)];
@@ -323,14 +301,13 @@ impl Capture {
             } else {
                 libc::POLLOUT
             };
-            let mut fds = vec![
+            let mirror = self.mirror.as_ref().map_or(-1, |m| m.fd());
+            let mut fds = [
                 pollfd(stop, libc::POLLIN),
                 pollfd(self.conn.as_raw_fd(), libc::POLLIN | out),
                 pollfd(self.ports.fd(), libc::POLLIN),
+                pollfd(mirror, libc::POLLIN),
             ];
-            if let Some(m) = &self.mirror {
-                fds.push(pollfd(m.fd(), libc::POLLIN));
-            }
             if let Err(e) = poll(&mut fds, wake.saturating_duration_since(now)) {
                 return format!("poll: {e}");
             }
@@ -352,94 +329,76 @@ impl Capture {
             if let Err(e) = self.write_out() {
                 return format!("the agent went: {e}");
             }
-            if let Err(End::Size) = self
-                .read_ports(&mut buf)
-                .and_then(|()| self.read_mirror(&mut buf))
-            {
-                return "its size limit is reached".into();
+            let read = self.read_ports(&mut buf);
+            if let Err(why) = read.and_then(|()| self.read_mirror(&mut buf)) {
+                return why;
             }
         }
     }
 
-    fn read_ports(&mut self, buf: &mut [u8]) -> Result<(), End> {
+    /// Reads what waits of the Wi-Fi ports; why the capture ends, if it does.
+    fn read_ports(&mut self, buf: &mut [u8]) -> Result<(), String> {
         for _ in 0..READS_MAX {
-            let Ok(Some(r)) = self.ports.recv(buf) else {
+            let Some(r) = self.ports.recv(buf).map_err(unread)? else {
                 return Ok(());
             };
-            let Some(name) = self.names.get(&(r.ifindex as u32)).cloned() else {
+            // One that went since the program was made.
+            if !self.names.contains_key(&(r.ifindex as u32)) {
                 continue;
-            };
+            }
             let dir = if r.outgoing {
                 Direction::Outbound
             } else {
                 Direction::Inbound
             };
-            self.add(
-                r.ifindex as u32,
-                &name,
-                ETHERNET,
-                r.ts_ns,
-                &buf[..r.len],
-                r.orig_len,
-                Some(dir),
-            )?;
+            self.add(&r, &buf[..r.len], ETHERNET, Some(dir))?;
         }
         Ok(())
     }
 
-    fn read_mirror(&mut self, buf: &mut [u8]) -> Result<(), End> {
+    /// Reads what waits of the mirror, if there is one.
+    fn read_mirror(&mut self, buf: &mut [u8]) -> Result<(), String> {
         for _ in 0..READS_MAX {
-            let Some(Ok(Some(r))) = self.mirror.as_ref().map(|m| m.recv(buf)) else {
+            let Some(m) = &self.mirror else {
+                return Ok(());
+            };
+            let Some(r) = m.recv(buf).map_err(unread)? else {
                 return Ok(());
             };
             let data = &buf[..r.len];
-            let (link, dir) = if filter::is_frame(data, self.req.mac) {
-                let to_client = data[..6] == self.req.mac;
-                let d = if to_client {
-                    Direction::Outbound
-                } else {
-                    Direction::Inbound
-                };
-                (ETHERNET, Some(d))
-            } else {
+            let (link, dir) = if !filter::is_frame(data, self.req.mac) {
                 (RAW, None)
+            } else if data[..6] == self.req.mac {
+                (ETHERNET, Some(Direction::Outbound))
+            } else {
+                (ETHERNET, Some(Direction::Inbound))
             };
-            let data = data.to_vec();
-            self.add(
-                r.ifindex as u32,
-                MIRROR,
-                link,
-                r.ts_ns,
-                &data,
-                r.orig_len,
-                dir,
-            )?;
+            self.add(&r, data, link, dir)?;
         }
         Ok(())
     }
 
-    /// Writes a packet, and its interface's description the first time;
-    /// a packet there is no room for waits for nothing: it is dropped.
-    #[allow(clippy::too_many_arguments)]
+    /// Writes the packet `r`, `data` its bytes, and its interface's
+    /// description the first time; a packet there is no room for is dropped,
+    /// not waited with. Fails at the size limit.
     fn add(
         &mut self,
-        ifindex: u32,
-        name: &str,
-        link: u16,
-        ts_ns: u64,
+        r: &Received,
         data: &[u8],
-        orig_len: u32,
+        link: u16,
         dir: Option<Direction>,
-    ) -> Result<(), End> {
+    ) -> Result<(), String> {
+        let ifindex = r.ifindex as u32;
         let known = self.ids.iter().position(|k| *k == (ifindex, link));
         let id = known.unwrap_or(self.ids.len()) as u32;
         let mut block = Vec::new();
         if known.is_none() {
+            let name = self.names.get(&ifindex).map_or(MIRROR, String::as_str);
             block = pcapng::interface(name, link, u32::from(self.req.snaplen));
         }
-        block.extend(pcapng::packet(id, ts_ns, data, orig_len, dir));
+        block.extend(pcapng::packet(id, r.ts_ns, data, r.orig_len, dir));
         if self.bytes + block.len() as u64 > u64::from(self.req.max_bytes) {
-            return Err(End::Size);
+            return Err("its size limit is reached".into());
         }
         if self.chunk.len() + block.len() > CHUNK_TARGET {
             // The agent takes what it can first; an error is the loop's to see.
@@ -464,21 +423,15 @@ impl Capture {
         if self.chunk.is_empty() {
             return true;
         }
-        let msg = AgentMsg::CaptureChunk(CaptureChunk {
+        if self.out.len() + self.chunk.len() + FRAME_ROOM > OUT_MAX {
+            return false;
+        }
+        let chunk = AgentMsg::CaptureChunk(CaptureChunk {
             id: self.req.id,
             seq: self.seq,
             data: std::mem::take(&mut self.chunk),
         });
-        let mut frame = Vec::new();
-        write_frame(&mut frame, &msg).expect("a chunk fits a frame");
-        if self.out.len() + frame.len() > OUT_MAX {
-            let AgentMsg::CaptureChunk(c) = msg else {
-                unreachable!()
-            };
-            self.chunk = c.data;
-            return false;
-        }
-        self.out.extend(frame);
+        write_frame(&mut self.out, &chunk).expect("a chunk fits a frame");
         self.seq += 1;
         true
     }
@@ -497,7 +450,7 @@ impl Capture {
         Ok(())
     }
 
-    fn state(&self, running: bool, reason: &str) -> CaptureState {
+    fn state(&self, running: bool, reason: String) -> CaptureState {
         CaptureState {
             id: self.req.id,
             running,
@@ -505,30 +458,41 @@ impl Capture {
             bytes: self.bytes,
             packets: self.packets,
             dropped: self.drops + self.ports.lost() + self.mirror.as_ref().map_or(0, |m| m.lost()),
-            reason: reason.into(),
+            reason,
         }
-    }
-
-    fn send_now(&mut self, msg: &AgentMsg) -> io::Result<()> {
-        write_frame(&mut self.conn, msg)
     }
 
     /// Sends what is left and the final state, waiting a little for the
     /// agent to take them.
-    fn finish(mut self, reason: String) -> io::Result<()> {
+    fn finish(mut self, end: CaptureState) -> io::Result<()> {
         self.conn.set_nonblocking(false)?;
         self.conn.set_write_timeout(Some(AGENT_WAIT))?;
+        self.conn.write_all(&self.out)?;
+        self.out.clear();
         self.flush_chunk();
-        let mut last = std::mem::take(&mut self.out);
-        if !self.chunk.is_empty() {
-            let msg = AgentMsg::CaptureChunk(CaptureChunk {
-                id: self.req.id,
-                seq: self.seq,
-                data: std::mem::take(&mut self.chunk),
-            });
-            write_frame(&mut last, &msg)?;
-        }
-        write_frame(&mut last, &AgentMsg::Capture(self.state(false, &reason)))?;
-        self.conn.write_all(&last)
+        write_frame(&mut self.out, &AgentMsg::Capture(end))?;
+        self.conn.write_all(&self.out)
+    }
+}
+
+/// Why a capture ends that cannot read its socket.
+fn unread(e: io::Error) -> String {
+    format!("its packets could not be read: {e}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_largest_chunk_takes_no_more_room_than_reckoned() {
+        let chunk = AgentMsg::CaptureChunk(CaptureChunk {
+            id: u64::MAX,
+            seq: u64::MAX,
+            data: vec![0; CHUNK_MAX],
+        });
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &chunk).unwrap();
+        assert!(frame.len() <= CHUNK_MAX + FRAME_ROOM, "{}", frame.len());
     }
 }
