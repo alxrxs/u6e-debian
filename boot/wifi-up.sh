@@ -5,7 +5,8 @@
 #            key to clients
 #   ent      WPA3-Enterprise with FT, authenticated over RadSec (RADIUS over
 #            TLS, RFC 6614) to the site's RADIUS server; option hs20: Hotspot
-#            2.0 (Passpoint) with the site's WIFI_HS20_* settings
+#            2.0 (Passpoint) with the site's WIFI_HS20_* settings; option td:
+#            tell clients never to take this SSID with WPA2 again
 #   psk-mab  WPA2-Personal plus RADIUS MAC authentication, for clients that can
 #            do nothing newer
 #   owe      Enhanced Open (OWE); option transition: OWE transition mode, an
@@ -233,11 +234,12 @@ SAE
 		pmf "$3" ;;
 	ent)
 		# WPA3-Enterprise Only Mode (WPA3 3.5 3.2): 802.1X with SHA-256 plus
-		# FT, never SHA-1.
+		# FT, never SHA-1. Transition disable (bit 2) only when asked for
+		# (WPA3 8.2): a client that saw it refuses the SSID wherever another
+		# access point still serves it with WPA2.
 		cat <<ENT
 mobility_domain=$(mdid "$1")
 ft_iface=br$3
-transition_disable=0x04
 wpa_key_mgmt=WPA-EAP-SHA256 FT-EAP
 ieee8021x=1
 radius_request_cui=1
@@ -245,6 +247,7 @@ dynamic_vlan=2
 vlan_file=/run/hostapd-u6e/$4.vlan
 $radius
 ENT
+		! has "$5" td || echo transition_disable=0x04
 		! has "$5" hs20 || echo "$hs20"
 		pmf "$3" ;;
 	psk-mab)
@@ -390,7 +393,7 @@ radio_conf() { # <band>
 		[ "$1:$kind" != 6:psk-mab ] || { echo "$name: 6 GHz admits only WPA3" >&2; exit 1; }
 		for o in $opts; do
 			case $kind:$o in
-			sae:sae-pk | ent:hs20 | owe:transition) ;;
+			sae:sae-pk | ent:hs20 | ent:td | owe:transition) ;;
 			*) echo "$name: no option $o for kind $kind" >&2; exit 1 ;;
 			esac
 		done

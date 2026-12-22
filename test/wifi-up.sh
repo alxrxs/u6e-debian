@@ -8,7 +8,8 @@ dir=$(mktemp -d) || exit 1
 trap 'rm -rf -- "$dir"' EXIT
 cp -r "$repo/boot" "$dir/" || exit 1
 
-# render: the access point's script of the example site.
+# render [<site.conf line>...]: the access point's script of the example site
+# with these lines added.
 render() {
 	{
 		cat "$repo/site.conf.example"
@@ -21,6 +22,7 @@ radsec_key() { echo invented; }
 radsec_key_pass() { echo invented; }
 WIFI_RADSEC_SERVER=192.0.2.5
 EOF
+		printf '%s\n' "$@"
 	} > "$dir/site.conf"
 	bash "$dir/boot/wifi-up.sh" --print
 }
@@ -44,5 +46,20 @@ for b in 24 5 6; do
 	[ $b = 24 ] || h="$h ieee80211h=1 local_pwr_constraint=0 spectrum_mgmt_required=1"
 	check "802.11d and 802.11h on wlan$b" "$h" "$(conf $b <<<"$example" |
 		grep -E '^(ieee80211[dh]|local_pwr_constraint|spectrum_mgmt_required)=' | sort | xargs)"
+done
+
+# td <kind> [<options>]: that SSID's transition disable setting on 5 GHz.
+td() {
+	render "WIFI_SSIDS=('ssid-a|$1|5|42|${2:-}')" 'WIFI_HS20_DOMAINS=example.org' \
+		'WIFI_HS20_REALMS=example.org:peap' | sed -n 's/^transition_disable=//p'
+}
+check "ent does not set transition disable" "" "$(td ent)"
+check "ent with another option does not either" "" "$(td ent hs20)"
+check "ent with td does" 0x04 "$(td ent td)"
+check "ent with td beside another option does" 0x04 "$(td ent 'hs20 td')"
+check "sae sets its own" 0x01 "$(td sae)"
+for k in sae psk-mab owe; do
+	if render "WIFI_SSIDS=('ssid-a|$k|5|42|td')" > /dev/null 2>&1; then r=taken; else r=refused; fi
+	check "td on $k" refused $r
 done
 exit $bad

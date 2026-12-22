@@ -58,7 +58,8 @@ test/ap-image.sh
 **`test/wifi-up.sh`** needs no access point either. In a scratch directory, it renders `site.conf.example` with invented secrets through `boot/wifi-up.sh --print` and checks the hostapd configuration that comes out:
 
 - no BSS offers WNM sleep mode;
-- every radio has the country (802.11d), and only the 5 and 6 GHz ones have the 802.11h options.
+- every radio has the country (802.11d), and only the 5 and 6 GHz ones have the 802.11h options;
+- an `ent` SSID sets transition disable only with the option `td`, which no other kind takes.
 
 ```sh
 test/wifi-up.sh

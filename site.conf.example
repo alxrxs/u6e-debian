@@ -79,7 +79,9 @@ WIFI_COUNTRY=KR
 # psk-mab); VLAN: the default one, RADIUS may assign another of WIFI_VLANS.
 # options (space-separated, each off unless named): sae-pk on sae (SAE-PK,
 # with wifi_sae_pk below), hs20 on ent (Hotspot 2.0, with WIFI_HS20_* below),
-# transition on owe (an open BSS beside a hidden OWE one, except on 6 GHz).
+# td on ent (clients never take the SSID with WPA2 again: only once every
+# access point of it is WPA3), transition on owe (an open BSS beside a hidden
+# OWE one, except on 6 GHz).
 WIFI_SSIDS=(
 	"example-enterprise|ent|5 6|42"
 	"example-iot|psk-mab|24 5|42"
