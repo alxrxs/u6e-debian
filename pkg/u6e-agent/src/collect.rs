@@ -86,14 +86,31 @@ impl ConfigHash {
 }
 
 impl Paths {
+    /// Where the absolute path `path` is, under the root.
+    pub fn at(&self, path: &str) -> PathBuf {
+        self.root.join(path.trim_start_matches('/'))
+    }
+
     pub fn sys(&self) -> PathBuf {
-        self.root.join("sys")
+        self.at("/sys")
+    }
+
+    /// Those of a scratch AP in `dir`.
+    #[cfg(test)]
+    pub fn under(dir: &Path) -> Self {
+        Paths {
+            root: dir.join("root"),
+            hostapd: dir.join("hostapd"),
+            kmsg: dir.join("kmsg"),
+            run: dir.join("run"),
+            wifi: dir.join("wifi"),
+        }
     }
 }
 
 /// The NSS cores' load, under the debugfs; root-only, so the unit passes it
 /// open (as [`NSS_LOAD_NAME`]).
-const NSS_LOAD: &str = "sys/kernel/debug/qca-nss-drv/stats/cpu_load_ubi";
+const NSS_LOAD: &str = "/sys/kernel/debug/qca-nss-drv/stats/cpu_load_ubi";
 /// The name of the NSS load file the service manager passes.
 pub const NSS_LOAD_NAME: &str = "nss-load";
 
@@ -462,27 +479,28 @@ impl Collector {
             None => {}
         }
         let radios = with_gone(&mut self.seen, radios);
-        let root = &self.paths.root;
+        let paths = &self.paths;
         Snapshot {
             seq,
-            uptime_s: first_field(&root.join("proc/uptime")).map_or(0, |v| v as u32),
-            load_milli: first_field(&root.join("proc/loadavg"))
+            uptime_s: first_field(&paths.at("/proc/uptime")).map_or(0, |v| v as u32),
+            load_milli: first_field(&paths.at("/proc/loadavg"))
                 .map_or(0, |v| (v * 1000.0).round() as u32),
-            mem_avail_kb: mem_available_kb(&root.join("proc/meminfo")),
+            mem_avail_kb: mem_available_kb(&paths.at("/proc/meminfo")),
             nss_load_pct: nss_load_pct(&match &self.nss_load {
                 Some(f) => read_from_start(f),
-                None => fs::read_to_string(root.join(NSS_LOAD)).unwrap_or_default(),
+                None => fs::read_to_string(paths.at(NSS_LOAD)).unwrap_or_default(),
             }),
             temps: temps(&sys, &radios),
             radios,
             bsss,
             stations,
-            config_sha256: self.config.get(&self.paths.wifi),
-            clock_synced: root.join(&wificonf::SYNCHRONIZED[1..]).exists(),
+            config_sha256: self.config.get(&paths.wifi),
+            clock_synced: paths.at(wificonf::SYNCHRONIZED).exists(),
             power_limits,
             auth,
             caps,
-            offload_held: offload_held(root),
+            // Its restore not done: a capture holds a client's flows off the NSS.
+            offload_held: paths.at(capture::RESTORE).exists(),
         }
     }
 
@@ -490,16 +508,18 @@ impl Collector {
     /// them, and how many connections the table read held; `None` while ECM
     /// cannot be read.
     pub fn flows(&mut self, seq: u64, stations: &[[u8; 6]], full: bool) -> Option<(Flows, usize)> {
-        match ecm::read(&self.paths.root.join(ecm::DEVICE), ecm::CAP) {
-            Ok(t) => {
-                self.ecm.ok();
-                Some((t.flows(seq, stations, full), t.conns.len()))
-            }
-            Err(e) => {
-                self.ecm.report(&e);
-                None
-            }
+        let t = self.connections()?;
+        Some((t.flows(seq, stations, full), t.conns.len()))
+    }
+
+    /// ECM's connections, as far as they could be read.
+    pub fn connections(&mut self) -> Option<ecm::EcmTable> {
+        let table = ecm::read(&self.paths.at(ecm::DEVICE), ecm::CAP);
+        match table.as_ref().map(|t| t.broke_off.as_ref()) {
+            Ok(None) => self.ecm.ok(),
+            Ok(Some(e)) | Err(e) => self.ecm.report(e),
         }
+        table.ok()
     }
 }
 
@@ -593,12 +613,6 @@ fn radio_up(status: io::Result<String>, last: Option<bool>) -> bool {
         Err(e) if e.kind() == io::ErrorKind::TimedOut => last.unwrap_or(false),
         Err(_) => false,
     }
-}
-
-/// Whether a capture holds a client's flows off the NSS offload: its
-/// restore not done.
-fn offload_held(root: &Path) -> bool {
-    root.join(&capture::RESTORE[1..]).exists()
 }
 
 fn first_field(path: &Path) -> Option<f64> {
@@ -1461,15 +1475,7 @@ mod tests {
     #[test]
     fn a_radio_whose_hostapd_exits_reads_as_down() {
         let t = TestDir::new();
-        let run = t.path().join("run");
-        fs::create_dir_all(&run).unwrap();
-        let paths = Paths {
-            root: t.path().join("root"),
-            hostapd: t.path().join("hostapd"),
-            kmsg: t.path().join("kmsg"),
-            run,
-            wifi: t.path().join("wifi"),
-        };
+        let paths = Paths::under(t.path());
         fake(&paths.hostapd, &ORDER, |_, _| {
             Some("state=ENABLED\n".into())
         });
@@ -1674,15 +1680,7 @@ mod tests {
     #[test]
     fn a_collector_without_its_sources_still_reports_and_picks_them_up() {
         let t = TestDir::new();
-        let run = t.path().join("run");
-        fs::create_dir_all(&run).unwrap();
-        let paths = Paths {
-            root: t.path().join("root"),
-            hostapd: t.path().join("hostapd"),
-            kmsg: t.path().join("kmsg"),
-            run,
-            wifi: t.path().join("wifi"),
-        };
+        let paths = Paths::under(t.path());
         let mut c = Collector::with_paths(paths.clone());
         let snap = c.snapshot(7);
         assert_eq!(snap.seq, 7);
@@ -1718,14 +1716,14 @@ mod tests {
 
         // The clock, synchronized once it is marked so.
         assert!(!c.snapshot(13).clock_synced);
-        let synced = paths.root.join(&wificonf::SYNCHRONIZED[1..]);
+        let synced = paths.at(wificonf::SYNCHRONIZED);
         fs::create_dir_all(synced.parent().unwrap()).unwrap();
         fs::write(&synced, "").unwrap();
         assert!(c.snapshot(14).clock_synced);
 
         // A client's offload, held while a capture's restore is pending.
         assert!(!c.snapshot(15).offload_held);
-        let restore = paths.root.join(&capture::RESTORE[1..]);
+        let restore = paths.at(capture::RESTORE);
         fs::create_dir_all(restore.parent().unwrap()).unwrap();
         fs::write(&restore, "").unwrap();
         assert!(c.snapshot(16).offload_held);
@@ -1736,17 +1734,11 @@ mod tests {
     #[test]
     fn flows_read_the_ecm_device() {
         let t = TestDir::new();
-        let root = t.path().to_owned();
-        let mut c = Collector::with_paths(Paths {
-            root: root.clone(),
-            hostapd: root.join("hostapd"),
-            kmsg: root.join("kmsg"),
-            run: root.join("run"),
-            wifi: root.join("wifi"),
-        });
+        let paths = Paths::under(t.path());
+        let mut c = Collector::with_paths(paths.clone());
         let station = [2, 0, 0, 0, 0, 8];
         assert_eq!(c.flows(1, &[station], false), None);
-        let device = root.join(ecm::DEVICE);
+        let device = paths.at(ecm::DEVICE);
         fs::create_dir_all(device.parent().unwrap()).unwrap();
         let dump = include_str!("../tests/fixtures/ecm-state.txt");
         fs::write(device, dump).unwrap();

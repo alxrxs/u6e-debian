@@ -601,13 +601,7 @@ mod tests {
     }
 
     fn paths(t: &TestDir) -> Paths {
-        let p = Paths {
-            root: t.path().join("root"),
-            hostapd: t.path().join("hostapd"),
-            kmsg: t.path().join("kmsg"),
-            run: t.path().join("run"),
-            wifi: t.path().join("wifi"),
-        };
+        let p = Paths::under(t.path());
         fs::create_dir_all(&p.hostapd).unwrap();
         fs::create_dir_all(p.sys().join("class/net/wlan6")).unwrap();
         symlink(

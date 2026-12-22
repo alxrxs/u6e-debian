@@ -36,7 +36,7 @@ use u6e_proto::msg::{ClientFlows, Flow, Flows};
 
 /// ECM's state device, under the collectors' root. ECM registers it with a
 /// dynamic major and no uevent, so the image creates it (prep-rootfs.sh).
-pub const DEVICE: &str = "dev/ecm_state";
+pub const DEVICE: &str = "/dev/ecm_state";
 /// The most connections one dump is read for, a full table's included.
 pub const CAP: usize = 4096;
 /// The connections a summary lists per client: with 6, a summary of 17
@@ -71,12 +71,14 @@ pub struct Conn {
 }
 
 /// The connections of one dump.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct EcmTable {
     pub conns: Vec<Conn>,
     /// False when the dump held more than the cap, broke off, or had a
     /// record it could not read.
     pub complete: bool,
+    /// The read that failed, when one ended the dump.
+    pub broke_off: Option<io::Error>,
     /// Connections whose record has no slow path packet count, classified
     /// by their mode alone.
     pub without_slow_path: usize,
@@ -94,6 +96,7 @@ pub fn parse(r: impl Read, cap: usize) -> EcmTable {
     let mut t = EcmTable {
         conns: Vec::new(),
         complete: true,
+        broke_off: None,
         without_slow_path: 0,
     };
     let mut cur: Option<Pending> = None;
@@ -118,7 +121,11 @@ pub fn parse(r: impl Read, cap: usize) -> EcmTable {
     match (end, cur) {
         (Ok(End::Whole), Some(p)) => t.add(p),
         (Ok(End::Whole), None) => {}
-        _ => t.complete = false,
+        (Ok(_), _) => t.complete = false,
+        (Err(e), _) => {
+            t.complete = false;
+            t.broke_off = Some(e);
+        }
     }
     t
 }
@@ -460,7 +467,6 @@ mod tests {
         assert_eq!(t.without_slow_path, 0);
     }
 
-    /// Any split of the reads gives the same table.
     #[test]
     fn a_brief_record_parses_exactly() {
         let t = parse(record(7, m(1), m(9), [100, 900]).as_bytes(), CAP);
@@ -547,7 +553,9 @@ mod tests {
                 chunk,
                 fail: false,
             };
-            assert_eq!(parse(r, CAP), whole, "chunk {chunk}");
+            let t = parse(r, CAP);
+            assert_eq!(t.conns, whole.conns, "chunk {chunk}");
+            assert!(t.complete);
         }
     }
 
@@ -724,6 +732,7 @@ mod tests {
         };
         let t = parse(r, CAP);
         assert_eq!((t.conns.len(), t.complete), (12, false));
+        assert!(t.broke_off.is_some());
         let garbled = FIXTURE.replacen("sport=38031", "sport=38031x", 1);
         let t = parse(garbled.as_bytes(), CAP);
         assert_eq!(t.conns, whole.conns[1..]);

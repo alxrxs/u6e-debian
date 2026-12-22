@@ -1,7 +1,6 @@
 //! The AP's resident agent: the neighbor report exchange between APs, the
-//! management network check and the state line for the syslog collector. One
-//! process, which starts no other; it runs as its own user, with no
-//! capabilities (see prep-rootfs.sh for the unit).
+//! management network check and the state line for the syslog collector, as
+//! its own user, with no capabilities (see prep-rootfs.sh for the unit).
 //!
 //!   u6e-agent --listen <address> --port <port> --gateway <address> [--arm]
 //!             [--peer <address>]...
@@ -12,21 +11,15 @@
 //!   u6e-agent --config-helper [--config-key <hex>]
 //!   u6e-agent --publish-config-hash
 //!
-//! With the three controller options it also streams telemetry to the
-//! controller, carries out its commands and forwards the spectrum scans it
-//! asks for, which u6e-spectral runs, puts its rate limits on the NSS
-//! through u6e-shaper, forwards the client captures it asks for, which
-//! u6e-capture runs (see `limits` and `capture`), and runs the speed tests
-//! it asks for over a connection of their own (see `speedtest`); with the
-//! public half of the controller's configuration key too, it applies the
-//! Wi-Fi configurations the controller signs with it (see `link`,
-//! `command`, `spectrum` and `apply`).
-//! `--print-flows` prints the flows the link would send now, and what
-//! reading them cost. `--config-helper` is the root helper that classifies
-//! and installs those configurations for the agent, one request on the
-//! connection systemd passes it as stdin (see `helper`), and
-//! `--publish-config-hash` publishes the hash of the installed one, as the
-//! helper does after each install, for u6e-wifi to run at boot.
+//! With the three controller options it is also the controller's end on the AP
+//! (see `link`), and with the public half of the controller's configuration
+//! key too, it applies the Wi-Fi configurations signed with it (`apply`).
+//!
+//! `--print-snapshot` and `--print-flows` print what the link would send now,
+//! the latter with what reading it cost. `--config-helper` is another process,
+//! root's, which systemd starts for each request of the agent's (`helper`).
+//! `--publish-config-hash` publishes what that does after each install, for
+//! u6e-wifi to run at boot.
 
 #![warn(clippy::undocumented_unsafe_blocks)]
 
@@ -95,12 +88,11 @@ struct Args {
     link: Option<LinkArgs>,
 }
 
-fn args() -> Option<Args> {
+fn args(mut a: impl Iterator<Item = String>) -> Option<Args> {
     let (mut listen, mut port, mut gateway, mut arm, mut peers) =
         (None, None, None, false, Vec::new());
     let (mut controller, mut key, mut controller_key) = (None, None, None);
     let mut config_key = None;
-    let mut a = env::args().skip(1);
     while let Some(k) = a.next() {
         match k.as_str() {
             "--listen" => listen = Some(a.next()?.parse().ok()?),
@@ -202,19 +194,9 @@ fn start_link(
 
 /// The root helper: one request on the connection systemd passes as stdin,
 /// answered there, from a member of the agent's group only. It takes
-/// configurations signed for this AP alone with the key of `--config-key`.
-fn config_helper() -> ! {
-    let signer = match env::args().skip(2).collect::<Vec<_>>().as_slice() {
-        [] => None,
-        [k, hex] if k == "--config-key" => mac::unhex(hex).map(Some).unwrap_or_else(|| {
-            eprintln!("u6e-agent: --config-key: not 64 hex digits");
-            process::exit(2);
-        }),
-        _ => {
-            eprintln!("usage: u6e-agent --config-helper [--config-key <hex>]");
-            process::exit(2);
-        }
-    };
+/// configurations signed for this AP alone with the key whose public half is
+/// `signer`.
+fn config_helper(signer: Option<[u8; 32]>) -> ! {
     let mut conn = local::agent_connection().unwrap_or_else(|e| {
         eprintln!("u6e-agent: config helper: {e}");
         process::exit(1);
@@ -243,12 +225,12 @@ fn spawn_or_log(name: &str, f: impl FnOnce() + Send + 'static) {
 fn print_flows(nss_load: Option<fs::File>, full: bool) {
     let mut c = collect::Collector::new(nss_load);
     let stations: Vec<_> = c.snapshot(0).stations.iter().map(|s| s.mac).collect();
-    drop(c);
     let (used, start) = (cpu(), Instant::now());
-    let table = ecm::read(&Path::new("/").join(ecm::DEVICE), ecm::CAP).unwrap_or_else(|e| {
-        eprintln!("u6e-agent: ECM connection table: {e}");
+    let Some(table) = c.connections() else {
+        // It has said why. Its client sockets go with it.
+        drop(c);
         process::exit(1);
-    });
+    };
     let flows = table.flows(1, &stations, full);
     let (used, wall) = (cpu() - used, start.elapsed());
     let mut frame = Vec::new();
@@ -268,36 +250,57 @@ fn print_flows(nss_load: Option<fs::File>, full: bool) {
     );
 }
 
+fn usage() -> ! {
+    eprintln!(
+        "usage: u6e-agent --listen <address> --port <port> --gateway <address> [--arm]
+                 [--peer <address>]...
+                 [--controller <host:port> --key <path> --controller-key <hex>
+                  [--config-key <hex>]]
+       u6e-agent --print-snapshot
+       u6e-agent --print-flows [--full]
+       u6e-agent --config-helper [--config-key <hex>]
+       u6e-agent --publish-config-hash"
+    );
+    process::exit(2);
+}
+
 fn main() {
-    if env::args().nth(1).as_deref() == Some("--config-helper") {
-        config_helper();
-    }
-    if env::args().nth(1).as_deref() == Some("--publish-config-hash") {
-        helper::publish(Path::new(wificonf::DIR), Path::new(wificonf::STATE));
-        return;
-    }
-    let nss_load = passed::take(collect::NSS_LOAD_NAME);
-    if env::args().nth(1).as_deref() == Some("--print-flows") {
-        print_flows(nss_load, env::args().nth(2).as_deref() == Some("--full"));
-        return;
-    }
-    if env::args().nth(1).as_deref() == Some("--print-snapshot") {
-        let mut c = collect::Collector::new(nss_load);
-        println!("{:#?}", c.snapshot(0));
-        let ok = c.has_nl80211();
-        // Its client sockets go with it; exit would skip that.
-        drop(c);
-        if !ok {
-            process::exit(1);
+    let given: Vec<String> = env::args().skip(1).collect();
+    let words: Vec<&str> = given.iter().map(String::as_str).collect();
+    let nss_load = || passed::take(collect::NSS_LOAD_NAME);
+    match words[..] {
+        ["--config-helper"] => config_helper(None),
+        ["--config-helper", "--config-key", hex] => match mac::unhex(hex) {
+            Some(key) => config_helper(Some(key)),
+            None => usage(),
+        },
+        ["--publish-config-hash"] => {
+            helper::publish(Path::new(wificonf::DIR), Path::new(wificonf::STATE));
         }
-        return;
+        ["--print-flows"] => print_flows(nss_load(), false),
+        ["--print-flows", "--full"] => print_flows(nss_load(), true),
+        ["--print-snapshot"] => print_snapshot(nss_load()),
+        _ => match args(given.into_iter()) {
+            Some(a) => serve(a, nss_load()),
+            None => usage(),
+        },
     }
-    let Some(a) = args() else {
-        eprintln!(
-            "usage: u6e-agent --listen <address> --port <port> --gateway <address> [--arm] [--peer <address>]... [--controller <host:port> --key <path> --controller-key <hex> [--config-key <hex>]]"
-        );
-        process::exit(2);
-    };
+}
+
+/// Prints the snapshot the agent would send now.
+fn print_snapshot(nss_load: Option<fs::File>) {
+    let mut c = collect::Collector::new(nss_load);
+    println!("{:#?}", c.snapshot(0));
+    let ok = c.has_nl80211();
+    // Its client sockets go with it; exit would skip that.
+    drop(c);
+    if !ok {
+        process::exit(1);
+    }
+}
+
+/// The resident agent.
+fn serve(a: Args, nss_load: Option<fs::File>) -> ! {
     let (run, dir) = (clientsock::run_dir(), Path::new(hostapd::DIR));
     let mut h = hostapd::Hostapd::bind(&run, "ctrl", dir).unwrap_or_else(|e| {
         eprintln!("u6e-agent: hostapd control socket: {e}");
@@ -372,13 +375,7 @@ mod tests {
     #[test]
     fn the_state_line_counts_the_latest_round() {
         let t = u6e_proto::testing::TestDir::new();
-        let paths = collect::Paths {
-            root: t.path().join("root"),
-            hostapd: t.path().join("hostapd"),
-            kmsg: t.path().join("kmsg"),
-            run: t.path().join("run"),
-            wifi: t.path().join("wifi"),
-        };
+        let paths = collect::Paths::under(t.path());
         let collector = Arc::new(Mutex::new(collect::Collector::with_paths(paths)));
         let stations = Arc::new(Mutex::new(vec![("wlan5".to_owned(), 3)]));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -393,6 +390,9 @@ mod tests {
         let wait = Duration::from_secs(5);
         assert!(rx.recv_timeout(wait).unwrap().contains("clients: wlan5=3 "));
         *stations.lock().unwrap() = vec![("wlan5".to_owned(), 4)];
-        while !rx.recv_timeout(wait).unwrap().contains("clients: wlan5=4 ") {}
+        let start = Instant::now();
+        while !rx.recv_timeout(wait).unwrap().contains("clients: wlan5=4 ") {
+            assert!(start.elapsed() < wait, "the count stayed as it was");
+        }
     }
 }
