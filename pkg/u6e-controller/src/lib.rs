@@ -122,21 +122,23 @@ pub(crate) fn at(path: &Path) -> impl Fn(io::Error) -> io::Error + '_ {
     move |e| io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
-/// What `load` makes of the file `path`, which holds `what`; one it had to
-/// set aside, with the name it has now, is told of.
-fn kept<T>(
-    path: &Path,
-    what: &str,
-    load: impl FnOnce(&Path) -> io::Result<(T, Option<String>)>,
-) -> io::Result<T> {
-    let (kept, aside) = load(path).map_err(at(path))?;
-    if let Some(aside) = aside {
-        eprintln!(
-            "u6e-controller: {}: not {what} this controller reads, set aside as {aside}",
-            path.display()
-        );
+/// How often the clients' history and their traffic are saved, when they
+/// changed: what a crash may cost, against writing a file of megabytes.
+const SAVE_EVERY: Duration = Duration::from_secs(300);
+
+/// Saves the clients' history and their traffic, where they changed.
+pub async fn save(state: &Shared, config: &Config) {
+    sessions::save(state, &config.history_path).await;
+    traffic::save(state, &config.traffic_path).await;
+}
+
+/// Saves them every [`SAVE_EVERY`], for the life of the process.
+async fn keep(state: Shared, config: Config) {
+    let mut every = interval(SAVE_EVERY);
+    loop {
+        every.tick().await;
+        save(&state, &config).await;
     }
-    Ok(kept)
 }
 
 /// The signer of `[configs]`, with the files it set aside.
@@ -188,8 +190,9 @@ pub async fn start(
             "u6e-controller: [guards] enforce needs [leases]: the APs' client guards only report"
         );
     }
-    let sessions = kept(&config.history_path, "a history", Sessions::load)?;
-    let traffic = kept(&config.traffic_path, "traffic", Traffic::load)?;
+    let (history, volumes) = (&config.history_path, &config.traffic_path);
+    let sessions = Sessions::load(history).map_err(at(history))?;
+    let traffic = Traffic::load(volumes).map_err(at(volumes))?;
     let captures = &config.captures_path;
     let mut state = State::new(config.hostnames.clone())
         .with_policy(saved)
@@ -300,8 +303,7 @@ pub async fn start(
         tokio::spawn(presence::supervise(state.clone(), settings.clone()));
     }
     tokio::spawn(macauth::supervise(state.clone()));
-    tokio::spawn(sessions::keep(state.clone(), config.history_path.clone()));
-    tokio::spawn(traffic::keep(state.clone(), config.traffic_path.clone()));
+    tokio::spawn(keep(state.clone(), config.clone()));
     let mut access = Access::new(config, &timing, store, lookups);
     if let Some(e) = &engine {
         e.resume();

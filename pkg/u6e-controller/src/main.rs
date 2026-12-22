@@ -31,7 +31,7 @@ use u6e_controller::agents::Timing;
 use u6e_controller::config::Config;
 use u6e_controller::names::System;
 use u6e_controller::secret::Secret;
-use u6e_controller::{local, script, sessions, traffic};
+use u6e_controller::{local, script};
 use u6e_proto::tls::Identity;
 
 const DEFAULT_CONFIG: &str = "/etc/wifi-controller/config.toml";
@@ -135,8 +135,7 @@ fn run(config: &Config) -> Result<(), String> {
         );
         let mut stop = signal(SignalKind::terminate()).map_err(|e| format!("signals: {e}"))?;
         stop.recv().await;
-        sessions::save(&c.state, &config.history_path).await;
-        traffic::save(&c.state, &config.traffic_path).await;
+        u6e_controller::save(&c.state, config).await;
         Ok(())
     })
 }

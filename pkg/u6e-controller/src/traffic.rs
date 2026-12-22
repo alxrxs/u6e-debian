@@ -22,29 +22,25 @@
 //! [`DESTS_KEPT`] largest destinations (the smallest dropped for a new one,
 //! its bytes left to "other"), and [`CONNS`] connections' last counters
 //! (forgotten after [`CONN_IDLE_MS`] unlisted, or at the end of a summary
-//! that brings more, those listed longest ago first).
-//! Kept in one file (`traffic_path`, 0600: it says where people go online),
-//! written whole beside the old and renamed over it (`u6e_proto::file`)
-//! every [`SAVE_EVERY`] when it changed and when the controller stops; a
-//! file that does not decode is set aside as `<name>.corrupt-<ms>`.
+//! that brings more, those listed longest ago first). It is saved in one
+//! file (`traffic_path`, as `store` keeps it: it says where people go
+//! online) whenever it changed and when the controller stops.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fs;
-use std::io::{self, ErrorKind};
+use std::io;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::path::Path;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::time::interval;
+use u6e_proto::mac;
 use u6e_proto::msg::{Flows, Snapshot};
-use u6e_proto::{file, mac};
 
 use crate::names::Name;
 use crate::room::make_room;
 use crate::state::Shared;
-use crate::store;
+use crate::store::StateFile;
 use crate::time::{DAY_MS, HOUR_MS, now_ms, unix_ms};
 
 pub const DAYS: usize = 7;
@@ -54,13 +50,9 @@ pub const DESTS_KEPT: usize = 40;
 pub const DESTS_SHOWN: usize = 20;
 pub const CONNS: usize = 16_384;
 pub const CONN_IDLE_MS: u64 = 15 * 60 * 1000;
-pub const SAVE_EVERY: Duration = Duration::from_secs(300);
 /// What a summary's interval is allowed to run over, the link's delays.
 const SLACK_MS: u64 = 5000;
-const MARK: &[u8; 4] = b"U6CT";
-const FORMAT: u16 = 1;
-/// The largest file read: the bounds keep it far below.
-const FILE_MAX: u64 = 64 << 20;
+static FILE: StateFile = StateFile::new("the traffic", b"U6CT", 1, 64 << 20);
 
 /// Bytes a client sent (`up`) and received (`down`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,44 +317,22 @@ impl Traffic {
         self.clients.get(mac)
     }
 
-    /// The file's bytes.
-    fn encode(&self) -> io::Result<Vec<u8>> {
-        let saved = Saved {
-            clients: self.clients.iter().map(|(m, c)| (*m, c.clone())).collect(),
-        };
-        let mut bytes = MARK.to_vec();
-        bytes.extend_from_slice(&FORMAT.to_le_bytes());
-        postcard::to_extend(&saved, bytes).map_err(io::Error::other)
+    /// What the file is to hold.
+    fn saved(&self) -> Saved {
+        let clients = self.clients.iter().map(|(m, c)| (*m, c.clone()));
+        Saved {
+            clients: clients.collect(),
+        }
     }
 
-    /// What `path` holds; empty without the file. A file of another format,
-    /// or that does not decode, is set aside (the name it was set aside
-    /// under comes with the empty traffic); one that cannot be read at all
-    /// is an error.
-    pub fn load(path: &Path) -> io::Result<(Traffic, Option<String>)> {
-        let mut bytes = Vec::new();
-        match fs::File::open(path) {
-            Ok(f) => {
-                io::Read::read_to_end(&mut io::Read::take(f, FILE_MAX), &mut bytes)?;
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Traffic::default(), None)),
-            Err(e) => return Err(e),
-        }
-        let saved = match bytes.split_first_chunk::<6>() {
-            Some((head, body)) if &head[..4] == MARK && head[4..] == FORMAT.to_le_bytes() => {
-                postcard::from_bytes::<Saved>(body).ok()
-            }
-            _ => None,
-        };
-        let Some(saved) = saved else {
-            let aside = store::set_aside(path)?;
-            return Ok((Traffic::default(), Some(aside.display().to_string())));
-        };
-        let t = Traffic {
-            clients: saved.clients.into_iter().collect(),
+    /// What `path` holds; nothing without the file, or with one it is not.
+    pub fn load(path: &Path) -> io::Result<Traffic> {
+        let saved = FILE.load::<Saved>(path)?;
+        let clients = saved.map(|s| s.clients.into_iter().collect());
+        Ok(Traffic {
+            clients: clients.unwrap_or_default(),
             ..Traffic::default()
-        };
-        Ok((t, None))
+        })
     }
 }
 
@@ -394,35 +364,20 @@ fn add_dest(day: &mut Day, end: End, named: Option<String>, bytes: Bytes) {
     });
 }
 
-/// Saves the traffic at `path` if it changed; a save that fails is tried
-/// again at the next. Copied under the state's lock, written after.
+/// Saves the traffic at `path` if it changed, after dropping what is past
+/// its keeping; a save that fails is tried again at the next. The state is
+/// held only while the traffic is copied.
 pub async fn save(state: &Shared, path: &Path) {
-    let bytes = {
+    let saved = {
         let mut s = state.write();
         s.traffic.prune(now_ms());
-        if !s.traffic.dirty {
+        if !std::mem::take(&mut s.traffic.dirty) {
             return;
         }
-        s.traffic.dirty = false;
-        s.traffic.encode()
+        s.traffic.saved()
     };
-    let path = path.to_owned();
-    let written = tokio::task::spawn_blocking(move || file::replace(&path, &bytes?, 0o600))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r.map_err(|e| e.to_string()));
-    if let Err(e) = written {
-        eprintln!("u6e-controller: the traffic could not be saved: {e}");
+    if !FILE.save(path, saved).await {
         state.write().traffic.dirty = true;
-    }
-}
-
-/// Saves the traffic every [`SAVE_EVERY`], for the life of the process.
-pub async fn keep(state: Shared, path: PathBuf) {
-    let mut every = interval(SAVE_EVERY);
-    loop {
-        every.tick().await;
-        save(&state, &path).await;
     }
 }
 
@@ -544,8 +499,9 @@ pub fn view(t: &Traffic, mac: &[u8; 6], now_ms: u64, look: &dyn Look, destinatio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::net::Ipv4Addr;
-    use std::time::UNIX_EPOCH;
+    use std::time::{Duration, UNIX_EPOCH};
     use u6e_proto::msg::{ClientFlows, Flow, RateMode, Station};
     use u6e_proto::testing::TestDir;
 
@@ -864,19 +820,13 @@ mod tests {
             T0 + 60_000,
             named,
         );
-        file::replace(&path, &t.encode().unwrap(), 0o600).unwrap();
-        let (back, aside) = Traffic::load(&path).unwrap();
-        assert_eq!((back.clients, aside), (t.clients.clone(), None));
+        FILE.write(&path, &t.saved()).unwrap();
+        assert_eq!(fs::read(&path).unwrap()[..6], *b"U6CT\x01\x00");
+        assert_eq!(Traffic::load(&path).unwrap().clients, t.clients);
         fs::write(&path, b"U6CT\x01\x00garbage").unwrap();
-        let (back, aside) = Traffic::load(&path).unwrap();
-        assert!(back.clients.is_empty() && aside.unwrap().contains(".corrupt-"));
-        assert!(
-            Traffic::load(&dir.path().join("none"))
-                .unwrap()
-                .0
-                .clients
-                .is_empty()
-        );
+        assert!(Traffic::load(&path).unwrap().clients.is_empty());
+        assert!(!path.exists());
+        assert!(Traffic::load(&path).unwrap().clients.is_empty());
     }
 
     struct Lan;

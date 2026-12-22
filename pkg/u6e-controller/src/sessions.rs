@@ -27,30 +27,26 @@
 //! sessions of the last 30 days, at most [`SESSIONS_MAX`]; the timeline's own
 //! bounds; the totals of the [`IDENTITIES_MAX`] identities seen last within
 //! 30 days, and as many client certificates, each by its common name (never
-//! by the User-Name, which the client chooses), with its last expiry. It is all saved in one file (`history_path`, 0600:
-//! it names people), whole through `u6e_proto::file`, every
-//! [`SAVE_EVERY`] when it changed and when the controller stops; a file that
-//! does not decode is set aside as `<name>.corrupt-<ms>` and the controller
-//! starts without it.
+//! by the User-Name, which the client chooses), with its last expiry. It is
+//! all saved in one file (`history_path`, as `store` keeps it: it names
+//! people) whenever it changed and when the controller stops.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs;
-use std::io::{self, ErrorKind};
+use std::io;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::time::interval;
+use u6e_proto::mac;
 use u6e_proto::msg::{AuthKind, Band, Event, EventKind, Flows, Snapshot, StationAuth};
-use u6e_proto::{file, mac};
 
 use crate::leases::Leases;
 use crate::radius::Line;
 use crate::room::make_room;
 use crate::sleep_proxy::Turn;
 use crate::state::{Action, Naming, Shared};
-use crate::store;
+use crate::store::StateFile;
 use crate::time::{DAY_MS, unix_ms};
 use crate::timeline::{EapStep, End, Entry, Place, Roam, Timeline, What};
 
@@ -84,14 +80,7 @@ const IDENTITY_KEEP_MS: u64 = 30 * DAY_MS;
 const RECENT_MAX: usize = 4096;
 /// The roams waiting to be taken, at most.
 const ROAMED_MAX: usize = 256;
-/// How often the history is saved, when it changed.
-pub const SAVE_EVERY: Duration = Duration::from_secs(300);
-/// What the file starts with, and the format of what follows, raised with
-/// every change to it.
-const MARK: &[u8; 4] = b"U6CH";
-const FORMAT: u16 = 2;
-/// The largest file read: the bounds keep it far below.
-const FILE_MAX: u64 = 256 << 20;
+static FILE: StateFile = StateFile::new("the client history", b"U6CH", 2, 256 << 20);
 
 /// One association of a client with a BSS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,10 +216,9 @@ pub struct Roamed {
     pub gone_ms: Option<u64>,
 }
 
-/// What the file holds: the history, copied while the state is locked and
-/// encoded after.
+/// What the file holds.
 #[derive(Serialize, Deserialize)]
-pub struct Saved {
+struct Saved {
     next_id: u64,
     open: Vec<Session>,
     closed: Vec<Session>,
@@ -930,7 +918,7 @@ impl Sessions {
     }
 
     /// What the file is to hold.
-    pub fn saved(&self) -> Saved {
+    fn saved(&self) -> Saved {
         Saved {
             next_id: self.next_id,
             open: self.open.values().cloned().collect(),
@@ -941,38 +929,15 @@ impl Sessions {
         }
     }
 
-    /// The file's bytes.
-    pub fn encode(&self) -> io::Result<Vec<u8>> {
-        self.saved().encode()
-    }
-
-    /// What `path` holds; empty without the file. A file of another format,
-    /// or that does not decode, is set aside (the name it was set aside
-    /// under comes with the empty history); one that cannot be read at all
-    /// is an error.
-    pub fn load(path: &Path) -> io::Result<(Sessions, Option<String>)> {
-        let mut bytes = Vec::new();
-        match fs::File::open(path) {
-            Ok(f) => {
-                io::Read::read_to_end(&mut io::Read::take(f, FILE_MAX), &mut bytes)?;
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Sessions::default(), None)),
-            Err(e) => return Err(e),
-        }
-        let saved = match bytes.split_first_chunk::<6>() {
-            Some((head, body)) if &head[..4] == MARK && head[4..] == FORMAT.to_le_bytes() => {
-                postcard::from_bytes::<Saved>(body).ok()
-            }
-            _ => None,
-        };
-        let Some(saved) = saved else {
-            let aside = store::set_aside(path)?;
-            return Ok((Sessions::default(), Some(aside.display().to_string())));
+    /// What `path` holds; nothing without the file, or with one it is not.
+    pub fn load(path: &Path) -> io::Result<Sessions> {
+        let Some(saved) = FILE.load::<Saved>(path)? else {
+            return Ok(Sessions::default());
         };
         // A controller before this one kept them as they were found ended.
         let mut closed = saved.closed;
         closed.sort_by_key(|s| s.end_ms);
-        let s = Sessions {
+        Ok(Sessions {
             open: saved.open.into_iter().map(|s| (s.mac, s)).collect(),
             closed: closed.into(),
             timeline: Timeline::from_saved(saved.timeline),
@@ -980,24 +945,13 @@ impl Sessions {
             certs: saved.certs.into_iter().collect(),
             next_id: saved.next_id,
             ..Sessions::default()
-        };
-        Ok((s, None))
-    }
-}
-
-impl Saved {
-    /// The file's bytes.
-    pub fn encode(&self) -> io::Result<Vec<u8>> {
-        let mut bytes = MARK.to_vec();
-        bytes.extend_from_slice(&FORMAT.to_le_bytes());
-        postcard::to_extend(self, bytes).map_err(io::Error::other)
+        })
     }
 }
 
 /// Saves the history at `path` if it changed, after dropping what is past
-/// its keeping; a save that fails is tried again at the next. The history is
-/// copied under the state's lock and encoded and written after, so the
-/// state is not held while megabytes are encoded.
+/// its keeping; a save that fails is tried again at the next. The state is
+/// held only while the history is copied.
 pub async fn save(state: &Shared, path: &Path) {
     let saved = {
         let mut s = state.write();
@@ -1007,26 +961,8 @@ pub async fn save(state: &Shared, path: &Path) {
         }
         s.sessions.saved()
     };
-    let path = path.to_owned();
-    let written = tokio::task::spawn_blocking(move || {
-        let bytes = saved.encode()?;
-        file::replace(&path, &bytes, 0o600)
-    })
-    .await
-    .map_err(|e| e.to_string())
-    .and_then(|r| r.map_err(|e| e.to_string()));
-    if let Err(e) = written {
-        eprintln!("u6e-controller: the client history could not be saved: {e}");
+    if !FILE.save(path, saved).await {
         state.write().sessions.dirty = true;
-    }
-}
-
-/// Saves the history every [`SAVE_EVERY`], for the life of the process.
-pub async fn keep(state: Shared, path: PathBuf) {
-    let mut every = interval(SAVE_EVERY);
-    loop {
-        every.tick().await;
-        save(&state, &path).await;
     }
 }
 
@@ -1034,6 +970,7 @@ pub async fn keep(state: Shared, path: PathBuf) {
 mod tests {
     use super::*;
     use crate::fetch::Server;
+    use std::fs;
     use u6e_proto::msg::{Bss, ClientFlows, Guard, RateMode, Station, Violation};
     use u6e_proto::testing::TestDir;
 
@@ -1850,8 +1787,7 @@ mod tests {
     fn the_history_is_saved_and_a_bad_file_set_aside() {
         let t = TestDir::new();
         let path = t.path().join("history");
-        let (s, aside) = Sessions::load(&path).unwrap();
-        assert_eq!((s.timeline.total(), aside), (0, None));
+        assert_eq!(Sessions::load(&path).unwrap().timeline.total(), 0);
         let mut s = Sessions::default();
         assoc(&mut s, "ap1", 0, T0);
         disassoc(&mut s, "ap1", 0, T0 + 60_000);
@@ -1862,16 +1798,15 @@ mod tests {
             s.event("ap1", &naming(), &e);
         }
         s.radius(&[line(T0, true, Some(1_900_000_000))]);
-        file::replace(&path, &s.encode().unwrap(), 0o600).unwrap();
-        let (back, aside) = Sessions::load(&path).unwrap();
-        assert_eq!(aside, None);
-        assert_eq!(back.encode().unwrap(), s.encode().unwrap());
+        FILE.write(&path, &s.saved()).unwrap();
+        let written = fs::read(&path).unwrap();
+        assert_eq!(written[..6], *b"U6CH\x02\x00");
+        let back = Sessions::load(&path).unwrap();
+        FILE.write(&path, &back.saved()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), written);
         assert_eq!(back.of(&MAC).count(), 2);
         fs::write(&path, b"U6CH\x09\x00garbage").unwrap();
-        let (empty, aside) = Sessions::load(&path).unwrap();
-        assert_eq!(empty.timeline.total(), 0);
-        let aside = aside.unwrap();
-        assert!(aside.contains("history.corrupt-"), "{aside}");
+        assert_eq!(Sessions::load(&path).unwrap().timeline.total(), 0);
         assert!(!path.exists());
     }
 
@@ -1951,7 +1886,7 @@ mod tests {
             (IDENTITIES_MAX, IDENTITIES_MAX)
         );
         assert!(s.recent.len() <= RECENT_MAX);
-        let bytes = s.encode().unwrap().len();
+        let bytes = postcard::to_stdvec(&s.saved()).unwrap().len();
         assert!(bytes < 32 << 20, "{bytes} B");
     }
 }
