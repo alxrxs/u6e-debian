@@ -1,29 +1,29 @@
 //! The agent's side of the rate limits (`u6e-shaper`, a helper on a socket
-//! of the agent's group). The controller gives the whole set
-//! (`SyncLimits`); the agent keeps it across sessions, so the limits stay
-//! while the controller is away, and gives none to the helper until the
-//! controller has given one, so a restarted agent never wipes the NSS's.
-//! Each tick it resolves the set against the AP as the snapshot and sysfs
-//! show it: a client limit on the BSSs of the SSID the client is on now, an
-//! SSID's on its BSSs, every port with its index (a netdev made again has
-//! lost its tree); a client that is not here, or an SSID with no BSS here,
-//! waits. The helper is asked again whenever that changes, also while the
-//! controller is away (between dials), so the limits follow a client that
-//! roams and a BSS made again: then the uplink's tree is not built, and a
-//! limit that needs it waits until the next session syncs again. A set that
-//! is empty starts no helper while there is nothing in place to undo.
+//! of the agent's group). The controller gives the whole set (`SyncLimits`);
+//! the agent keeps it across sessions, so the limits stay while the controller
+//! is away, and gives none to the helper until the controller has given one,
+//! so a restarted agent never wipes the NSS's.
+//!
+//! Each tick resolves the set against the AP as the snapshot and sysfs show
+//! it: a client limit on the BSSs of the SSID the client is on now, an SSID's
+//! on its BSSs, every port with its index (a netdev made again has lost its
+//! tree); a client that is not here, or an SSID with no BSS here, waits. The
+//! helper is asked whenever that changes, also while the controller is away
+//! (between dials): then the uplink's tree is not built, and a limit that
+//! needs it waits for the next session's sync. An empty set starts no helper
+//! while there is nothing in place to undo.
 //!
 //! A sync that built the uplink's tree is confirmed only once the controller
 //! has acknowledged, by TCP, the bytes the agent sent after it: the uplink
-//! still carries the link. Unconfirmed within 10 s, the helper undoes it,
-//! and the same shaping is not tried again until the controller gives a
-//! changed set (the same set a new session gives does not count) or the AP
-//! changes; nor is a shaping the helper could not be asked for or refused.
-//! A confirmation a session ended before expires at the next tick past its
-//! wait, between sessions too.
-//! Once a minute the helper's counters are read: a limit whose classes
-//! counted nothing while the client moved a megabyte in that direction is
-//! not enforced by the NSS, and says so.
+//! still carries the link. Meanwhile nothing else is asked of the helper,
+//! which does one thing at a time. One not confirmed within [`ACKED_WITHIN`],
+//! or whose confirmation fails, the helper undoes; the agent then asks for the
+//! same limits without the tree. What failed, that tree included, is not tried
+//! again until the controller gives another set or the AP changes.
+//!
+//! Every [`COUNT_EVERY`] the helper's counters are read: a limit whose classes
+//! counted nothing while the client moved [`UNCOUNTED`] bytes in that direction
+//! is not enforced by the NSS, and says so.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -40,16 +40,30 @@ use u6e_proto::msg::{
 };
 use u6e_proto::netdev::{self, port_of, vlan, wifi_port};
 use u6e_proto::shaper::{
-    ACKED_WITHIN, ClientSpec, Netdev, Outcome, Reply, Request, SOCKET, STATE, Spec, SsidSpec,
+    ACKED_WITHIN, ClientSpec, Netdev, Outcome, Reply, Request, STATE, Spec, SsidSpec,
 };
 use u6e_proto::text;
 
 /// The longest a sync may take: a tree is about 2 ms a firmware node.
 const WAIT: Duration = Duration::from_secs(10);
+/// How often the counters are read: the helper runs `tc` for each class.
 const COUNT_EVERY: Duration = Duration::from_secs(60);
 /// What a client moves in a direction while its class counts nothing
-/// before that direction is said not to be enforced.
+/// before that direction is said not to be enforced: far past the first
+/// packets of a connection, which the NSS does not see.
 const UNCOUNTED: u64 = 1 << 20;
+/// How often the controller's acknowledgement is looked for, which nothing
+/// announces.
+const ACKED_POLL: Duration = Duration::from_millis(100);
+
+/// The set the controller gave, as it resolved on the AP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Shaping {
+    given: Vec<Limit>,
+    spec: Spec,
+    /// The limits that wait, with why.
+    waiting: Vec<(LimitTarget, String)>,
+}
 
 /// A sync that built the uplink's tree, waiting for its confirmation.
 struct Pending {
@@ -60,33 +74,38 @@ struct Pending {
     wrote: bool,
 }
 
-/// One count: each enforced client's class bytes and station bytes.
+/// One count of the enforced clients.
 struct Count {
     at: Instant,
-    clients: Vec<([u8; 6], u64, u64, u64, u64)>,
+    clients: Vec<Counted>,
+}
+
+/// The bytes a client's classes passed, and those its station received and
+/// sent.
+#[derive(Clone, Copy)]
+struct Counted {
+    mac: [u8; 6],
+    down: u64,
+    up: u64,
+    received: u64,
+    sent: u64,
 }
 
 pub struct Limits {
     socket: PathBuf,
     net: PathBuf,
     given: Option<Vec<Limit>>,
-    synced: Option<Spec>,
+    synced: Option<Shaping>,
     /// The last sync was made with no controller to confirm with.
     away: bool,
-    /// A spec undone for want of a confirmation, or that failed.
-    failed: Option<Spec>,
+    /// What the helper did not do, or whose tree was undone.
+    failed: Option<Shaping>,
     states: Vec<LimitState>,
     /// What this session was sent last.
     sent: Option<Vec<LimitState>>,
     pending: Option<Pending>,
     count: Option<Count>,
     failure: Failures,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Limits::new(SOCKET.into(), "/sys/class/net".into())
-    }
 }
 
 fn state(target: LimitTarget, status: LimitStatus, detail: impl Into<String>) -> LimitState {
@@ -212,8 +231,8 @@ impl Limits {
         }
     }
 
-    /// The controller's `SyncLimits`: the set is kept and synced at once;
-    /// what came of it in the result.
+    /// The controller's `SyncLimits`: the set is kept and synced at once, or
+    /// once the sync before it is confirmed; what came of it in the result.
     pub fn command(
         &mut self,
         id: u64,
@@ -223,21 +242,14 @@ impl Limits {
         if let Err(why) = check_limits(&limits) {
             return CommandResult::new(id, false, &format!("refused: {why}"));
         }
-        // The same set again (each session's first) does not try again a
-        // shaping that failed: only a changed set, or a changed AP, does.
-        if self.given.as_ref() != Some(&limits) {
-            self.failed = None;
+        if self.pending.is_some() && self.given.as_ref() != Some(&limits) {
+            let why = "the change before it is not confirmed yet";
+            let waits = |l: &Limit| state(l.target.clone(), LimitStatus::Waiting, why);
+            self.states = limits.iter().map(waits).collect();
         }
         self.given = Some(limits);
         if let Some(snap) = last {
-            let (spec, _) = resolve(
-                self.given.as_deref().unwrap_or_default(),
-                snap,
-                &netdevs(&self.net),
-            );
-            if self.failed.as_ref() != Some(&spec) {
-                self.sync(snap, false);
-            }
+            self.settle(snap, false);
         }
         let count = |s: LimitStatus| self.states.iter().filter(|x| x.status == s).count();
         let refused = self
@@ -262,117 +274,101 @@ impl Limits {
     /// A tick in a session: the set synced again if the AP changed under
     /// it, and counted once a minute.
     pub fn tick(&mut self, snap: &Snapshot) {
-        self.step(snap, false);
+        self.expire();
+        if !self.settle(snap, false) && self.pending.is_none() && self.count_due() {
+            self.counted(snap);
+        }
     }
 
     /// A tick with no session: the set synced again if the AP changed under
     /// it, the uplink's tree left as it is.
     pub fn tick_away(&mut self, snap: &Snapshot) {
-        self.step(snap, true);
+        self.expire();
+        self.settle(snap, true);
     }
 
-    fn step(&mut self, snap: &Snapshot, away: bool) {
-        // A confirmation the session ended before is expired here, as no
-        // session will look at it again.
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.since.elapsed() >= ACKED_WITHIN)
-        {
-            self.undone();
+    fn count_due(&self) -> bool {
+        let counts =
+            |s: &LimitState| matches!(s.status, LimitStatus::Enforced | LimitStatus::NotEnforced);
+        let last = self.count.as_ref();
+        self.states.iter().any(counts) && last.is_none_or(|c| c.at.elapsed() >= COUNT_EVERY)
+    }
+
+    /// Syncs the set, unless it is in place as it resolves now, failed so, or
+    /// a confirmation is awaited: the helper would keep a second request, and
+    /// the link with it, waiting for the first. Whether it did.
+    fn settle(&mut self, snap: &Snapshot, away: bool) -> bool {
+        let Some(given) = self.given.clone().filter(|_| self.pending.is_none()) else {
+            return false;
+        };
+        let (spec, waiting) = resolve(&given, snap, &netdevs(&self.net));
+        let shaping = Shaping {
+            given,
+            spec,
+            waiting,
+        };
+        let known = Some(&shaping);
+        if self.synced.as_ref() == known || self.failed.as_ref() == known {
+            return false;
         }
-        if self.given.is_none() || self.pending.is_some() {
-            return;
-        }
-        let (spec, _) = resolve(
-            self.given.as_deref().unwrap_or_default(),
-            snap,
-            &netdevs(&self.net),
-        );
-        if self.synced.as_ref() != Some(&spec) && self.failed.as_ref() != Some(&spec) {
-            self.sync(snap, away);
-        } else if !away
-            && self
-                .count
-                .as_ref()
-                .is_none_or(|c| c.at.elapsed() >= COUNT_EVERY)
-            && self
-                .states
-                .iter()
-                .any(|s| s.status == LimitStatus::Enforced || s.status == LimitStatus::NotEnforced)
-        {
-            self.counted(snap);
-        }
+        self.sync(shaping, away);
+        true
     }
 
     fn ask(&self, req: &Request) -> io::Result<(UnixStream, Reply)> {
         local::ask(&self.socket, WAIT, req)
     }
 
-    fn sync(&mut self, snap: &Snapshot, away: bool) {
-        let given = self.given.clone().unwrap_or_default();
-        let (spec, waiting) = resolve(&given, snap, &netdevs(&self.net));
-        // Nothing to make and nothing a helper left to undo: none is started.
-        if given.is_empty() && self.synced.is_none() && !self.socket.with_file_name(STATE).exists()
-        {
-            self.synced = Some(spec);
-            self.states.clear();
-            return;
-        }
-        let req = if away {
-            Request::SyncAway(spec.clone())
+    fn sync(&mut self, shaping: Shaping, away: bool) {
+        self.away = away;
+        self.count = None;
+        let left = || self.socket.with_file_name(STATE).exists();
+        let spec = shaping.spec.clone();
+        let outcomes = if shaping.given.is_empty() && self.synced.is_none() && !left() {
+            // Nothing to make and nothing a helper left to undo.
+            Ok(Vec::new())
         } else {
-            Request::Sync(spec.clone())
-        };
-        let outcomes = match self.ask(&req) {
-            Ok((conn, Reply::Synced { outcomes, confirm })) => {
-                if confirm {
-                    self.pending = Some(Pending {
+            let req = if away {
+                Request::SyncAway(spec)
+            } else {
+                Request::Sync(spec)
+            };
+            match self.ask(&req) {
+                Ok((conn, Reply::Synced { outcomes, confirm })) => {
+                    self.pending = confirm.then(|| Pending {
                         conn,
                         since: Instant::now(),
                         wrote: false,
                     });
+                    Ok(outcomes)
                 }
-                self.failure.note(None);
-                Ok(outcomes)
+                Ok((_, Reply::Refused(why))) => Err(format!("the shaper refused: {why}")),
+                Ok((_, other)) => Err(format!("the shaper answered {other:?}")),
+                Err(e) => Err(format!("no shaper: {e}")),
             }
-            Ok((_, Reply::Refused(why))) => Err(format!("the shaper refused: {why}")),
-            Ok((_, other)) => Err(format!("the shaper answered {other:?}")),
-            Err(e) => Err(format!("no shaper: {e}")),
         };
-        if let Err(e) = &outcomes {
-            self.failure.note(Some(e.clone()));
-        }
+        self.failure.note(outcomes.as_ref().err().cloned());
+        let state_of = |l: &Limit| {
+            let refused = |why: &str| state(l.target.clone(), LimitStatus::Refused, cut(why));
+            let mut waiting = shaping.waiting.iter();
+            if let Some((_, why)) = waiting.find(|(t, _)| *t == l.target) {
+                return state(l.target.clone(), LimitStatus::Waiting, why.clone());
+            }
+            match &outcomes {
+                Ok(o) => match o.iter().find(|o| o.target == l.target) {
+                    Some(o) => from_outcome(o),
+                    None => refused("the shaper did not answer for it"),
+                },
+                Err(e) => refused(e),
+            }
+        };
+        self.states = shaping.given.iter().map(state_of).collect();
         // A failure is not tried again every tick: the next change of the
         // AP or of the set is.
-        if outcomes.is_ok() {
-            self.synced = Some(spec);
-        } else {
-            self.synced = None;
-            self.failed = Some(spec);
-        }
-        self.away = away;
-        self.count = None;
-        self.states = given
-            .iter()
-            .map(|l| {
-                if let Some((_, why)) = waiting.iter().find(|(t, _)| *t == l.target) {
-                    return state(l.target.clone(), LimitStatus::Waiting, why.clone());
-                }
-                let o = outcomes
-                    .as_ref()
-                    .map(|o| o.iter().find(|x| x.target == l.target));
-                match o {
-                    Ok(Some(o)) => from_outcome(o),
-                    Ok(None) => state(
-                        l.target.clone(),
-                        LimitStatus::Refused,
-                        "the shaper did not answer for it",
-                    ),
-                    Err(e) => state(l.target.clone(), LimitStatus::Refused, cut(e)),
-                }
-            })
-            .collect();
+        (self.synced, self.failed) = match outcomes {
+            Ok(_) => (Some(shaping), None),
+            Err(_) => (None, Some(shaping)),
+        };
     }
 
     /// Reads the counters, and says which limits the NSS does not enforce.
@@ -395,47 +391,47 @@ impl Limits {
             at: Instant::now(),
             clients: Vec::new(),
         };
-        let given = self.given.clone().unwrap_or_default();
+        let given = self.given.as_deref().unwrap_or_default();
         for s in &mut self.states {
             let Some(o) = outcomes.iter().find(|o| o.target == s.target && o.ok) else {
                 continue;
             };
             (s.down_bytes, s.up_bytes) = (o.down_bytes, o.up_bytes);
-            let LimitTarget::Client(m) = s.target else {
+            let LimitTarget::Client(mac) = s.target else {
                 continue;
             };
-            let Some(st) = snap.stations.iter().find(|st| st.mac == m) else {
+            let Some(st) = snap.stations.iter().find(|st| st.mac == mac) else {
                 continue;
             };
-            count
-                .clients
-                .push((m, o.down_bytes, o.up_bytes, st.tx_bytes, st.rx_bytes));
+            let now = Counted {
+                mac,
+                down: o.down_bytes,
+                up: o.up_bytes,
+                received: st.tx_bytes,
+                sent: st.rx_bytes,
+            };
+            count.clients.push(now);
             let rate = given.iter().find(|l| l.target == s.target).map(|l| l.rate);
-            let before = prev
-                .as_ref()
-                .and_then(|p| p.clients.iter().find(|c| c.0 == m));
-            let (Some(rate), Some(&(_, d0, u0, tx0, rx0))) = (rate, before) else {
+            let before = prev.iter().flat_map(|p| &p.clients).find(|c| c.mac == mac);
+            let (Some(rate), Some(then)) = (rate, before) else {
                 continue;
             };
-            let moved = |now: u64, then: u64| now.saturating_sub(then);
-            let down = rate.down_kbit.is_some()
-                && moved(st.tx_bytes, tx0) >= UNCOUNTED
-                && o.down_bytes == d0;
-            let up =
-                rate.up_kbit.is_some() && moved(st.rx_bytes, rx0) >= UNCOUNTED && o.up_bytes == u0;
-            if down || up {
-                let (dir, n) = if down {
-                    ("received", moved(st.tx_bytes, tx0))
-                } else {
-                    ("sent", moved(st.rx_bytes, rx0))
-                };
-                s.status = LimitStatus::NotEnforced;
-                let n = text::bytes(n);
-                s.detail = format!("its NSS class counted none of the {n} it {dir} in a minute");
-            } else {
-                s.status = LimitStatus::Enforced;
-                s.detail = o.detail.clone();
+            let mut passed = Vec::new();
+            let received = now.received.saturating_sub(then.received);
+            if rate.down_kbit.is_some() && received >= UNCOUNTED && now.down == then.down {
+                passed.push(format!("{} it received", text::bytes(received)));
             }
+            let sent = now.sent.saturating_sub(then.sent);
+            if rate.up_kbit.is_some() && sent >= UNCOUNTED && now.up == then.up {
+                passed.push(format!("{} it sent", text::bytes(sent)));
+            }
+            (s.status, s.detail) = if passed.is_empty() {
+                (LimitStatus::Enforced, o.detail.clone())
+            } else {
+                let passed = passed.join(" or the ");
+                let detail = format!("its NSS classes counted none of the {passed} in a minute");
+                (LimitStatus::NotEnforced, detail)
+            };
         }
         self.count = Some(count);
         self.failure.note(None);
@@ -470,47 +466,65 @@ impl Limits {
     /// When a waiting confirmation is to be looked at again.
     pub fn deadline(&self) -> Option<Instant> {
         let p = self.pending.as_ref()?;
-        Some((Instant::now() + Duration::from_millis(100)).min(p.since + ACKED_WITHIN))
+        Some((Instant::now() + ACKED_POLL).min(p.since + ACKED_WITHIN))
     }
 
     /// Confirms a sync once `unacked` (the link's bytes the controller has
     /// not acknowledged) is none after the session wrote; past the wait,
     /// lets the helper undo it.
     pub fn confirm(&mut self, unacked: io::Result<usize>) {
-        let Some(p) = &mut self.pending else {
-            return;
+        let acked = matches!(unacked, Ok(0));
+        let Some(p) = self.pending.as_mut().filter(|p| p.wrote && acked) else {
+            return self.expire();
         };
-        if p.wrote && matches!(unacked, Ok(0)) {
-            let mut p = self.pending.take().expect("pending");
-            let done = write_frame(&mut p.conn, &Request::Confirm)
-                .and_then(|()| read_frame::<_, Reply>(&mut p.conn));
-            match done {
-                Ok(Reply::Done) => {}
-                other => self
-                    .failure
-                    .note(Some(format!("the shaper's confirmation: {other:?}"))),
-            }
-        } else if p.since.elapsed() >= ACKED_WITHIN {
-            self.undone();
+        let done = write_frame(&mut p.conn, &Request::Confirm)
+            .and_then(|()| read_frame::<_, Reply>(&mut p.conn));
+        match done {
+            Ok(Reply::Done) => self.pending = None,
+            Ok(other) => self.undone(&format!("undone: the shaper answered {other:?}")),
+            Err(e) => self.undone(&format!("undone: the shaper took no confirmation: {e}")),
         }
     }
 
-    /// A sync the controller did not confirm in time: the helper undoes it,
-    /// and the same shaping is not tried again until the set or the AP
-    /// changes.
-    fn undone(&mut self) {
-        self.pending = None;
-        self.failed = self.synced.take();
-        let why = "undone: the controller did not hear the AP once its shaper tree was in place";
-        eprintln!("u6e-agent: rate limits: {why}");
-        for s in self
-            .states
-            .iter_mut()
-            .filter(|s| s.status == LimitStatus::Enforced)
-        {
-            s.status = LimitStatus::Refused;
-            s.detail = why.into();
+    /// Gives up a confirmation past its wait, one whose session ended too.
+    fn expire(&mut self) {
+        let late = |p: &Pending| p.since.elapsed() >= ACKED_WITHIN;
+        if self.pending.as_ref().is_some_and(late) {
+            self.undone(
+                "undone: the controller did not hear the AP once its shaper tree was in place",
+            );
         }
+    }
+
+    /// A sync that was not confirmed. With its connection gone the helper puts
+    /// back the shaping before it, which may be another set's: this one is
+    /// asked for again without the uplink's tree, and not tried with it until
+    /// the set or the AP changes.
+    fn undone(&mut self, why: &str) {
+        eprintln!("u6e-agent: rate limits: {why}");
+        self.pending = None;
+        let Some(shaping) = self.synced.clone() else {
+            return;
+        };
+        if self.given.as_ref() == Some(&shaping.given) {
+            let before = std::mem::take(&mut self.states);
+            self.sync(shaping.clone(), true);
+            let was = |t: &LimitTarget| {
+                let enforced = |b: &LimitState| b.target == *t && b.status == LimitStatus::Enforced;
+                before.iter().any(enforced)
+            };
+            if self.synced.is_some() {
+                for s in &mut self.states {
+                    if s.status == LimitStatus::Refused && was(&s.target) {
+                        s.detail = cut(why);
+                    }
+                }
+            }
+        } else {
+            // The set given meanwhile is synced at the next tick.
+            self.synced = None;
+        }
+        self.failed = Some(shaping);
     }
 }
 
@@ -682,6 +696,49 @@ mod tests {
         (path, rx)
     }
 
+    /// The helper's answer to `req`: every client limit made but, away, one
+    /// that needs the uplink's tree (an upload's), and `confirm` of a sync
+    /// that built it.
+    fn answer(req: &Request, confirm: bool) -> Reply {
+        let (spec, away) = match req {
+            Request::Sync(spec) => (spec, false),
+            Request::SyncAway(spec) => (spec, true),
+            _ => return Reply::Counters(Vec::new()),
+        };
+        let outcome = |c: &ClientSpec| Outcome {
+            ok: !(confirm && away && c.rate.up_kbit.is_some()),
+            ..ok(LimitTarget::Client(c.mac))
+        };
+        Reply::Synced {
+            outcomes: spec.clients.iter().map(outcome).collect(),
+            confirm: confirm && !away,
+        }
+    }
+
+    /// A helper that makes every limit, nothing to confirm.
+    fn making(t: &TestDir) -> (PathBuf, Receiver<Request>) {
+        helper(t, |req, c| write_frame(c, &answer(&req, false)).unwrap())
+    }
+
+    /// A helper whose syncs build the uplink's tree. It tells the test how
+    /// each ended: whether it was asked to keep it, which it answers unless
+    /// it is `mute`.
+    fn building(t: &TestDir, mute: bool) -> (PathBuf, Receiver<Request>, Receiver<bool>) {
+        let (tx, ends) = channel();
+        let (path, rx) = helper(t, move |req, c| {
+            let reply = answer(&req, true);
+            write_frame(c, &reply).unwrap();
+            if matches!(reply, Reply::Synced { confirm: true, .. }) {
+                let kept = matches!(read_frame(c), Ok(Request::Confirm));
+                tx.send(kept).unwrap();
+                if kept && !mute {
+                    write_frame(c, &Reply::Done).unwrap();
+                }
+            }
+        });
+        (path, rx, ends)
+    }
+
     fn ok(target: LimitTarget) -> Outcome {
         Outcome {
             target,
@@ -696,23 +753,7 @@ mod tests {
     fn nothing_is_synced_before_the_controller_gives_a_set_and_then_on_a_change() {
         let t = TestDir::new();
         let net = sysfs(&t, &DEVS);
-        let (sock, rx) = helper(&t, |req, c| {
-            let reply = match req {
-                Request::Sync(spec) => {
-                    let outcomes = spec
-                        .clients
-                        .iter()
-                        .map(|c| ok(LimitTarget::Client(c.mac)))
-                        .collect();
-                    Reply::Synced {
-                        outcomes,
-                        confirm: false,
-                    }
-                }
-                _ => Reply::Counters(Vec::new()),
-            };
-            write_frame(c, &reply).unwrap();
-        });
+        let (sock, rx) = making(&t);
         let mut l = Limits::new(sock, net.clone());
         l.tick(&snap());
         assert!(l.update().is_none());
@@ -762,26 +803,10 @@ mod tests {
         assert!(l.update().is_some());
     }
 
-    /// A helper's answer to a sync, made away or not: every client limit
-    /// enforced, nothing to confirm.
-    fn enforced(req: &Request) -> Reply {
-        match req {
-            Request::Sync(spec) | Request::SyncAway(spec) => Reply::Synced {
-                outcomes: spec
-                    .clients
-                    .iter()
-                    .map(|c| ok(LimitTarget::Client(c.mac)))
-                    .collect(),
-                confirm: false,
-            },
-            _ => Reply::Counters(Vec::new()),
-        }
-    }
-
     #[test]
     fn away_the_limits_follow_the_ap_and_the_next_session_syncs_them_again() {
         let t = TestDir::new();
-        let (sock, rx) = helper(&t, |req, c| write_frame(c, &enforced(&req)).unwrap());
+        let (sock, rx) = making(&t);
         let mut l = Limits::new(sock, sysfs(&t, &DEVS));
         // Nothing is kept before the controller gives a set.
         l.tick_away(&snap());
@@ -842,7 +867,7 @@ mod tests {
     #[test]
     fn an_empty_set_starts_no_helper_unless_one_left_shaping_in_place() {
         let t = TestDir::new();
-        let (sock, rx) = helper(&t, |req, c| write_frame(c, &enforced(&req)).unwrap());
+        let (sock, rx) = making(&t);
         let mut l = Limits::new(sock.clone(), sysfs(&t, &DEVS));
         let r = l.command(1, Vec::new(), Some(&snap()));
         assert!(
@@ -881,36 +906,17 @@ mod tests {
         assert_eq!(s[0].status, LimitStatus::Refused);
     }
 
+    /// C1's upload limited, which takes the uplink's tree.
+    fn upload(kbit: u32) -> Vec<Limit> {
+        vec![limit(LimitTarget::Client(C1), None, Some(kbit))]
+    }
+
     #[test]
     fn a_tree_is_confirmed_only_once_the_controller_acknowledged() {
         let t = TestDir::new();
-        let (sock, rx) = helper(&t, |req, c| {
-            if let Request::Sync(spec) = req {
-                let outcomes = spec
-                    .clients
-                    .iter()
-                    .map(|c| ok(LimitTarget::Client(c.mac)))
-                    .collect();
-                write_frame(
-                    c,
-                    &Reply::Synced {
-                        outcomes,
-                        confirm: true,
-                    },
-                )
-                .unwrap();
-                if let Ok(Request::Confirm) = read_frame::<_, Request>(c) {
-                    write_frame(c, &Reply::Done).unwrap();
-                }
-            }
-        });
+        let (sock, _rx, ends) = building(&t, false);
         let mut l = Limits::new(sock, sysfs(&t, &DEVS));
-        l.command(
-            1,
-            vec![limit(LimitTarget::Client(C1), None, Some(1_000))],
-            Some(&snap()),
-        );
-        let _ = rx.recv();
+        l.command(1, upload(1_000), Some(&snap()));
         assert!(l.deadline().is_some());
         // Bytes not acknowledged yet, or nothing written since: no confirmation.
         l.confirm(Ok(0));
@@ -918,87 +924,137 @@ mod tests {
         l.confirm(Ok(120));
         assert!(l.pending.is_some());
         l.confirm(Ok(0));
+        assert_eq!(ends.recv(), Ok(true));
         assert!(l.pending.is_none() && l.deadline().is_none());
         assert_eq!(l.states[0].status, LimitStatus::Enforced);
     }
 
+    /// The helper went back to the shaping before, so the limits that need no
+    /// tree are asked for again without it.
     #[test]
     fn an_unconfirmed_tree_is_undone_and_not_tried_again_until_a_new_set() {
         let t = TestDir::new();
-        let (sock, rx) = helper(&t, |req, c| {
-            if let Request::Sync(spec) = req {
-                let outcomes = spec
-                    .clients
-                    .iter()
-                    .map(|c| ok(LimitTarget::Client(c.mac)))
-                    .collect();
-                write_frame(
-                    c,
-                    &Reply::Synced {
-                        outcomes,
-                        confirm: true,
-                    },
-                )
-                .unwrap();
-            }
-        });
+        let (sock, rx, ends) = building(&t, false);
+        let mut both = snap();
+        both.stations.push(station(C2, 0));
         let mut l = Limits::new(sock, sysfs(&t, &DEVS));
-        let set = vec![limit(LimitTarget::Client(C1), None, Some(1_000))];
-        l.command(1, set.clone(), Some(&snap()));
-        let _ = rx.recv();
+        let mut set = upload(1_000);
+        set.push(limit(LimitTarget::Client(C2), Some(500), None));
+        l.command(1, set.clone(), Some(&both));
+        assert!(matches!(rx.recv(), Ok(Request::Sync(_))));
         l.pending.as_mut().unwrap().since -= ACKED_WITHIN;
         l.wrote();
         l.confirm(Ok(77));
+        assert_eq!(ends.recv(), Ok(false));
+        assert!(matches!(rx.recv(), Ok(Request::SyncAway(_))));
         assert!(l.pending.is_none());
-        assert_eq!(l.states[0].status, LimitStatus::Refused);
+        let status: Vec<_> = l.states.iter().map(|s| s.status).collect();
+        assert_eq!(status, [LimitStatus::Refused, LimitStatus::Enforced]);
         assert!(l.states[0].detail.starts_with("undone"));
-        l.tick(&snap());
-        assert!(
-            rx.try_recv().is_err(),
-            "the same shaping is not tried again"
-        );
-        // A reconnect's controller gives the same set: still not.
+        // Not again for the same shaping, nor for the same set from a
+        // reconnect's controller.
+        l.tick(&both);
+        assert_eq!(rx.try_recv(), Ok(Request::Counters));
         l.session();
-        l.command(2, set, Some(&snap()));
+        l.command(2, set, Some(&both));
+        l.tick(&both);
+        assert!(rx.try_recv().is_err());
+        l.command(3, upload(900), Some(&both));
+        assert!(matches!(rx.recv(), Ok(Request::Sync(_))), "a new set is");
+    }
+
+    /// A helper that does not say it kept the tree may have undone it.
+    #[test]
+    fn a_confirmation_the_helper_does_not_answer_is_an_undoing() {
+        let t = TestDir::new();
+        let (sock, rx, ends) = building(&t, true);
+        let mut l = Limits::new(sock, sysfs(&t, &DEVS));
+        l.command(1, upload(1_000), Some(&snap()));
+        l.wrote();
+        l.confirm(Ok(0));
+        assert_eq!(ends.recv(), Ok(true));
+        assert!(matches!(rx.recv(), Ok(Request::Sync(_))));
+        assert!(matches!(rx.recv(), Ok(Request::SyncAway(_))));
+        assert_eq!(l.states[0].status, LimitStatus::Refused);
+        assert!(l.states[0].detail.contains("no confirmation"));
+    }
+
+    /// A set that comes while a tree waits for its confirmation is not asked
+    /// for before that: the helper would keep the link waiting.
+    #[test]
+    fn a_set_given_while_a_tree_waits_is_synced_after_it() {
+        let t = TestDir::new();
+        let (sock, rx, ends) = building(&t, false);
+        let mut l = Limits::new(sock, sysfs(&t, &DEVS));
+        l.command(1, upload(1_000), Some(&snap()));
+        assert!(rx.recv().is_ok());
+        let start = Instant::now();
+        let r = l.command(2, upload(900), Some(&snap()));
+        assert_eq!(r.detail, "0 enforced, 1 waiting, 0 refused");
         l.tick(&snap());
-        assert!(rx.try_recv().is_err(), "nor for the same set again");
-        let other = vec![limit(LimitTarget::Client(C1), None, Some(900))];
-        l.command(3, other, Some(&snap()));
-        assert!(rx.recv().is_ok(), "a new set is");
+        assert!(rx.try_recv().is_err() && start.elapsed() < WAIT / 2);
+        l.wrote();
+        l.confirm(Ok(0));
+        assert_eq!(ends.recv(), Ok(true));
+        l.tick(&snap());
+        let Ok(Request::Sync(spec)) = rx.recv() else {
+            panic!()
+        };
+        assert_eq!(spec.clients[0].rate.up_kbit, Some(900));
+        assert_eq!(l.states[0].status, LimitStatus::Enforced);
     }
 
     #[test]
     fn a_confirmation_the_session_left_waiting_expires_away() {
         let t = TestDir::new();
-        let (sock, rx) = helper(&t, |req, c| {
-            if let Request::Sync(spec) = req {
-                let outcomes = spec
-                    .clients
-                    .iter()
-                    .map(|c| ok(LimitTarget::Client(c.mac)))
-                    .collect();
-                let confirm = true;
-                write_frame(c, &Reply::Synced { outcomes, confirm }).unwrap();
-            }
-        });
+        let (sock, rx, ends) = building(&t, false);
         let mut l = Limits::new(sock, sysfs(&t, &DEVS));
-        let set = vec![limit(LimitTarget::Client(C1), None, Some(1_000))];
-        l.command(1, set, Some(&snap()));
-        let _ = rx.recv();
+        l.command(1, upload(1_000), Some(&snap()));
+        assert!(rx.recv().is_ok());
         // The session ends before the controller acknowledged anything.
         l.tick_away(&snap());
         assert!(l.pending.is_some(), "it waits its time");
         l.pending.as_mut().unwrap().since -= ACKED_WITHIN;
         l.tick_away(&snap());
+        assert_eq!(ends.recv(), Ok(false));
         assert!(l.pending.is_none());
         assert!(l.states[0].detail.starts_with("undone"));
+        assert!(matches!(rx.recv(), Ok(Request::SyncAway(_))));
         let mut roamed = snap();
         roamed.stations[0].bss = 2;
         l.tick_away(&roamed);
-        assert!(
-            matches!(rx.recv().unwrap(), Request::SyncAway(_)),
+        let Ok(Request::SyncAway(spec)) = rx.recv() else {
+            panic!()
+        };
+        assert_eq!(
+            spec.ssids[0].ssid, "guest",
             "the limits follow the AP again"
         );
+    }
+
+    /// What failed is remembered only as long as it is what is wanted: once
+    /// another shaping took its place, it is tried again.
+    #[test]
+    fn a_shaping_that_failed_is_tried_again_after_another() {
+        let t = TestDir::new();
+        let mut first = true;
+        let (sock, rx) = helper(&t, move |req, c| {
+            let reply = if std::mem::take(&mut first) {
+                Reply::Refused("busy".into())
+            } else {
+                answer(&req, false)
+            };
+            write_frame(c, &reply).unwrap();
+        });
+        let mut l = Limits::new(sock, sysfs(&t, &DEVS));
+        l.command(1, upload(1_000), Some(&snap()));
+        let mut roamed = snap();
+        roamed.stations[0].bss = 2;
+        for s in [&roamed, &snap()] {
+            l.tick_away(s);
+            assert_eq!(l.states[0].status, LimitStatus::Enforced);
+        }
+        assert_eq!(rx.try_iter().count(), 3);
     }
 
     #[test]
@@ -1024,14 +1080,16 @@ mod tests {
         let mut s = snap();
         l.command(
             1,
-            vec![limit(LimitTarget::Client(C1), Some(1_000), None)],
+            vec![limit(LimitTarget::Client(C1), Some(1_000), Some(500))],
             Some(&s),
         );
         l.tick(&s);
         assert!(l.count.is_some());
-        // A minute on: 5 MB to the client, nothing through its class.
+        // A minute on: 5 MB to the client and 2 from it, nothing through its
+        // classes.
         l.count.as_mut().unwrap().at -= COUNT_EVERY;
         s.stations[0].tx_bytes += 5 << 20;
+        s.stations[0].rx_bytes += 2 << 20;
         l.tick(&s);
         assert_eq!(
             l.states[0].status,
@@ -1039,7 +1097,11 @@ mod tests {
             "{:?}",
             l.states[0]
         );
-        assert!(l.states[0].detail.contains("received"));
+        assert_eq!(
+            l.states[0].detail,
+            "its NSS classes counted none of the 5.2 MB it received or the 2.1 MB it sent in a \
+             minute"
+        );
         // Its class counts again: enforced, with its bytes.
         l.count.as_mut().unwrap().at -= COUNT_EVERY;
         s.stations[0].tx_bytes += 5 << 20;

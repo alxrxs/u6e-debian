@@ -153,10 +153,10 @@ The controller gives the whole set of limits; [u6e-shaper](../u6e-shaper/README.
 
 - **Kept across sessions**, so the limits stay while the controller is away. None is given to the helper before the controller's first set, so a restarted agent never wipes the NSS's limits.
 - **Resolved each tick** against the access point: a client limit on the BSSs of the SSID the client is on now, an SSID's on its BSSs, every port with its interface index. A client that is not here, or an SSID with no BSS here, waits. The helper is asked again whenever that changes, also between sessions (then without building the uplink's tree, which the next session's sync builds).
-- **The uplink's tree is confirmed by the link.** A sync that built the uplink's tree is confirmed only once the controller has acknowledged, by TCP, the bytes the agent sent after it, within 10 s. Unconfirmed, the helper undoes it.
+- **The uplink's tree is confirmed by the link.** A sync that built the uplink's tree is confirmed only once the controller has acknowledged, by TCP, the bytes the agent sent after it, within 10 s. Unconfirmed, the helper undoes it, and the agent asks for the same limits without the tree: those that need it are refused, the rest hold. A set that comes meanwhile waits for the confirmation.
 - **No retry loops.** A failed or unconfirmed sync is not tried again until the controller gives a changed set (not the same set a new session gives) or the access point changes. A confirmation left waiting by a session that ended expires at the next tick.
 - **No helper for nothing.** An empty set starts no helper while nothing is in place.
-- **State per limit**, sent when it changes: enforced with its classes' bytes, waiting, refused, or not enforced when its classes counted nothing while the client moved a megabyte in that direction over a minute.
+- **State per limit**, sent when it changes: enforced with its classes' bytes, waiting, refused, or not enforced when its classes counted nothing while the client moved a megabyte in that direction over a minute (either direction, or both, is named).
 
 ## Client guards
 
