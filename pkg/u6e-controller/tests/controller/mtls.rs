@@ -71,8 +71,7 @@ fn without_certificate() -> Arc<ClientConfig> {
 fn scrape(addr: SocketAddr, config: Arc<ClientConfig>) -> Result<(String, Vec<u8>), String> {
     let name = ServerName::try_from(NAME).unwrap();
     let conn = ClientConnection::new(config, name).map_err(|e| e.to_string())?;
-    let sock = TcpStream::connect(addr).map_err(|e| e.to_string())?;
-    sock.set_read_timeout(Some(WAIT)).unwrap();
+    let sock = Sock::connect(addr).map_err(|e| e.to_string())?;
     let mut tls = StreamOwned::new(conn, sock);
     let ask = "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     tls.write_all(ask.as_bytes()).map_err(|e| e.to_string())?;
@@ -121,13 +120,7 @@ fn metrics_are_served_to_the_admitted_scraper_alone() {
     }
     assert!(scrape(r.c.metrics, without_certificate()).is_err());
     // Plain HTTP gets no answer of HTTP.
-    let mut plain = TcpStream::connect(r.c.metrics).unwrap();
-    plain.set_read_timeout(Some(WAIT)).unwrap();
-    write!(
-        plain,
-        "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
+    let mut plain = open(r.c.metrics, "GET /metrics HTTP/1.1", "", 0, &[]);
     let mut answer = Vec::new();
     let _ = plain.read_to_end(&mut answer);
     assert!(!answer.starts_with(b"HTTP"), "{answer:?}");

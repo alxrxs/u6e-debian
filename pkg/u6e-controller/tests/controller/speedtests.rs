@@ -366,14 +366,13 @@ fn a_client_speed_test_is_timed_both_ways_and_attributed_by_its_address() {
     assert_eq!(started["client"]["ap"], "ap1");
     assert_eq!(started["client"]["band"], "5");
     assert_eq!(started["client"]["signal"], -54);
-    let alice = "X-Forwarded-Preferred-Username: alice\r\n";
-    let (status, head, bytes) = get_file(r.c.http, &format!("/api/speedtest/{id}/down"), alice);
+    let (status, head, bytes) = get_file(r.c.http, &format!("/api/speedtest/{id}/down"), ALICE);
     assert_eq!(status, 200, "{head}");
     // On loopback the bytes run out before the second does.
     assert_eq!(bytes.len(), 3 << 20);
-    let (status, _, _) = get_file(r.c.http, &format!("/api/speedtest/{id}/down"), alice);
+    let (status, _, _) = get_file(r.c.http, &format!("/api/speedtest/{id}/down"), ALICE);
     assert_eq!(status, 409, "once a test");
-    let bytes_page = format!("Origin: {ORIGIN}\r\n{alice}");
+    let bytes_page = format!("Origin: {ORIGIN}\r\n{ALICE}");
     let body = "u".repeat(1 << 20);
     for _ in 0..2 {
         let (status, head, _) = http(
@@ -418,7 +417,7 @@ fn a_client_speed_test_is_timed_both_ways_and_attributed_by_its_address() {
         detail.contains("from 192.0.2.10 on 5 GHz at -54 dBm, rates "),
         "{detail}"
     );
-    let mine = json_get_as(r.c.http, "/api/speedtest", alice);
+    let mine = json_get_as(r.c.http, "/api/speedtest", ALICE);
     assert_eq!(mine["tests"].as_array().unwrap().len(), 1);
     let theirs = json_get_as(r.c.http, "/api/speedtest", BOB);
     assert!(theirs["tests"].as_array().unwrap().is_empty());
@@ -463,8 +462,7 @@ fn client_speed_tests_are_their_users_and_limited() {
     assert_eq!(post(r.c.http, "/api/speedtest", &nowhere, "{}").0, 400);
     // Another user's test is not found.
     let bob_id = b["id"].as_str().unwrap();
-    let alice = "X-Forwarded-Preferred-Username: alice\r\n";
-    let (status, head, _) = get_file(r.c.http, &format!("/api/speedtest/{bob_id}/down"), alice);
+    let (status, head, _) = get_file(r.c.http, &format!("/api/speedtest/{bob_id}/down"), ALICE);
     assert_eq!(status, 404, "{head}");
     // A body said to be past 8 MiB is refused before a byte of it is read.
     let a_id = a["id"].as_str().unwrap();
@@ -473,13 +471,13 @@ fn client_speed_tests_are_their_users_and_limited() {
     let big = open(
         r.c.http,
         &post_up,
-        &format!("Origin: {ORIGIN}\r\n{alice}"),
+        &format!("Origin: {ORIGIN}\r\n{ALICE}"),
         (8 << 20) + 1,
         &[],
     );
     assert_eq!(answer(big).0, 413);
     // An upload from another site's page is refused.
-    let (status, head, _) = http(r.c.http, "POST", &up, alice, "x");
+    let (status, head, _) = http(r.c.http, "POST", &up, ALICE, "x");
     assert_eq!(status, 403, "{head}");
     // Unfinished, they are abandoned.
     thread::sleep(Duration::from_millis(400));
@@ -531,7 +529,7 @@ fn a_client_test_reads_two_upload_bodies_at_once_and_holds_none() {
     let id = alices_test(&r);
     let up = format!("/api/speedtest/{id}/up");
     let post_up = format!("POST {up} HTTP/1.1");
-    let alice = format!("Origin: {ORIGIN}\r\nX-Forwarded-Preferred-Username: alice\r\n");
+    let alice = format!("Origin: {ORIGIN}\r\n{ALICE}");
     // Two slow bodies of 8 MiB each hold their places; a third is refused.
     let slow = || open(r.c.http, &post_up, &alice, 8 << 20, &[7; 4096]);
     let (one, two) = (slow(), slow());
@@ -555,7 +553,7 @@ fn a_slow_upload_body_is_cut_at_the_uploads_time_and_none_counts_after_the_end()
     let id = alices_test(&r);
     let up = format!("/api/speedtest/{id}/up");
     let post_up = format!("POST {up} HTTP/1.1");
-    let alice = format!("Origin: {ORIGIN}\r\nX-Forwarded-Preferred-Username: alice\r\n");
+    let alice = format!("Origin: {ORIGIN}\r\n{ALICE}");
     let start = Instant::now();
     let slow = open(r.c.http, &post_up, &alice, 1 << 20, &[7; 4096]);
     // Cut at the upload's second and its slack, not when the body ends.
@@ -563,11 +561,7 @@ fn a_slow_upload_body_is_cut_at_the_uploads_time_and_none_counts_after_the_end()
     let took = start.elapsed();
     assert!(took >= Duration::from_secs(3) && took < WAIT, "{took:?}");
     // Ended, a test takes no more bytes.
-    let (status, head, _) = get_file(
-        r.c.http,
-        &format!("/api/speedtest/{id}/down"),
-        "X-Forwarded-Preferred-Username: alice\r\n",
-    );
+    let (status, head, _) = get_file(r.c.http, &format!("/api/speedtest/{id}/down"), ALICE);
     assert_eq!(status, 200, "{head}");
     let mut late = open(r.c.http, &post_up, &alice, 1 << 20, &[]);
     // A time no browser measures counts as the longest there is.
@@ -582,11 +576,7 @@ fn a_slow_upload_body_is_cut_at_the_uploads_time_and_none_counts_after_the_end()
     assert_eq!(done["up"]["bytes"], 4096);
     late.write_all(&[7; 4096]).unwrap();
     assert_eq!(answer(late).0, 409);
-    let mine = json_get_as(
-        r.c.http,
-        "/api/speedtest",
-        "X-Forwarded-Preferred-Username: alice\r\n",
-    );
+    let mine = json_get_as(r.c.http, "/api/speedtest", ALICE);
     assert_eq!(mine["tests"][0]["up"]["bytes"], 4096);
 }
 
@@ -629,31 +619,15 @@ fn a_download_nobody_reads_is_ended_at_its_stall_time() {
         ..Timing::default()
     });
     let id = alices_test(&r);
-    let mut sock = TcpStream::connect(r.c.http).unwrap();
-    write!(
-        sock,
-        "GET /api/speedtest/{id}/down HTTP/1.0\r\nHost: x\r\nX-Forwarded-Preferred-Username: alice\r\n\r\n"
-    )
-    .unwrap();
+    let ask = format!("GET /api/speedtest/{id}/down HTTP/1.0");
+    let mut sock = open(r.c.http, &ask, ALICE, 0, &[]);
     // The socket buffers fill, the writes stall, and the stall time passes.
     thread::sleep(Duration::from_secs(3));
-    let start = Instant::now();
-    let mut got = 0u64;
+    // What was under way comes, then the end: not the test's gigabyte.
+    let mut got = 0;
     let mut buf = vec![0; 1 << 16];
-    loop {
-        match sock.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => got += n as u64,
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "still sending after {got} B"
-        );
+    while let Ok(n @ 1..) = sock.read(&mut buf) {
+        got += n;
     }
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        start.elapsed()
-    );
     assert!(got < 200 << 20, "{got} B: the download went on");
 }

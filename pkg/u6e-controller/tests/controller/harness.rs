@@ -206,6 +206,41 @@ fn launch(
     }
 }
 
+/// A connection each read of which waits [`WAIT`] at most. A signal ends a read
+/// that has a time limit, whatever its handler was set up with (signal(7)), and
+/// every child process a test of this program started sends one as it ends: the
+/// read goes on.
+pub struct Sock(pub TcpStream);
+
+impl Sock {
+    pub fn connect(addr: SocketAddr) -> io::Result<Sock> {
+        let sock = TcpStream::connect(addr)?;
+        sock.set_read_timeout(Some(WAIT))?;
+        Ok(Sock(sock))
+    }
+}
+
+impl Read for Sock {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.0.read(buf) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                r => return r,
+            }
+        }
+    }
+}
+
+impl Write for Sock {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 /// Polls `cond` until it holds.
 pub fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
     let start = Instant::now();

@@ -120,9 +120,11 @@ fn the_guards_are_seeded_then_set_up() {
 /// table: the AP is given the mode alone.
 #[test]
 fn no_seed_before_the_leases_are_read() {
-    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = gone.local_addr().unwrap();
-    drop(gone);
+    // It hangs up on every read. A port let go of could be another test's by
+    // the time it is read, and answer.
+    let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = mute.local_addr().unwrap();
+    thread::spawn(move || mute.incoming().for_each(drop));
     let dir = TestDir::new();
     let extra = format!("[leases]\nexporters = [\"{addr}\"]\n[guards]\nenforce = [42]\n");
     let r = configured(Timing::default(), dir.path(), &extra);

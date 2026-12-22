@@ -6,9 +6,10 @@ use super::*;
 /// The headers of the UI's own page asking for an action.
 pub const SAME_SITE: &str =
     "Content-Type: application/json\r\nOrigin: https://wifi.example.org\r\n";
-/// The headers the sign-in proxy sets for an admin, and for another user.
+/// The headers the sign-in proxy sets for an admin, and for users who are none.
 pub const ADMIN: &str =
     "X-Auth-Request-Groups: staff,wifi-admins\r\nX-Forwarded-Preferred-Username: alice\r\n";
+pub const ALICE: &str = "X-Forwarded-Preferred-Username: alice\r\n";
 pub const BOB: &str = "X-Forwarded-Preferred-Username: bob\r\n";
 
 /// The headers of an admin on the UI's own page, and of another user there.
@@ -22,9 +23,8 @@ pub fn by_a_viewer() -> String {
 
 /// Sends the request `ask` (its method, path and version) with the header lines `headers`, saying a body
 /// of `len` bytes, of which `part` follows; the connection, unread.
-pub fn open(addr: SocketAddr, ask: &str, headers: &str, len: usize, part: &[u8]) -> TcpStream {
-    let mut sock = TcpStream::connect(addr).unwrap();
-    sock.set_read_timeout(Some(WAIT)).unwrap();
+pub fn open(addr: SocketAddr, ask: &str, headers: &str, len: usize, part: &[u8]) -> Sock {
+    let mut sock = Sock::connect(addr).unwrap();
     let head = format!(
         "{ask}\r\nHost: test\r\nConnection: close\r\n{headers}\
          Content-Length: {len}\r\n\r\n"
@@ -35,7 +35,7 @@ pub fn open(addr: SocketAddr, ask: &str, headers: &str, len: usize, part: &[u8])
 
 /// The answer on `sock`: its status, its status line and headers in lower
 /// case, and its body.
-pub fn answer(mut sock: TcpStream) -> (u16, String, Vec<u8>) {
+pub fn answer(mut sock: Sock) -> (u16, String, Vec<u8>) {
     let mut all = Vec::new();
     sock.read_to_end(&mut all).unwrap();
     let at = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
@@ -101,15 +101,14 @@ pub const ADMIN_PAGE: [(&str, &str); 3] = [
 pub const VIEWER_PAGE: [(&str, &str); 2] = [("host", "wifi.example.org"), ("origin", ORIGIN)];
 
 /// A WebSocket client of the web listener.
-pub struct Ui(pub tungstenite::WebSocket<TcpStream>);
+pub struct Ui(pub tungstenite::WebSocket<Sock>);
 
 impl Ui {
     pub fn open(
         addr: SocketAddr,
         headers: &[(&'static str, &str)],
     ) -> Result<Ui, tungstenite::Error> {
-        let sock = TcpStream::connect(addr).unwrap();
-        sock.set_read_timeout(Some(WAIT)).unwrap();
+        let sock = Sock::connect(addr).unwrap();
         let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
         for (k, v) in headers {
             req.headers_mut().insert(*k, v.parse().unwrap());

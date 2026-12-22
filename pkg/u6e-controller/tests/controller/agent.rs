@@ -3,7 +3,7 @@ use super::*;
 /// The agent end of the link.
 pub struct Agent {
     pub conn: ClientConnection,
-    pub sock: TcpStream,
+    pub sock: Sock,
     pub buf: Vec<u8>,
     /// The blocks each sync the controller sent set, answered.
     pub syncs: Vec<Vec<[u8; 6]>>,
@@ -18,8 +18,7 @@ impl Agent {
     /// the controller shows at the first read.
     pub fn dial(addr: SocketAddr, pem: &str) -> io::Result<Agent> {
         let config = tls::client_config(&identity(pem), identity(KEY_CONTROLLER).public_key());
-        let mut sock = TcpStream::connect(addr)?;
-        sock.set_read_timeout(Some(WAIT))?;
+        let mut sock = Sock::connect(addr)?;
         let name = ServerName::try_from("controller").unwrap();
         let mut conn = ClientConnection::new(config, name).map_err(io::Error::other)?;
         while conn.is_handshaking() {
@@ -105,7 +104,7 @@ impl Agent {
     /// Asserts the agent is sent nothing for `wait` but what the controller
     /// sends of its own accord.
     pub fn hears_nothing(&mut self, wait: Duration) {
-        self.sock.set_read_timeout(Some(wait)).unwrap();
+        self.sock.0.set_read_timeout(Some(wait)).unwrap();
         let start = Instant::now();
         while start.elapsed() < wait {
             match self.recv() {
@@ -118,7 +117,7 @@ impl Agent {
                 Err(e) => panic!("{e}"),
             }
         }
-        self.sock.set_read_timeout(Some(WAIT)).unwrap();
+        self.sock.0.set_read_timeout(Some(WAIT)).unwrap();
     }
 
     pub fn send_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {

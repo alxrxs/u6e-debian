@@ -217,7 +217,7 @@ fn unknown_ap_not_listed() {
 
     // TLS 1.3 completes the client's side first; the refusal shows at the read.
     let mut stranger = Agent::dial(b.agents, KEY_STRANGER).unwrap();
-    let local = stranger.sock.local_addr().unwrap();
+    let local = stranger.sock.0.local_addr().unwrap();
     let _ = stranger.send(&AgentMsg::Pong(0));
     assert!(stranger.recv().is_err());
     let refused = wait_line(&b.log, |l| {
