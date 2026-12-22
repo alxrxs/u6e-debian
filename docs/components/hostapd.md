@@ -10,7 +10,7 @@ The hostapd package the images run: a pinned upstream development snapshot, buil
 |---|---|
 | Upstream source | hostap `main` at commit `5b156e272a0266ca6be0f394192bad42b0ff176c` (newer than the 2.12 release: AP-side Wi-Fi QoS Management) |
 | Packaging | Debian's `wpa` 2.11-2 (experimental), fetched from snapshot.debian.org and checked against its SHA-256 |
-| Package version | `2:2.13~git20261001-0+u6e35` |
+| Package version | `2:2.13~git20261001-0+u6e36` |
 | Build profile | `pkg.wpa.nogui noudeb nodoc`, `nocheck`, without hostapd's testing options |
 | Extra features | `pkg/hostapd/hostapd.config`: RADIUS over TLS, proxy ARP, `prune_roamed_sta`, PASN, DPP 3, EAP-TEAP, PMKSA privacy, taxonomy, encrypted association, 802.11be, NAN USD, SQLite, epoll, syslog debug, robust AV |
 | Features of Debian's configuration | OWE, SAE-PK, Hotspot 2.0 and Interworking, among others |
@@ -30,7 +30,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 
 | Patch | What it does |
 |---|---|
-| `no-pri-sec-switch-option` | `no_pri_sec_switch`: keep the primary channel instead of swapping it with the secondary after the 20/40 MHz coexistence scan |
+| `no-pri-sec-switch-option` | `no_pri_sec_switch`: skip the 20/40 MHz coexistence scan before a 40 MHz or wider channel starts, which can swap the primary channel with the secondary or, on 2.4 GHz, fall back to 20 MHz |
 | `rnr-6ghz-psd` | 6 GHz power spectral density in the Reduced Neighbor Report |
 | `rnr-member-colocated-6ghz-ess` | `member_of_colocated_6ghz_ess` for the RNR and Neighbor Report subfield that lets clients skip 6 GHz scans |
 | `mbssid-nontx-mde` | A Multiple BSSID set's non-transmitted BSSs carry their own Mobility Domain element, which fast transition needs |
@@ -39,7 +39,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 | `esp-element` | The Estimated Service Parameters element |
 | `esp-probe-resp-only` | `esp=2`: the Estimated Service Parameters element in probe responses only, for radio firmware that rewrites it in every beacon with values of its own |
 | `fils-discovery-mbssid-present` | FILS Discovery frames of a Multiple BSSID set say so in their capabilities (the Multiple BSSIDs Presence Indicator) |
-| `time-adv-tsf` | `time_advertisement=2` advertises the UTC time at which the BSS's TSF timer was 0, from a TSF reading and the system time, with a Time Error (in milliseconds) from the system time's maximum error; refreshed every 10 seconds, the beacon updated only when the element changes. An element holds for 15 seconds after its reading, a failed reading tried again every second meanwhile; without a TSF reading, without `time_zone`, or while the system time is not synchronized, no element is sent and the UTC TSF Offset capability is not advertised, since a BSS that advertises it owes both the Time Advertisement and the Time Zone element. |
+| `time-adv-tsf` | `time_advertisement=2` advertises the UTC time at which the BSS's TSF timer was 0, from a TSF reading and the system time, with a Time Error (in milliseconds) from the system time's maximum error; refreshed every 10 seconds, the beacon updated only when the element changes. An element holds for up to 15 seconds after its reading, a failed reading tried again every second meanwhile; without a TSF reading, without `time_zone`, or while the system time is not synchronized, no element is sent and the UTC TSF Offset capability is not advertised, since a BSS that advertises it owes both the Time Advertisement and the Time Zone element. |
 
 **Roaming and steering**
 
@@ -76,7 +76,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 | Patch | What it does |
 |---|---|
 | `gtk-rekey-join` | A client joining during a group rekey gets the group keys in use, then the new ones |
-| `wpa-deny-ptk0-ptk-valid` | A PTK0 rekey is refused only for a client that has a pairwise key, not one associating before its first 4-way handshake |
+| `wpa-deny-ptk0-ptk-valid` | A PTK0 rekey is refused only for a client that has a pairwise key, not one that has just (re)associated |
 | `assoc-resp-implicit-ack` | A Class 3 frame completes an association whose response lost its acknowledgement |
 | `eapol-logoff-restart` | Upstream commit 77d1229c5: an EAPOL authenticator starts again when a client that sent an EAPOL-Logoff associates again before its entry is removed |
 
