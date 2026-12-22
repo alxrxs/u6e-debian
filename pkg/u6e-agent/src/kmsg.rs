@@ -2,11 +2,15 @@
 //! firmware crash records, and the phy each one belongs to.
 
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-const O_NONBLOCK: i32 = 0o4000;
+use u6e_proto::log::Failures;
+
+/// The kernel's own bound on a record as it is read; it refuses a read with
+/// room for less.
+const RECORD_MAX: usize = 8192;
 /// ath11k's report of a PCI radio's crash.
 const CRASH: &str = "firmware crashed";
 /// remoteproc's report of a remote processor's crash, which for the SoC's
@@ -18,59 +22,67 @@ pub struct Kmsg {
     new_only: bool,
     file: Option<File>,
     buf: Vec<u8>,
+    failed: Failures,
 }
 
 impl Kmsg {
     /// Opens the log at its oldest record, or past the newest with `new_only`.
-    /// An unreadable log reads as empty and is opened again at the next
-    /// `drain`.
+    /// One that cannot be opened is tried again at the next `drain`.
     pub fn open(path: &Path, new_only: bool) -> Self {
         let mut k = Kmsg {
             path: path.to_owned(),
             new_only,
             file: None,
-            buf: vec![0; 8192],
+            buf: vec![0; RECORD_MAX],
+            failed: Failures::new("u6e-agent: the kernel log"),
         };
-        k.file = k.try_open();
+        k.reopen();
         k
     }
 
-    fn try_open(&self) -> Option<File> {
-        let mut f = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NONBLOCK)
-            .open(&self.path)
-            .ok()?;
-        if self.new_only {
-            f.seek(SeekFrom::End(0)).ok()?;
-        }
-        Some(f)
+    fn reopen(&mut self) {
+        let open = || {
+            let mut f = File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&self.path)?;
+            if self.new_only {
+                f.seek(SeekFrom::End(0))?;
+            }
+            Ok(f)
+        };
+        let opened: io::Result<File> = open();
+        self.failed
+            .note(opened.as_ref().err().map(io::Error::to_string));
+        self.file = opened.ok();
     }
 
     /// The messages logged since the last call. A record is "<prefix>;<message>"
     /// and continuation lines (the device properties) start with a space.
     pub fn drain(&mut self) -> Vec<String> {
         if self.file.is_none() {
-            self.file = self.try_open();
+            self.reopen();
         }
         let Some(file) = &mut self.file else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        loop {
+        let failure = loop {
             match file.read(&mut self.buf) {
-                Ok(0) => break,
+                Ok(0) => break None,
                 Ok(n) => out.extend(
                     String::from_utf8_lossy(&self.buf[..n])
                         .lines()
                         .filter(|l| !l.starts_with(' '))
                         .map(|l| l.split_once(';').map_or(l, |(_, m)| m).to_owned()),
                 ),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break None,
                 // A record overwritten while we read it.
-                Err(e) if e.kind() == ErrorKind::BrokenPipe => continue,
-                Err(_) => break,
+                Err(e) if e.kind() == ErrorKind::BrokenPipe => {}
+                Err(e) => break Some(e.to_string()),
             }
-        }
+        };
+        self.failed.note(failure);
         out
     }
 }
@@ -220,10 +232,22 @@ mod tests {
             .unwrap();
         assert_eq!(new.drain().len(), 1);
         assert_eq!(all.drain().len(), 1);
-        assert!(
-            Kmsg::open(&t.path().join("absent"), true)
-                .drain()
-                .is_empty()
-        );
+    }
+
+    /// A log that cannot be read is not an empty one: it is said, until it
+    /// can be.
+    #[test]
+    fn an_unreadable_log_is_a_failure() {
+        let t = TestDir::new();
+        let log = t.path().join("kmsg");
+        let mut k = Kmsg::open(&log, false);
+        assert!(k.drain().is_empty() && k.failed.last().is_some());
+        fs::create_dir(&log).unwrap();
+        assert!(k.drain().is_empty() && k.failed.last().is_some());
+        fs::remove_dir(&log).unwrap();
+        fs::write(&log, PCI).unwrap();
+        k.file = None;
+        assert_eq!(k.drain().len(), 1);
+        assert_eq!(k.failed.last(), None);
     }
 }
