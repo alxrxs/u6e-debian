@@ -126,11 +126,8 @@ impl File {
             &self.known_hosts,
         ];
         // They go into ssh's command line.
-        if let Some(p) = paths.iter().find(|p| !u6e_git::plain_path(p)) {
-            return Err(format!(
-                "rollouts: {} is not an absolute path of letters, digits and /._-",
-                p.display()
-            ));
+        for p in paths {
+            u6e_git::check_path(p).map_err(|e| format!("rollouts: {e}"))?;
         }
         let user = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
         if self.stock_user.is_empty()

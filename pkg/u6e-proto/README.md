@@ -121,7 +121,7 @@ The spectrum helper speaks a line-based request and answers with `AgentMsg` fram
 | `packet` | The packet socket the helpers read frames from, with what the kernel says of each beside its bytes and the count of those lost for want of room, and the EtherTypes and IP protocols their programs name |
 | `ecm` | How the helpers decelerate a client's or an interface's connections, and the marks that keep one off the NSS (`0x75360000`) or have the NSS rewrite its DSCP (`0x75370000`) |
 | `netdev` | The access point's own interfaces, and their names as the helpers accept them: a BSS (`wlan5-1`, at most eight on a radio), its per-VLAN interface (`wlan5-1.20`), a client VLAN (`vlan20`) and its bridge (`br20`). A name that passes is safe in an argument vector and an nftables ruleset as it is. |
-| `cmd` | How the helpers run `tc` and `nft`: from an argument vector, never through a shell, killed after 30 s, with the first line of its complaint as the error |
+| `cmd` | How the helpers run `tc` and `nft`, and the controller `git`: from an argument vector, never through a shell, at most 16 MiB of output, killed past its time (30 s for `tc` and `nft`) with all it started |
 | `nft` | nftables as the helpers drive it: a script run by `nft -f -` as one transaction, the ingress chains of their tables |
 | `file` | A file replaced whole: written beside the old one, synced, renamed over it. A lock file, held by one process at a time |
 | `mac` | Strict MAC and hex parsing: exactly the digits asked for, no sign, padding or trailing text, so what parses can go into a command line |

@@ -61,12 +61,6 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-impl From<u6e_git::Error> for Error {
-    fn from(e: u6e_git::Error) -> Self {
-        Error::Git(e.to_string())
-    }
-}
-
 /// A commit landed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Landed {
@@ -86,7 +80,7 @@ impl Repo {
     }
 
     fn here(&self, args: &[&str]) -> Result<String, Error> {
-        Ok(self.git().ok(&self.path, args)?)
+        self.git().ok(&self.path, args).map_err(Error::Git)
     }
 
     fn origin(&self) -> String {
@@ -102,8 +96,7 @@ impl Repo {
         let path = self.path.to_string_lossy();
         let url = &self.remote.url;
         let args = ["clone", "--quiet", "--branch", &self.branch, url, &path];
-        self.git().ok(parent, &args)?;
-        Ok(())
+        self.git().ok(parent, &args).map(drop).map_err(Error::Git)
     }
 
     /// Brings the remote branch in.
@@ -169,8 +162,9 @@ impl Repo {
             self.here(&["commit", "--quiet", "--no-verify", "-m", message])?;
             let push = self
                 .git()
-                .run(&self.path, &["push", "--porcelain", "origin", &target])?;
-            if push.ok {
+                .run(&self.path, &["push", "--porcelain", "origin", &target])
+                .map_err(Error::Git)?;
+            if push.status.success() {
                 let commit = self.here(&["rev-parse", "HEAD"])?.trim().to_owned();
                 return Ok(Landed { commit, rejected });
             }
@@ -181,7 +175,7 @@ impl Repo {
             let moved =
                 |l: &str| l.contains("\t[rejected]") || l.ends_with("(failed to update ref)");
             if !refused.is_some_and(moved) {
-                let why = refused.map_or_else(|| u6e_git::cause(&push.stderr), str::to_owned);
+                let why = refused.map_or_else(|| u6e_git::cause(&push), str::to_owned);
                 return Err(Error::Git(format!("git push: {}", why.trim())));
             }
         }

@@ -1,41 +1,57 @@
 //! The `git` command as the controller runs it on its clone of the site's
-//! repository: from its arguments, never through a
-//! shell; over SSH with the clone's own key, the server checked against a
-//! known_hosts of its own (the two go together); each run bounded in time,
-//! its whole process group killed past the bound, so a stalled connection
-//! never holds the caller for good; and a failure's cause kept, ssh's
-//! warnings (a key others may read, a host key that does not match) as well
-//! as git's last word.
+//! repository: over SSH with the clone's own key, the server checked against
+//! a known_hosts of its own (the two go together), and each run bounded as
+//! `u6e_proto::cmd` bounds one, so a stalled connection never holds the
+//! caller for good. A failure keeps its cause: ssh's warnings (a key others
+//! may read, a host key that does not match) as well as git's last word.
 
-use std::fmt;
 use std::fs;
-use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
+
+use u6e_proto::cmd::{self, Output};
+use u6e_proto::text;
+
+/// How ssh gives up on a server, well within the bound of a run: one that
+/// takes no connection in 15 s, or says nothing for 45 s.
+const SSH_BOUNDS: &str = "-o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3";
+/// How git gives up on an HTTPS server: under 1000 B/s for 30 s.
+const HTTP_BOUNDS: [(&str, &str); 2] = [
+    ("GIT_HTTP_LOW_SPEED_LIMIT", "1000"),
+    ("GIT_HTTP_LOW_SPEED_TIME", "30"),
+];
+/// The most of a failure's cause that is kept, in bytes: some of it is the
+/// server's own text, and it goes to the log and the UI.
+const CAUSE_MAX: usize = 1000;
 
 /// Where a clone fetches from and pushes to, and how it reaches it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Remote {
     pub url: String,
-    /// The private key ssh offers; none for a path or HTTPS remote.
+    /// The private key ssh offers; none for a path or HTTPS remote, or to
+    /// leave ssh to the user's own configuration.
     pub ssh_key: Option<PathBuf>,
     /// The server's host key, the only one ssh accepts; required with a key.
     pub known_hosts: Option<PathBuf>,
 }
 
-/// Whether `p` may go into ssh's command line as it is: absolute, and made
-/// of letters, digits, `/`, `.`, `_` and `-` alone.
-pub fn plain_path(p: &Path) -> bool {
+/// Why `p` may not go into ssh's command line as it is, if it may not: it
+/// is to be absolute, and made of letters, digits, `/`, `.`, `_` and `-` alone.
+pub fn check_path(p: &Path) -> Result<(), String> {
     let ok = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
-    p.is_absolute() && p.to_str().is_some_and(|s| s.chars().all(ok))
+    if p.is_absolute() && p.to_str().is_some_and(|s| s.chars().all(ok)) {
+        return Ok(());
+    }
+    Err(format!(
+        "{} is not an absolute path of letters, digits and /._-",
+        p.display()
+    ))
 }
 
 /// Why the private key at `p` would not do: not a regular file, or one that
-/// others than its owner may read or write (ssh refuses such a key).
+/// others than its owner have any right to (ssh refuses such a key).
 pub fn check_key(p: &Path) -> Result<(), String> {
     let md = fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
     if !md.is_file() {
@@ -44,7 +60,7 @@ pub fn check_key(p: &Path) -> Result<(), String> {
     let mode = md.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
         return Err(format!(
-            "{} is mode {mode:o}: others than its owner (uid {}) may read it",
+            "{} is mode {mode:o}: only its owner (uid {}) may have a right to it",
             p.display(),
             md.uid()
         ));
@@ -58,12 +74,7 @@ impl Remote {
     pub fn check(&self) -> Result<(), String> {
         match (&self.ssh_key, &self.known_hosts) {
             (None, None) => Ok(()),
-            (Some(k), Some(h)) => [k, h].iter().find(|p| !plain_path(p)).map_or(Ok(()), |p| {
-                Err(format!(
-                    "{} is not an absolute path of letters, digits and /._-",
-                    p.display()
-                ))
-            }),
+            (Some(k), Some(h)) => check_path(k).and_then(|()| check_path(h)),
             _ => Err("ssh_key and known_hosts go together".into()),
         }
     }
@@ -79,39 +90,9 @@ pub struct Git {
     pub timeout: Duration,
 }
 
-/// What a run of git printed, and whether it succeeded.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Output {
-    pub ok: bool,
-    pub stdout: String,
-    pub stderr: String,
-}
-
-/// Why git did not give what was asked.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Error {
-    /// It could not be started.
-    Spawn(String),
-    /// It ran past the bound and was killed.
-    TimedOut(String),
-    /// It failed: its cause.
-    Failed(String),
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Spawn(e) | Self::Failed(e) => f.write_str(e),
-            Self::TimedOut(what) => write!(f, "{what}: no end in time, stopped"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-/// The lines of ssh's and git's output that say why: ssh's warnings and
-/// refusals, and the last line.
-pub fn cause(stderr: &str) -> String {
+/// Why a run that failed did: ssh's warnings and refusals and git's last
+/// line, or how it ended when it said nothing.
+pub fn cause(out: &Output) -> String {
     let telling = [
         "WARNING",
         "UNPROTECTED",
@@ -119,25 +100,25 @@ pub fn cause(stderr: &str) -> String {
         "Permission denied",
         "verification failed",
     ];
-    let mut lines: Vec<&str> = stderr
-        .lines()
-        .map(str::trim)
+    let said = || {
+        let lines = out.stderr.lines().map(str::trim);
+        lines.filter(|l| !l.is_empty())
+    };
+    let Some(last) = said().next_back() else {
+        return out.status.to_string();
+    };
+    let mut lines: Vec<&str> = said()
         .filter(|l| telling.iter().any(|t| l.contains(t)))
         .collect();
-    if let Some(last) = stderr.lines().map(str::trim).rfind(|l| !l.is_empty())
-        && !lines.contains(&last)
-    {
+    if !lines.contains(&last) {
         lines.push(last);
     }
-    lines.join("; ")
+    text::clean_to(&lines.join("; "), CAUSE_MAX)
 }
 
-fn read_all(mut r: impl Read + Send + 'static) -> thread::JoinHandle<String> {
-    thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = r.read_to_end(&mut out);
-        String::from_utf8_lossy(&out).into_owned()
-    })
+/// The failure of `git <args>`, for `why`.
+fn failed(args: &[&str], why: &str) -> String {
+    format!("git {}: {why}", args.first().unwrap_or(&""))
 }
 
 impl Git {
@@ -148,14 +129,12 @@ impl Git {
             .args(["-c", &format!("user.email={}", self.email)])
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
-            .env("GIT_HTTP_LOW_SPEED_TIME", "30")
+            .envs(HTTP_BOUNDS)
             .env("LC_ALL", "C");
         if let (Some(key), Some(hosts)) = (&self.remote.ssh_key, &self.remote.known_hosts) {
-            // Plain paths alone (`Remote::check`): git hands this to a shell.
+            // Plain paths alone (`run` checks): git hands this to a shell.
             let ssh = format!(
-                "ssh -i {} -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 \
-                 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+                "ssh -i {} -o IdentitiesOnly=yes -o BatchMode=yes {SSH_BOUNDS} \
                  -o StrictHostKeyChecking=yes -o UserKnownHostsFile={}",
                 key.display(),
                 hosts.display()
@@ -165,58 +144,28 @@ impl Git {
         cmd
     }
 
-    /// Runs `git <args>` in `dir`, killed past the bound.
-    pub fn run(&self, dir: &Path, args: &[&str]) -> Result<Output, Error> {
-        let what = format!("git {}", args.first().copied().unwrap_or(""));
-        let mut cmd = self.command(dir, args);
-        cmd.process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| Error::Spawn(format!("{what}: {e}")))?;
-        let out = read_all(child.stdout.take().expect("piped"));
-        let err = read_all(child.stderr.take().expect("piped"));
-        let until = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(20)),
-                Ok(None) => break None,
-                Err(e) => return Err(Error::Spawn(format!("{what}: {e}"))),
-            }
-        };
-        let Some(status) = status else {
-            // SAFETY: a signal to the command's own process group.
-            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-            let _ = child.wait();
-            return Err(Error::TimedOut(what));
-        };
-        let stdout = out.join().unwrap_or_default();
-        let stderr = err.join().unwrap_or_default();
-        Ok(Output {
-            ok: status.success(),
-            stdout,
-            stderr,
-        })
+    /// Runs `git <args>` in `dir`, killed past the bound: how it ended, or why
+    /// that is not known.
+    pub fn run(&self, dir: &Path, args: &[&str]) -> Result<Output, String> {
+        self.remote.check()?;
+        cmd::output(self.command(dir, args), "", self.timeout).map_err(|e| failed(args, &e))
     }
 
     /// What `git <args>` in `dir` printed, or why it failed.
-    pub fn ok(&self, dir: &Path, args: &[&str]) -> Result<String, Error> {
+    pub fn ok(&self, dir: &Path, args: &[&str]) -> Result<String, String> {
         let out = self.run(dir, args)?;
-        if out.ok {
+        if out.status.success() {
             return Ok(out.stdout);
         }
-        let what = args.first().copied().unwrap_or("");
-        Err(Error::Failed(format!("git {what}: {}", cause(&out.stderr))))
+        Err(failed(args, &cause(&out)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
     use u6e_proto::testing::TestDir;
 
     fn git(timeout: Duration) -> Git {
@@ -238,29 +187,33 @@ mod tests {
         let g = git(Duration::from_millis(300));
         g.ok(d.path(), &["init", "--quiet"]).unwrap();
         // An alias that never ends, as a stalled fetch would not.
-        let start = Instant::now();
-        let r = g.run(d.path(), &["-c", "alias.hang=!sleep 30", "hang"]);
-        assert_eq!(r, Err(Error::TimedOut("git -c".into())));
-        assert!(start.elapsed() < Duration::from_secs(5));
+        g.ok(d.path(), &["config", "alias.hang", "!sleep 30"])
+            .unwrap();
+        let e = g.run(d.path(), &["hang"]).unwrap_err();
+        assert_eq!(e, "git hang: no end in 300ms, killed");
     }
 
     #[test]
     fn a_failure_says_why() {
         let d = TestDir::new();
-        let e = git(Duration::from_secs(10))
-            .ok(d.path(), &["rev-parse", "HEAD"])
-            .unwrap_err();
-        assert!(
-            matches!(&e, Error::Failed(c) if c.starts_with("git rev-parse: fatal: not a git repository")),
-            "{e}"
-        );
-        let stderr = "@@@@@@\nWARNING: UNPROTECTED PRIVATE KEY FILE!\nPermissions 0644 for 'k' are too open.\n\
-                      Load key \"k\": bad permissions\nfatal: Could not read from remote repository.\n";
+        let g = git(Duration::from_secs(10));
+        let e = g.ok(d.path(), &["rev-parse", "HEAD"]).unwrap_err();
+        let why = "git rev-parse: fatal: not a git repository";
+        assert!(e.starts_with(why), "{e}");
+        let said = |stderr: &str| Output {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: String::new(),
+            stderr: stderr.into(),
+        };
+        let refused = "@@@@@@\nWARNING: UNPROTECTED PRIVATE KEY FILE!\nPermissions 0644 for 'k' are too open.\n\
+                       Load key \"k\": bad permissions\nfatal: Could not read from remote repository.\n";
         assert_eq!(
-            cause(stderr),
+            cause(&said(refused)),
             "WARNING: UNPROTECTED PRIVATE KEY FILE!; Permissions 0644 for 'k' are too open.; \
              fatal: Could not read from remote repository."
         );
+        assert_eq!(cause(&said("\n")), "exit status: 1");
+        assert_eq!(cause(&said(&"x".repeat(5000))).len(), CAUSE_MAX);
     }
 
     #[test]
@@ -273,9 +226,12 @@ mod tests {
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(check_key(&key), Ok(()));
         assert!(check_key(d.path()).unwrap_err().contains("is not a file"));
-        assert!(plain_path(Path::new("/etc/wifi-controller/git-key")));
+        assert_eq!(
+            check_path(Path::new("/etc/wifi-controller/git-key")),
+            Ok(())
+        );
         for bad in ["relative/key", "/a b/key", "/a;b", "/a$(x)", "/é"] {
-            assert!(!plain_path(Path::new(bad)), "{bad}");
+            assert!(check_path(Path::new(bad)).is_err(), "{bad}");
         }
         let remote = |k: Option<&str>, h: Option<&str>| Remote {
             url: "ssh://git@git.example.org/site.git".into(),
