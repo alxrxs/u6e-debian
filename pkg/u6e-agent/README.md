@@ -163,9 +163,9 @@ The controller gives the whole set of limits; [u6e-shaper](../u6e-shaper/README.
 [u6e-guard](../u6e-guard/README.md) runs the guards; the agent is their link to the controller.
 
 - Each tick it reads their bindings and drop counts (sent when they change and at each session's start), the violations recorded since the last read (sent as events), and their mDNS table (whole at each session's start and from guards that restarted, then what changed).
-- It hands them the seed of the leases and then the mode the controller sends, and hands both again, seed first, to guards that restarted.
-- Violations are read across sessions, so those of an outage leave once the link is back (the newest of them: the guards keep 256), and its place is kept in `/run/u6e-agent-state`, so a restarted agent sends none twice.
-- An image without the guards, or guards that do not answer, cost a line in the log.
+- It hands them the seed of the leases and then the mode the controller sends, each until they took it, and both again, seed first, to guards that restarted.
+- Violations are read across sessions, so those of an outage leave once the link is back (the newest of them: the guards keep 256; how many more there were is logged), and its place is kept in `/run/u6e-agent-state`, so a restarted agent sends none twice.
+- What the guards do not answer, as in an image without them, is logged once each.
 
 ## Speed tests
 

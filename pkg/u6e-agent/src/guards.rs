@@ -1,21 +1,22 @@
 //! The agent's side of the client guards (`u6e-guard`, a helper on a socket
-//! of the agent's group): each tick it reads their bindings and drop counts,
-//! each sent to the controller when it changed and at the start of each
-//! session, the violations recorded since the last read, sent as events,
-//! and what they read of mDNS, whole at the start of each session (and
-//! from guards that restarted) and then what changed; it hands them the
-//! seed of the leases and the mode the controller sends, and hands them
-//! both again (the seed first, so no enforcing mode
-//! meets an empty table) to guards that restarted, which forget them. The
-//! violations are read across sessions, so those of an outage leave once
-//! the link is back (the newest of them: the guards keep 256), and the place
-//! reached is kept in a file that outlives the agent (`cursor`), so a
-//! restarted agent sends none twice. An image without the guards, or guards
-//! that do not answer, cost a line in the log.
+//! of the agent's group). Each tick reads their bindings and drop counts, sent
+//! to the controller when they changed; the violations recorded since the
+//! last read, sent as events; and what they read of mDNS, whole at first and
+//! then what changed. A session starts with all of them.
+//!
+//! The seed of the leases and the mode the controller sends are handed on
+//! until the guards took them, and again to guards that restarted, which
+//! forget them.
+//!
+//! The violations are read across sessions, so those of an outage leave once
+//! the link is back, as far as the guards kept them. The place reached is kept
+//! in a file that outlives the agent (`cursor`), so a restarted agent sends
+//! none twice. What the guards do not answer is logged once.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use u6e_proto::file;
@@ -31,9 +32,6 @@ const WAIT: Duration = Duration::from_secs(2);
 /// agent's that outlives it, until the AP reboots (prep-rootfs.sh).
 pub const CURSOR: &str = "/run/u6e-agent-state/guards";
 
-/// What the log lines of the guards start with.
-const LOG: &str = "u6e-agent: client guards";
-
 pub struct Guards {
     socket: PathBuf,
     cursor: PathBuf,
@@ -42,25 +40,42 @@ pub struct Guards {
     started: Option<u64>,
     /// The last violation read, of the guards started at `started`.
     after: u64,
-    /// The bindings and the drop counts this session was sent last.
-    sent: Option<(u64, u64)>,
-    sent_drops: Option<Vec<(Guard, u64)>>,
-    /// The guards' start and the generation of their mDNS table this
-    /// session was sent last.
+    sent: Sent,
+    /// The seed and the mode the controller sent, in this order.
+    given: Vec<Given>,
+    /// What fails, by what was asked.
+    failed: HashMap<&'static str, Failures>,
+}
+
+/// What this session was sent last.
+#[derive(Default)]
+struct Sent {
+    /// The guards' start and the generation of their bindings.
+    bindings: Option<(u64, u64)>,
+    drops: Option<Vec<(Guard, u64)>>,
+    /// The guards' start and the generation of their mDNS table.
     services: Option<(u64, u64)>,
-    config: Option<GuardConfig>,
-    seed: Option<Vec<Binding>>,
-    failed: Failures,
-    /// The last failure of a read of the mDNS table, logged apart: the
-    /// other reads working must not make it log again every tick.
-    services_failed: Failures,
+}
+
+/// What the controller gave for the guards, and whether they have it.
+struct Given {
+    what: &'static str,
+    req: Request,
+    taken: bool,
 }
 
 /// The guards' start and the last violation read, as `cursor` keeps them.
-fn load(cursor: &PathBuf) -> Option<(u64, u64)> {
+fn load(cursor: &Path) -> Option<(u64, u64)> {
     let text = fs::read_to_string(cursor).ok()?;
     let (started, after) = text.trim().split_once(' ')?;
     Some((started.parse().ok()?, after.parse().ok()?))
+}
+
+fn unexpected(reply: &Reply) -> String {
+    match reply {
+        Reply::Refused(why) => format!("refused: {why}"),
+        other => format!("unexpected answer {other:?}"),
+    }
 }
 
 impl Guards {
@@ -71,14 +86,16 @@ impl Guards {
             cursor,
             started: kept.map(|(s, _)| s),
             after: kept.map_or(0, |(_, a)| a),
-            sent: None,
-            sent_drops: None,
-            services: None,
-            config: None,
-            seed: None,
-            failed: Failures::new(LOG),
-            services_failed: Failures::new(LOG),
+            sent: Sent::default(),
+            given: Vec::new(),
+            failed: HashMap::new(),
         }
+    }
+
+    /// Logs how `what` came out, a failure once.
+    fn note(&mut self, what: &'static str, failure: Option<String>) {
+        let new = || Failures::new(format!("u6e-agent: client guards: {what}"));
+        self.failed.entry(what).or_insert_with(new).note(failure);
     }
 
     /// Keeps the place reached, written whole or not at all.
@@ -86,45 +103,54 @@ impl Guards {
         let Some(started) = self.started else { return };
         let place = format!("{started} {}\n", self.after);
         let written = file::replace(&self.cursor, place.as_bytes(), 0o600);
-        let failure = written
-            .err()
-            .map(|e| format!("{}: {e}", self.cursor.display()));
-        self.failed.note(failure);
+        self.note("their place", written.err().map(|e| e.to_string()));
     }
 
     fn ask(&self, req: &Request) -> io::Result<Reply> {
         local::ask(&self.socket, WAIT, req).map(|(_, reply)| reply)
     }
 
-    /// Hands the guards `req`, which they answer with `Done`.
-    fn tell(&mut self, req: Request) {
-        let failure = match self.ask(&req) {
-            Ok(Reply::Done) => None,
-            Ok(Reply::Refused(why)) => Some(format!("refused: {why}")),
-            Ok(other) => Some(format!("unexpected answer {other:?}")),
-            Err(e) => Some(e.to_string()),
-        };
-        self.failed.note(failure);
-    }
-
     /// The mode the controller sent.
     pub fn configure(&mut self, config: GuardConfig) {
-        self.config = Some(config.clone());
-        self.tell(Request::Mode(config));
+        self.give("mode", Request::Mode(config));
     }
 
     /// The leases the controller seeds.
     pub fn seed(&mut self, leases: Vec<Binding>) {
-        self.seed = Some(leases.clone());
-        self.tell(Request::Seed(leases));
+        self.give("seed", Request::Seed(leases));
+    }
+
+    fn give(&mut self, what: &'static str, req: Request) {
+        self.given.retain(|g| g.what != what);
+        let taken = false;
+        self.given.push(Given { what, req, taken });
+        self.given.sort_by_key(|g| g.what != "seed");
+        self.hand_over();
+    }
+
+    /// Hands the guards what they have not taken: the seed first, and the mode
+    /// only after it, so that no enforcing mode meets an empty table. What
+    /// they refuse they would refuse again: it is not tried a second time.
+    fn hand_over(&mut self) {
+        for i in 0..self.given.len() {
+            let Given { what, req, taken } = &self.given[i];
+            if *taken {
+                continue;
+            }
+            let (what, failure) = match self.ask(req) {
+                Ok(Reply::Done) => (*what, None),
+                Ok(other) => (*what, Some(unexpected(&other))),
+                Err(e) => return self.note(what, Some(e.to_string())),
+            };
+            self.note(what, failure);
+            self.given[i].taken = true;
+        }
     }
 
     /// A new session: it is sent the bindings, the drop counts and the
     /// whole mDNS table at the next read.
     pub fn session(&mut self) {
-        self.sent = None;
-        self.sent_drops = None;
-        self.services = None;
+        self.sent = Sent::default();
     }
 
     /// Appends to `out` the bindings and drop counts, if this session has
@@ -138,49 +164,61 @@ impl Guards {
                 bindings,
                 dropped,
             }) => (started_ms, generation, bindings, dropped),
-            Ok(other) => {
-                self.failed
-                    .note(Some(format!("unexpected answer {other:?}")));
-                return Ok(());
-            }
-            Err(e) => {
-                self.failed.note(Some(e.to_string()));
+            other => {
+                let why = other.map_or_else(|e| e.to_string(), |r| unexpected(&r));
+                self.note("bindings", Some(why));
                 return Ok(());
             }
         };
-        self.failed.note(None);
+        self.note("bindings", None);
         if self.started != Some(started) {
             // Restarted guards number their violations afresh, and hold
             // neither the seed nor the mode.
             self.started = Some(started);
             self.after = 0;
             self.keep();
-            if let Some(s) = self.seed.clone() {
-                self.tell(Request::Seed(s));
-            }
-            if let Some(c) = self.config.clone() {
-                self.tell(Request::Mode(c));
-            }
+            self.given.iter_mut().for_each(|g| g.taken = false);
         }
-        if self.sent != Some((started, generation)) {
+        self.hand_over();
+        if self.sent.bindings != Some((started, generation)) {
             write_frame(out, &AgentMsg::Bindings(bindings))?;
-            self.sent = Some((started, generation));
+            self.sent.bindings = Some((started, generation));
         }
-        if self.sent_drops.as_ref() != Some(&dropped) {
+        if self.sent.drops.as_ref() != Some(&dropped) {
             write_frame(out, &AgentMsg::GuardDrops(dropped.clone()))?;
-            self.sent_drops = Some(dropped);
+            self.sent.drops = Some(dropped);
         }
-        if let Ok(Reply::Violations { events }) =
-            self.ask(&Request::Violations { after: self.after })
-            && !events.is_empty()
-        {
-            for (n, ev) in events {
-                self.after = n;
-                write_frame(out, &AgentMsg::Event(ev))?;
+        self.violations_into(out)?;
+        self.services_into(out)
+    }
+
+    fn violations_into(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        let events = match self.ask(&Request::Violations { after: self.after }) {
+            Ok(Reply::Violations { events }) => events,
+            other => {
+                let why = other.map_or_else(|e| e.to_string(), |r| unexpected(&r));
+                self.note("violations", Some(why));
+                return Ok(());
             }
-            self.keep();
+        };
+        self.note("violations", None);
+        let Some((first, _)) = events.first() else {
+            return Ok(());
+        };
+        let missed = first.saturating_sub(self.after + 1);
+        if missed > 0 {
+            eprintln!("u6e-agent: client guards: {missed} violations were not kept for the agent");
         }
-        let since = self.services;
+        for (n, ev) in events {
+            self.after = n;
+            write_frame(out, &AgentMsg::Event(ev))?;
+        }
+        self.keep();
+        Ok(())
+    }
+
+    fn services_into(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        let since = self.sent.services;
         let failure = match self.ask(&Request::Services { since }) {
             Ok(Reply::Services {
                 started_ms,
@@ -190,13 +228,12 @@ impl Guards {
                 if services.full || !unchanged(&services) {
                     write_frame(out, &AgentMsg::Services(services))?;
                 }
-                self.services = Some((started_ms, generation));
+                self.sent.services = Some((started_ms, generation));
                 None
             }
-            Ok(other) => Some(format!("mDNS table: unexpected answer {other:?}")),
-            Err(e) => Some(format!("mDNS table: {e}")),
+            other => Some(other.map_or_else(|e| e.to_string(), |r| unexpected(&r))),
         };
-        self.services_failed.note(failure);
+        self.note("mDNS table", failure);
         Ok(())
     }
 }
@@ -231,6 +268,8 @@ pub mod tests {
         pub services_generation: u64,
         pub services: Services,
         pub refuse: bool,
+        /// A seed is taken and not answered.
+        pub hang: bool,
     }
 
     /// Stand-in guards on `dir/guard.sock`: they record what they are asked
@@ -255,6 +294,7 @@ pub mod tests {
                 services_generation: 0,
                 services: Services::default(),
                 refuse: false,
+                hang: false,
             }));
             let (a, s) = (Arc::clone(&asked), Arc::clone(&state));
             thread::spawn(move || {
@@ -286,6 +326,7 @@ pub mod tests {
                                 ..st.services
                             },
                         },
+                        Request::Seed(_) if st.hang => continue,
                         _ => Reply::Done,
                     };
                     a.lock().unwrap().push(req);
@@ -333,6 +374,14 @@ pub mod tests {
 
     fn guards(fake: &Fake, dir: &TestDir) -> Guards {
         Guards::new(fake.socket.clone(), dir.path().join("cursor"))
+    }
+
+    /// What fails now.
+    fn failing(g: &Guards) -> Vec<&'static str> {
+        let failing = g.failed.iter().filter(|(_, f)| f.last().is_some());
+        let mut what: Vec<_> = failing.map(|(what, _)| *what).collect();
+        what.sort_unstable();
+        what
     }
 
     /// The messages of `out` but the mDNS table's.
@@ -437,6 +486,35 @@ pub mod tests {
         assert_eq!(events, 2);
     }
 
+    /// Guards that did not take the seed are given it again, and the mode
+    /// only once they have.
+    #[test]
+    fn a_seed_the_guards_missed_is_given_again_before_the_mode() {
+        let dir = TestDir::new();
+        let fake = Fake::start(&dir);
+        fake.state.lock().unwrap().hang = true;
+        let mut g = guards(&fake, &dir);
+        let told = || -> Vec<&'static str> {
+            let asked = std::mem::take(&mut *fake.asked.lock().unwrap());
+            let each = asked.iter().filter_map(|r| match r {
+                Request::Seed(_) => Some("seed"),
+                Request::Mode(_) => Some("mode"),
+                _ => None,
+            });
+            each.collect()
+        };
+        g.seed(vec![]);
+        g.configure(GuardConfig::default());
+        assert_eq!(told(), [""; 0]);
+        assert_eq!(failing(&g), ["seed"]);
+        fake.state.lock().unwrap().hang = false;
+        let mut out = Vec::new();
+        g.read_into(&mut out).unwrap();
+        assert_eq!(told(), ["seed", "mode"]);
+        g.read_into(&mut out).unwrap();
+        assert_eq!((told(), failing(&g)), (vec![], vec![]));
+    }
+
     #[test]
     fn the_mdns_table_goes_whole_then_its_changes() {
         use u6e_proto::msg::MdnsKey;
@@ -506,13 +584,13 @@ pub mod tests {
         let mut g = guards(&fake, &dir);
         let mut out = Vec::new();
         g.read_into(&mut out).unwrap();
-        assert!(g.services_failed.last().unwrap().contains("mDNS table"));
+        assert_eq!(failing(&g), ["mDNS table"]);
         // The other reads working leave it as it was, so it logs no more.
         g.read_into(&mut out).unwrap();
-        assert!(g.services_failed.last().is_some() && g.failed.last().is_none());
+        assert_eq!(failing(&g), ["mDNS table"]);
         fake.state.lock().unwrap().refuse = false;
         g.read_into(&mut out).unwrap();
-        assert_eq!(g.services_failed.last(), None);
+        assert_eq!(failing(&g), [""; 0]);
     }
 
     #[test]
@@ -523,6 +601,6 @@ pub mod tests {
         g.read_into(&mut out).unwrap();
         g.configure(GuardConfig::default());
         assert!(out.is_empty());
-        assert!(g.failed.last().is_some());
+        assert_eq!(failing(&g), ["bindings", "mode"]);
     }
 }
