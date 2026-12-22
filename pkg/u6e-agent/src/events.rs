@@ -3,9 +3,8 @@
 //! match, a client asking for BSS transition candidates and answering a BSS
 //! transition request, a radio going up or down (hostapd's event stream, one
 //! attached control socket per BSS) and a Wi-Fi firmware crash (the kernel
-//! log). One
-//! thread owns all the sockets; it re-attaches to a hostapd that restarted
-//! and picks up BSSs that appear, so nothing has to restart it.
+//! log). One thread owns all the sockets; it re-attaches to a hostapd that
+//! restarted and picks up BSSs that appear, so nothing has to restart it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -15,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use u6e_proto::local::{poll, pollfd};
+use u6e_proto::log::Failures;
 use u6e_proto::mac;
 use u6e_proto::msg::{Event, EventKind};
 
@@ -28,24 +28,45 @@ use crate::kmsg::{self, Kmsg};
 const RESCAN: Duration = Duration::from_secs(1);
 /// How long hostapd has to confirm an ATTACH. A BSS that does not is tried
 /// again after a wait that doubles up to `RETRY_MAX`, so a hung hostapd's
-/// queue does not fill with them.
+/// queue does not fill with them; one that refuses, after `RETRY_MIN`.
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(1);
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 /// How often each attached socket is checked for a hostapd that went away.
 const PROBE_EVERY: Duration = Duration::from_secs(2);
 
+/// Something that happened, and the name of the BSS it happened on, if on one.
+/// The controller takes a BSS by its index in the last snapshot it has, which
+/// only the link knows: it puts that in as the event leaves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Happened {
+    pub event: Event,
+    pub bss: Option<String>,
+}
+
+impl Happened {
+    /// `kind`, now by the AP's clock.
+    pub fn now(kind: EventKind, bss: Option<&str>) -> Self {
+        let at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        Happened {
+            event: Event { at_ms, kind },
+            bss: bss.map(str::to_owned),
+        }
+    }
+}
+
 pub struct Events;
 
 impl Events {
-    /// Starts the thread; events go to `tx`, which drops them when it is full
-    /// (the next snapshot carries the state anyway) and ends the thread when
-    /// its receiver is gone.
-    pub fn spawn(tx: SyncSender<Event>) -> io::Result<()> {
+    /// Starts the thread; events go to `tx`, which the link empties at once
+    /// (one it cannot take is dropped), and it ends when the receiver is gone.
+    pub fn spawn(tx: SyncSender<Happened>) -> io::Result<()> {
         Self::spawn_with(tx, Paths::default())
     }
 
-    pub fn spawn_with(tx: SyncSender<Event>, paths: Paths) -> io::Result<()> {
+    pub fn spawn_with(tx: SyncSender<Happened>, paths: Paths) -> io::Result<()> {
         thread::Builder::new()
             .name("events".into())
             .spawn(move || run(&tx, &paths))?;
@@ -64,10 +85,26 @@ struct Attached {
     pending: Option<Instant>,
 }
 
-/// When a BSS whose hostapd did not confirm ATTACH is tried again.
+/// A BSS that could not be attached to, and when it is tried again.
 struct Retry {
     at: Instant,
     wait: Duration,
+    failed: Failures,
+}
+
+impl Retry {
+    /// Puts `bss` off, longer each time while hostapd is `silent`.
+    fn put_off(all: &mut BTreeMap<String, Retry>, bss: &str, why: String, silent: bool) {
+        let r = all.entry(bss.to_owned()).or_insert_with(|| Retry {
+            at: Instant::now(),
+            wait: Duration::ZERO,
+            failed: Failures::new(format!("u6e-agent: events of {bss}")),
+        });
+        r.wait = if silent { r.wait * 2 } else { RETRY_MIN };
+        r.wait = r.wait.clamp(RETRY_MIN, RETRY_MAX);
+        r.at = Instant::now() + r.wait;
+        r.failed.note(Some(why));
+    }
 }
 
 impl Attached {
@@ -86,18 +123,18 @@ impl Attached {
 }
 
 /// Sends ATTACH to the BSS socket `name`; hostapd's OK arrives later.
-fn attach(paths: &Paths, name: &str) -> Option<Attached> {
-    let sock = ClientSocket::bind(&paths.run, &format!("ev-{name}")).ok()?;
-    sock.set_nonblocking(true).ok()?;
-    sock.connect(paths.hostapd.join(name)).ok()?;
-    sock.send(b"ATTACH").ok()?;
-    Some(Attached {
+fn attach(paths: &Paths, name: &str) -> io::Result<Attached> {
+    let sock = ClientSocket::bind(&paths.run, &format!("ev-{name}"))?;
+    sock.set_nonblocking(true)?;
+    sock.connect(paths.hostapd.join(name))?;
+    sock.send(b"ATTACH")?;
+    Ok(Attached {
         sock,
         pending: Some(Instant::now()),
     })
 }
 
-fn run(tx: &SyncSender<Event>, paths: &Paths) {
+fn run(tx: &SyncSender<Happened>, paths: &Paths) {
     let mut kmsg = Kmsg::open(&paths.kmsg, true);
     let mut attached: BTreeMap<String, Attached> = BTreeMap::new();
     let mut retry: BTreeMap<String, Retry> = BTreeMap::new();
@@ -116,28 +153,19 @@ fn run(tx: &SyncSender<Event>, paths: &Paths) {
                 .pending
                 .is_some_and(|sent| now.duration_since(sent) >= ATTACH_TIMEOUT);
             if unconfirmed {
-                let wait = retry
-                    .get(name)
-                    .map_or(RETRY_MIN, |r| (r.wait * 2).min(RETRY_MAX));
-                retry.insert(
-                    name.clone(),
-                    Retry {
-                        at: now + wait,
-                        wait,
-                    },
-                );
+                Retry::put_off(&mut retry, name, "no answer".into(), true);
             }
             let dead = probe && a.pending.is_none() && !a.alive();
             order.contains(name) && !unconfirmed && !dead
         });
         retry.retain(|name, _| order.contains(name));
         for name in &order {
-            let due = retry.get(name).is_none_or(|r| now >= r.at);
-            if due
-                && !attached.contains_key(name)
-                && let Some(a) = attach(paths, name)
-            {
-                attached.insert(name.clone(), a);
+            if attached.contains_key(name) || retry.get(name).is_some_and(|r| now < r.at) {
+                continue;
+            }
+            match attach(paths, name) {
+                Ok(a) => drop(attached.insert(name.clone(), a)),
+                Err(e) => Retry::put_off(&mut retry, name, e.to_string(), false),
             }
         }
 
@@ -152,7 +180,7 @@ fn run(tx: &SyncSender<Event>, paths: &Paths) {
             if fd.revents == 0 {
                 continue;
             }
-            let bss = order.iter().position(|n| n == name).unwrap_or(0) as u16;
+            let phy = || collect::phy_of(&paths.sys(), name);
             while let Ok(n) = a.sock.recv(&mut buf) {
                 if a.pending.is_some() {
                     if buf[..n].starts_with(b"OK") {
@@ -160,29 +188,32 @@ fn run(tx: &SyncSender<Event>, paths: &Paths) {
                         retry.remove(name);
                         // It may have come up before the attachment: its
                         // radio's next event is news either way.
-                        radios.remove(&collect::phy_of(&paths.sys(), name));
+                        phy().map(|phy| radios.remove(&phy));
                     }
                     continue;
                 }
-                let msg = String::from_utf8_lossy(&buf[..n]);
-                events.extend(parse(&msg, bss, || collect::phy_of(&paths.sys(), name)));
+                let radio = || {
+                    phy().or_else(|| {
+                        eprintln!("u6e-agent: an event of {name}'s radio, which is gone, not sent");
+                        None
+                    })
+                };
+                let kind = parse(&String::from_utf8_lossy(&buf[..n]), radio);
+                events.extend(kind.map(|k| Happened::now(k, Some(name))));
             }
         }
-        events.retain(|kind| changes_radio(&mut radios, kind));
+        events.retain(|h| changes_radio(&mut radios, &h.event.kind));
         for msg in kmsg.drain() {
             if kmsg::is_fw_crash(&msg) {
-                events.extend(
-                    kmsg::crashed_phy(&paths.sys(), &msg).map(|phy| EventKind::FwCrash { phy }),
-                );
+                match kmsg::crashed_phy(&paths.sys(), &msg) {
+                    Some(phy) => events.push(Happened::now(EventKind::FwCrash { phy }, None)),
+                    None => eprintln!("u6e-agent: a firmware crash of no radio found: {msg}"),
+                }
             }
         }
-        for kind in events {
-            match tx.try_send(Event {
-                at_ms: now_ms(),
-                kind,
-            }) {
-                Err(TrySendError::Disconnected(_)) => return,
-                Ok(()) | Err(TrySendError::Full(_)) => {}
+        for h in events {
+            if let Err(TrySendError::Disconnected(_)) = tx.try_send(h) {
+                return;
             }
         }
     }
@@ -200,13 +231,6 @@ fn changes_radio(last: &mut HashMap<String, bool>, kind: &EventKind) -> bool {
     last.insert(phy.clone(), up) != Some(up)
 }
 
-/// Milliseconds since the epoch, as the AP's clock has it.
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
 /// A hostapd event message, "<3>NAME [MAC ...]", without its priority.
 pub fn unprefixed(msg: &str) -> &str {
     msg.strip_prefix('<')
@@ -214,9 +238,11 @@ pub fn unprefixed(msg: &str) -> &str {
         .map_or(msg, |(_, m)| m)
 }
 
-/// The event a hostapd message reports; none for what is not one of ours.
-/// `phy` names the phy of the BSS, for the events about the radio.
-fn parse(msg: &str, bss: u16, phy: impl FnOnce() -> String) -> Option<EventKind> {
+/// The event a hostapd message reports; none for what is not one of ours, nor
+/// for one of a radio `phy`, which names the BSS's, does not find.
+fn parse(msg: &str, phy: impl FnOnce() -> Option<String>) -> Option<EventKind> {
+    // The link's to say ([`Happened`]).
+    let bss = 0;
     let mut f = unprefixed(msg).split_whitespace();
     let name = f.next()?;
     let station = |f: &mut std::str::SplitWhitespace| mac::parse(f.next()?);
@@ -256,8 +282,8 @@ fn parse(msg: &str, bss: u16, phy: impl FnOnce() -> String) -> Option<EventKind>
             mac: station(&mut f)?,
             bss,
         },
-        "AP-ENABLED" => EventKind::RadioUp { phy: phy() },
-        "AP-DISABLED" => EventKind::RadioDown { phy: phy() },
+        "AP-ENABLED" => EventKind::RadioUp { phy: phy()? },
+        "AP-DISABLED" => EventKind::RadioDown { phy: phy()? },
         "BSS-TM-QUERY" => EventKind::BtmQuery {
             mac: station(&mut f)?,
             bss,
@@ -302,41 +328,51 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixDatagram;
     use std::path::{Path, PathBuf};
-    use std::sync::mpsc::sync_channel;
+    use std::sync::mpsc::{Receiver, sync_channel};
     use u6e_proto::testing::TestDir;
 
     const STA: [u8; 6] = [2, 0, 0, 0, 0, 8];
     const WAIT: Duration = Duration::from_secs(5);
 
-    fn phy1() -> String {
-        "phy1".into()
+    fn phy1() -> Option<String> {
+        Some("phy1".into())
+    }
+
+    /// The next event, and the BSS it is of.
+    fn next(rx: &Receiver<Happened>) -> (EventKind, Option<String>) {
+        let h = rx.recv_timeout(WAIT).unwrap();
+        (h.event.kind, h.bss)
+    }
+
+    fn on(bss: &str, kind: EventKind) -> (EventKind, Option<String>) {
+        (kind, Some(bss.to_owned()))
     }
 
     #[test]
     fn parses_what_hostapd_reports() {
         let a = "02:00:00:00:00:08";
         assert_eq!(
-            parse(&format!("<3>AP-STA-CONNECTED {a} auth_alg=open"), 2, phy1),
-            Some(EventKind::Assoc { mac: STA, bss: 2 })
+            parse(&format!("<3>AP-STA-CONNECTED {a} auth_alg=open"), phy1),
+            Some(EventKind::Assoc { mac: STA, bss: 0 })
         );
         assert_eq!(
-            parse(&format!("AP-STA-DISCONNECTED {a}"), 0, phy1),
+            parse(&format!("AP-STA-DISCONNECTED {a}"), phy1),
             Some(EventKind::Disassoc { mac: STA, bss: 0 })
         );
         assert_eq!(
-            parse(&format!("<3>CTRL-EVENT-EAP-SUCCESS {a}"), 1, phy1),
-            Some(EventKind::EapOk { mac: STA, bss: 1 })
+            parse(&format!("<3>CTRL-EVENT-EAP-SUCCESS {a}"), phy1),
+            Some(EventKind::EapOk { mac: STA, bss: 0 })
         );
         assert_eq!(
-            parse(&format!("<3>CTRL-EVENT-EAP-FAILURE {a}"), 1, phy1),
-            Some(EventKind::EapFail { mac: STA, bss: 1 })
+            parse(&format!("<3>CTRL-EVENT-EAP-FAILURE {a}"), phy1),
+            Some(EventKind::EapFail { mac: STA, bss: 0 })
         );
         assert_eq!(
-            parse("<3>AP-ENABLED", 0, phy1),
+            parse("<3>AP-ENABLED", phy1),
             Some(EventKind::RadioUp { phy: "phy1".into() })
         );
         assert_eq!(
-            parse("<3>AP-DISABLED", 0, phy1),
+            parse("<3>AP-DISABLED", phy1),
             Some(EventKind::RadioDown { phy: "phy1".into() })
         );
     }
@@ -346,7 +382,7 @@ mod tests {
     #[test]
     fn reports_the_eap_steps_and_who_timed_out() {
         let a = "02:00:00:00:00:08";
-        let (mac, bss) = (STA, 1);
+        let (mac, bss) = (STA, 0);
         for (name, want) in [
             ("CTRL-EVENT-EAP-STARTED", EventKind::EapStart { mac, bss }),
             ("CTRL-EVENT-EAP-SUCCESS2", EventKind::EapOk { mac, bss }),
@@ -373,7 +409,7 @@ mod tests {
                 EventKind::PskMismatch { mac, bss },
             ),
         ] {
-            assert_eq!(parse(&format!("<3>{name} {a}"), 1, phy1), Some(want));
+            assert_eq!(parse(&format!("<3>{name} {a}"), phy1), Some(want));
         }
     }
 
@@ -408,14 +444,12 @@ mod tests {
     /// The events of one boot of a real AP, as hostapd logged them.
     #[test]
     fn parses_a_recorded_event_stream() {
-        let order = ["wlan24", "wlan5", "wlan6"];
         let mut got = Vec::new();
         for l in include_str!("../tests/fixtures/hostapd-events.txt").lines() {
             let Some((ifname, msg)) = l.split_once(' ').filter(|_| !l.starts_with('#')) else {
                 continue;
             };
-            let bss = order.iter().position(|n| *n == ifname).unwrap() as u16;
-            got.extend(parse(msg, bss, || format!("phy-{ifname}")));
+            got.extend(parse(msg, || Some(format!("phy-{ifname}"))));
         }
         let count = |f: fn(&EventKind) -> bool| got.iter().filter(|k| f(k)).count();
         assert_eq!(count(|k| matches!(k, EventKind::Assoc { .. })), 15);
@@ -441,21 +475,21 @@ mod tests {
             [
                 EventKind::EapOk {
                     mac: sta(6),
-                    bss: 1
+                    bss: 0
                 },
                 EventKind::EapTimeout {
                     mac: sta(2),
-                    bss: 1,
+                    bss: 0,
                     server: false
                 },
                 EventKind::EapTimeout {
                     mac: sta(2),
-                    bss: 1,
+                    bss: 0,
                     server: true
                 },
                 EventKind::EapOk {
                     mac: sta(2),
-                    bss: 1
+                    bss: 0
                 },
             ]
         );
@@ -474,12 +508,11 @@ mod tests {
                     "<3>BSS-TM-RESP {a} status_code=0 bss_termination_delay=0 \
                      target_bssid=02:00:00:00:10:02"
                 ),
-                1,
                 phy1
             ),
             Some(EventKind::BtmResponse {
                 mac: STA,
-                bss: 1,
+                bss: 0,
                 status: 0,
                 target: Some(target)
             })
@@ -487,12 +520,11 @@ mod tests {
         assert_eq!(
             parse(
                 &format!("<3>BSS-TM-RESP {a} status_code=7 bss_termination_delay=0"),
-                2,
                 phy1
             ),
             Some(EventKind::BtmResponse {
                 mac: STA,
-                bss: 2,
+                bss: 0,
                 status: 7,
                 target: None
             })
@@ -500,7 +532,6 @@ mod tests {
         assert_eq!(
             parse(
                 &format!("<3>BSS-TM-QUERY {a} reason=16 neighbor=00ff"),
-                0,
                 phy1
             ),
             Some(EventKind::BtmQuery {
@@ -516,7 +547,7 @@ mod tests {
             format!("<3>BSS-TM-QUERY {a}"),
             format!("<3>BSS-TM-QUERY {a} reason=x"),
         ] {
-            assert_eq!(parse(&junk, 0, phy1), None, "{junk}");
+            assert_eq!(parse(&junk, phy1), None, "{junk}");
         }
     }
 
@@ -531,7 +562,7 @@ mod tests {
             "<3>WPS-PIN-NEEDED",
             "",
         ] {
-            assert_eq!(parse(m, 0, phy1), None, "{m}");
+            assert_eq!(parse(m, phy1), None, "{m}");
         }
     }
 
@@ -604,8 +635,8 @@ mod tests {
             let sent = Instant::now();
             h.event("<3>AP-STA-CONNECTED 02:00:00:00:00:08");
             assert_eq!(
-                rx.recv_timeout(WAIT).unwrap().kind,
-                EventKind::Assoc { mac: STA, bss: 2 }
+                next(&rx),
+                on("wlan5", EventKind::Assoc { mac: STA, bss: 0 })
             );
             assert!(
                 sent.elapsed() < Duration::from_millis(500),
@@ -627,14 +658,12 @@ mod tests {
         h.event("<3>AP-DISABLED");
         h.event("<3>AP-DISABLED");
         h.event("<3>AP-STA-DISCONNECTED 02:00:00:00:00:08");
-        let got: Vec<_> = (0..2)
-            .map(|_| rx.recv_timeout(WAIT).unwrap().kind)
-            .collect();
+        let got = [next(&rx), next(&rx)];
         assert_eq!(
             got,
             [
-                EventKind::RadioDown { phy: "phy2".into() },
-                EventKind::Disassoc { mac: STA, bss: 0 }
+                on("wlan6", EventKind::RadioDown { phy: "phy2".into() }),
+                on("wlan6", EventKind::Disassoc { mac: STA, bss: 0 })
             ]
         );
         // A hostapd that restarted may have come up before it was attached
@@ -646,27 +675,23 @@ mod tests {
         h.wait_attach();
         h.event("<3>AP-DISABLED");
         assert_eq!(
-            rx.recv_timeout(WAIT).unwrap().kind,
-            EventKind::RadioDown { phy: "phy2".into() }
+            next(&rx),
+            on("wlan6", EventKind::RadioDown { phy: "phy2".into() })
         );
     }
 
+    /// A silent hostapd is asked less and less often; one that is not there
+    /// yet costs nothing to ask.
     #[test]
     fn an_unanswered_attach_is_tried_less_and_less_often() {
-        let t = TestDir::new();
-        let paths = paths(&t);
-        let silent = UnixDatagram::bind(paths.hostapd.join("wlan5")).unwrap();
-        silent.set_nonblocking(true).unwrap();
-        let (tx, _rx) = sync_channel(16);
-        Events::spawn_with(tx, paths).unwrap();
-        thread::sleep(Duration::from_secs(6));
-        let mut buf = [0; 16];
-        let mut attaches = 0;
-        while let Ok(n) = silent.recv(&mut buf) {
-            attaches += usize::from(&buf[..n] == b"ATTACH");
-        }
-        // Sent at 0, about 2 and about 5 s; once a second without a backoff.
-        assert!((2..=3).contains(&attaches), "{attaches} in 6 s");
+        let mut all = BTreeMap::new();
+        let mut wait = |silent| {
+            Retry::put_off(&mut all, "wlan5", "why".into(), silent);
+            all["wlan5"].wait.as_secs()
+        };
+        let silent: Vec<u64> = (0..7).map(|_| wait(true)).collect();
+        assert_eq!(silent, [1, 2, 4, 8, 16, 30, 30]);
+        assert_eq!([wait(false), wait(false)], [1, 1]);
     }
 
     /// hostapd sends events to the client's path: with it removed they are
@@ -685,8 +710,8 @@ mod tests {
         assert_ne!(h.client.as_ref(), Some(&first));
         h.event("<3>AP-STA-CONNECTED 02:00:00:00:00:08");
         assert_eq!(
-            rx.recv_timeout(WAIT).unwrap().kind,
-            EventKind::Assoc { mac: STA, bss: 0 }
+            next(&rx),
+            on("wlan5", EventKind::Assoc { mac: STA, bss: 0 })
         );
     }
 
@@ -704,13 +729,13 @@ mod tests {
         other.wait_attach();
         first.event("<3>AP-STA-CONNECTED 02:00:00:00:00:08");
         assert_eq!(
-            rx.recv_timeout(WAIT).unwrap().kind,
-            EventKind::Assoc { mac: STA, bss: 0 }
+            next(&rx),
+            on("wlan5", EventKind::Assoc { mac: STA, bss: 0 })
         );
         other.event("<3>AP-DISABLED");
         assert_eq!(
-            rx.recv_timeout(WAIT).unwrap().kind,
-            EventKind::RadioDown { phy: "phy2".into() }
+            next(&rx),
+            on("wlan6", EventKind::RadioDown { phy: "phy2".into() })
         );
 
         // hostapd restarts: the socket disappears and a new one takes its place.
@@ -720,22 +745,22 @@ mod tests {
         second.wait_attach();
         second.event("<3>AP-STA-DISCONNECTED 02:00:00:00:00:08");
         assert_eq!(
-            rx.recv_timeout(WAIT).unwrap().kind,
-            EventKind::Disassoc { mac: STA, bss: 0 }
+            next(&rx),
+            on("wlan5", EventKind::Disassoc { mac: STA, bss: 0 })
         );
 
-        // A BSS that appears later is attached too, and sorts into the indices.
+        // A BSS that appears later is attached too.
         let mut early = FakeHostapd::bind(&paths.hostapd.join("wlan24"));
         early.wait_attach();
         early.event("<3>CTRL-EVENT-EAP-FAILURE 02:00:00:00:00:08");
         assert_eq!(
-            rx.recv_timeout(WAIT).unwrap().kind,
-            EventKind::EapFail { mac: STA, bss: 0 }
+            next(&rx),
+            on("wlan24", EventKind::EapFail { mac: STA, bss: 0 })
         );
         second.event("<3>CTRL-EVENT-EAP-SUCCESS 02:00:00:00:00:08");
         assert_eq!(
-            rx.recv_timeout(WAIT).unwrap().kind,
-            EventKind::EapOk { mac: STA, bss: 1 }
+            next(&rx),
+            on("wlan5", EventKind::EapOk { mac: STA, bss: 0 })
         );
     }
 
@@ -763,10 +788,7 @@ mod tests {
             b"4,3,3,-;ath11k_pci 0000:01:00.0: firmware crashed: y\n",
         )
         .unwrap();
-        assert_eq!(
-            rx.recv_timeout(WAIT).unwrap().kind,
-            EventKind::FwCrash { phy: "phy1".into() }
-        );
+        assert_eq!(next(&rx), (EventKind::FwCrash { phy: "phy1".into() }, None));
         assert!(
             rx.recv_timeout(Duration::from_millis(1500)).is_err(),
             "the backlog is not replayed"

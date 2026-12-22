@@ -77,7 +77,7 @@ With `--controller`, `--key` and `--controller-key`, the agent streams the acces
 | Tick | 15 s unless the controller sets it; a full key frame at least every 60 s, deltas between |
 | Flows | Every minute unless the controller sets it, at most every 10 s, stretched to a second per 30 connections in the table (33 s at 1000), up to a minute |
 | Coalescing | An event or frame due within 50 ms of the tick rides in its record |
-| Event ring | The newest 256 events, kept whether or not the link is up |
+| Event ring | The newest 256 events, kept whether or not the link is up; how many older ones an outage cost is logged |
 
 One thread owns the connection and waits with `poll` for the socket, an event, a spectrum frame or the next tick. Received bytes are decrypted into a buffer and cut into frames only when whole.
 
@@ -98,7 +98,7 @@ The identity is the client's own text. Keys hostapd prints before the identity k
 
 **Rates.** nl80211 reports the rate of the last frame each way, so an HT/VHT/HE client would read "legacy" whenever a management or control frame went last. The agent keeps a client's last HT/VHT/HE rate for up to a minute over legacy samples.
 
-**Events**, from hostapd's event stream (one attached control socket per BSS) and the kernel log: associations and departures, EAP starting, succeeding, failing and timing out, a passphrase that does not match, a client asking for BSS transition candidates (with its reason), a client's answer to a BSS transition request (its status, and the BSS it names when accepting), radios going up or down, and Wi-Fi firmware crashes; a client's 802.11k measurement report goes out the same way (see [Radio measurements](#radio-measurements)). The thread re-attaches to a restarted hostapd and picks up new BSSs.
+**Events**, from hostapd's event stream (one attached control socket per BSS) and the kernel log: associations and departures, EAP starting, succeeding, failing and timing out, a passphrase that does not match, a client asking for BSS transition candidates (with its reason), a client's answer to a BSS transition request (its status, and the BSS it names when accepting), radios going up or down, and Wi-Fi firmware crashes; a client's 802.11k measurement report goes out the same way (see [Radio measurements](#radio-measurements)). The thread re-attaches to a restarted hostapd and picks up new BSSs; one it cannot attach to is tried again, less and less often while hostapd is silent, and logged once. An event names its BSS by its place in the snapshot sent before it, so one of a BSS that came up since brings the next snapshot at once and follows it.
 
 **Flows**, per client, from ECM's connection table, so no packet is looked at on the CPU:
 

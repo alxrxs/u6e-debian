@@ -30,15 +30,16 @@ use std::time::{Duration, Instant};
 
 use u6e_proto::log::Failures;
 use u6e_proto::mac;
-use u6e_proto::msg::{Band, Command, CommandKind, CommandResult, Event, Measure, Snapshot};
+use u6e_proto::msg::{Band, Command, CommandKind, CommandResult, Measure, Snapshot};
 
 use crate::apply::Radios;
+use crate::events::{self, Happened};
 use crate::hostapd::{Events, Hostapd};
 use crate::measure::{self, Claim, Collect, Running};
 use crate::neighbors::Target;
 use crate::regdomain;
 use crate::stainfo::Answer;
-use crate::{events, steer};
+use crate::steer;
 
 /// How long a steer waits for the client's BSS Transition Management
 /// Response; the controller waits 5 s for the whole command.
@@ -76,7 +77,7 @@ pub struct Commands {
     blocks: Arc<Blocks>,
     radios: Radios,
     /// Where a measurement's report goes, and the measurements running.
-    events: SyncSender<Event>,
+    events: SyncSender<Happened>,
     running: Arc<Running>,
 }
 
@@ -93,7 +94,7 @@ impl Commands {
         targets: Arc<Mutex<Vec<Target>>>,
         blocks: Arc<Blocks>,
         radios: Radios,
-        events: SyncSender<Event>,
+        events: SyncSender<Happened>,
     ) -> io::Result<Self> {
         Ok(Commands {
             hostapd: Hostapd::bind(run, "command", dir)?,
@@ -264,10 +265,8 @@ impl Commands {
                 None => ", its acknowledgement not seen",
             };
         }
-        let order = self.hostapd.bsss();
-        let bss = order.iter().position(|b| b == iface).unwrap_or(0) as u16;
         let reports = self.events.clone();
-        let until = sent + measure::wait(m);
+        let (until, bss) = (sent + measure::wait(m), iface.to_owned());
         thread::Builder::new()
             .name("measure".into())
             .spawn(move || {
@@ -275,7 +274,7 @@ impl Commands {
                     eprintln!("u6e-agent: measurement {id}: its answer cut short: {e}");
                 }
                 drop((events, claim));
-                measure::report(&reports, id, mac, bss, answer.report());
+                measure::report(&reports, id, mac, &bss, answer.report());
             })
             .map_err(|e| format!("{iface}: {what} request {token} sent, its report lost: {e}"))?;
         Ok(format!("{iface}: {what} request {token} sent{acked}"))
@@ -543,7 +542,7 @@ pub mod tests {
         blocks: Arc<Blocks>,
         cmds: Commands,
         /// The measurements' reports.
-        events: Receiver<Event>,
+        events: Receiver<Happened>,
     }
 
     /// What a phone that supports BSS transition said when it associated.
@@ -777,7 +776,9 @@ pub mod tests {
     }
 
     fn measured(r: &Rig) -> Measurement {
-        match r.events.recv_timeout(Duration::from_secs(5)).unwrap().kind {
+        let h = r.events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(h.bss.as_deref(), Some("wlan5-1"));
+        match h.event.kind {
             EventKind::Measured(m) => m,
             k => panic!("not a measurement: {k:?}"),
         }
@@ -799,7 +800,7 @@ pub mod tests {
             "{asked:?}"
         );
         let m = measured(&r);
-        assert_eq!((m.id, m.mac, m.bss), (7, STA, 2));
+        assert_eq!((m.id, m.mac), (7, STA));
         let MeasureReport::Beacon(b) = m.report else {
             panic!("{:?}", m.report);
         };

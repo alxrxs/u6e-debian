@@ -154,7 +154,7 @@ fn start_link(
     };
     let (run, ctrl) = (clientsock::run_dir(), Path::new(hostapd::DIR));
     // The events and the measurements' reports, which go out as events.
-    let (tx, rx) = sync_channel(256);
+    let (tx, rx) = sync_channel(link::EVENTS_MAX);
     let commands = apply::Radios::open(&run, ctrl).and_then(|radios| {
         let (targets, blocks) = (Arc::clone(targets), Arc::clone(blocks));
         command::Commands::open(&run, ctrl, targets, blocks, radios, tx.clone())

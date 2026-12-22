@@ -28,7 +28,7 @@
 //! record.
 //! Received bytes are decrypted into a buffer and cut into frames only when
 //! whole, so no read can stop mid-frame. A second thread moves events into a
-//! ring of the newest 256 whether or not the link is up.
+//! ring of the newest [`EVENTS_MAX`] whether or not the link is up.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -39,7 +39,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{fs, mem, thread};
 
@@ -49,14 +49,15 @@ use u6e_proto::frame::{decode_frame, frame_body, write_frame, zeroize};
 use u6e_proto::local::{poll, pollfd};
 use u6e_proto::log::Failures;
 use u6e_proto::msg::{
-    AgentMsg, Command, CommandKind, CommandResult, ConfigApplied, CtlMsg, Event, Flows, Hello,
-    REDIAL_MAX, SILENCE, SignedConfig, Snapshot, manifest_line,
+    AgentMsg, Command, CommandKind, CommandResult, ConfigApplied, CtlMsg, Flows, Hello, REDIAL_MAX,
+    SILENCE, SignedConfig, Snapshot, manifest_line,
 };
 use u6e_proto::tls::{self, Identity};
 use u6e_proto::{PROTOCOL, delta, version};
 
 use crate::capture::Captures;
 use crate::deadline::Deadline;
+use crate::events::Happened;
 use crate::guards::Guards;
 use crate::limits::{self, Limits};
 use crate::spectrum::{self, Spectrum};
@@ -82,7 +83,10 @@ const FLOWS_MIN: Duration = Duration::from_secs(10);
 const FLOWS_CONNS_PER_S: u64 = 30;
 /// An event this close to the next tick waits and rides in its record.
 const COALESCE: Duration = Duration::from_millis(50);
-const RING_CAP: usize = 256;
+/// The newest events kept until the controller is there, and what may wait
+/// on the way to them: the comings and goings of a few dozen clients over an
+/// outage, in some 30 KB.
+pub const EVENTS_MAX: usize = 256;
 
 /// What the link needs to reach and recognise the controller.
 pub struct Config {
@@ -183,7 +187,7 @@ pub fn run(
     flows: impl FlowSource,
     command: impl CommandRunner,
     applier: impl ConfigApplier,
-    events: Receiver<Event>,
+    events: Receiver<Happened>,
 ) -> ! {
     let events = Arc::new(Mutex::new(Some(events)));
     run_with(cfg, snapshot, flows, command, applier, || {
@@ -272,10 +276,10 @@ fn wait_away(backoff: Duration, snapshot: &mut impl FnMut(u64) -> Snapshot, held
     }
 }
 
-/// Events not yet sent, the newest [`RING_CAP`], and the pipe that wakes the
-/// link when one arrives.
+/// Events not yet sent, the newest [`EVENTS_MAX`], how many more there were,
+/// and the pipe that wakes the link when one arrives.
 struct Ring {
-    events: Mutex<VecDeque<Event>>,
+    events: Mutex<(VecDeque<Happened>, usize)>,
     wake_rx: UnixStream,
     wake_tx: UnixStream,
 }
@@ -286,12 +290,12 @@ impl Ring {
     /// outage loses is the oldest events (the ring's choice), not the newest
     /// (a full channel's). The receiver stays in `events` until the thread
     /// runs, so a start that fails can be tried again.
-    fn relay(events: &Arc<Mutex<Option<Receiver<Event>>>>) -> io::Result<Arc<Ring>> {
+    fn relay(events: &Arc<Mutex<Option<Receiver<Happened>>>>) -> io::Result<Arc<Ring>> {
         let (wake_rx, wake_tx) = UnixStream::pair()?;
         wake_rx.set_nonblocking(true)?;
         wake_tx.set_nonblocking(true)?;
         let ring = Arc::new(Ring {
-            events: Mutex::new(VecDeque::new()),
+            events: Mutex::default(),
             wake_rx,
             wake_tx,
         });
@@ -305,23 +309,33 @@ impl Ring {
         Ok(ring)
     }
 
-    fn lock(&self) -> MutexGuard<'_, VecDeque<Event>> {
-        crate::lock(&self.events)
-    }
-
-    fn push(&self, ev: Event) {
-        let mut q = self.lock();
-        if q.len() == RING_CAP {
-            q.pop_front();
+    fn push(&self, ev: Happened) {
+        let mut held = crate::lock(&self.events);
+        let (events, lost) = &mut *held;
+        // Longer than that when some were put back.
+        while events.len() >= EVENTS_MAX {
+            events.pop_front();
+            *lost += 1;
         }
-        q.push_back(ev);
-        drop(q);
+        events.push_back(ev);
+        drop(held);
         // A full pipe already holds a wake-up.
         let _ = (&self.wake_tx).write(&[0]);
     }
 
-    fn take(&self) -> VecDeque<Event> {
-        mem::take(&mut *self.lock())
+    fn take(&self) -> VecDeque<Happened> {
+        let (events, lost) = mem::take(&mut *crate::lock(&self.events));
+        if lost > 0 {
+            eprintln!("u6e-agent: the {lost} oldest events of an outage were not kept");
+        }
+        events
+    }
+
+    /// Puts back what was taken and may not go yet, before what came since.
+    fn put_back(&self, mut events: VecDeque<Happened>) {
+        let mut held = crate::lock(&self.events);
+        events.append(&mut held.0);
+        held.0 = events;
     }
 
     /// Empties the wake-up pipe; the caller then looks at the ring.
@@ -543,8 +557,8 @@ impl Session {
             self.spectrum.read(&mut self.spectrum_out);
             self.captures.read(&mut self.capture_out);
             if ticked || self.due - now > COALESCE {
-                for ev in ring.map(Ring::take).unwrap_or_default() {
-                    write_frame(&mut out, &AgentMsg::Event(ev))?;
+                if let Some(r) = ring {
+                    self.events_into(&mut out, r, ticked)?;
                 }
                 out.append(&mut self.spectrum_out);
                 out.append(&mut self.capture_out);
@@ -595,6 +609,34 @@ impl Session {
         self.prev = Some(next);
         self.last_tick = now;
         self.due = now + self.tick;
+        Ok(())
+    }
+
+    /// Appends the events in `ring` to `out`, each BSS as its index in the
+    /// snapshot sent last, by which the controller names it. A BSS that is not
+    /// in it came up since: the next tick is now, and what is left waits for
+    /// its snapshot. One not in a snapshot just sent is gone.
+    fn events_into(&mut self, out: &mut Vec<u8>, ring: &Ring, ticked: bool) -> io::Result<()> {
+        let mut events = ring.take();
+        while let Some(mut h) = events.pop_front() {
+            if let (Some(name), Some(index)) = (&h.bss, h.event.kind.bss_mut()) {
+                let bsss = self.prev.iter().flat_map(|s| &s.bsss);
+                match bsss.map(|b| &b.ifname).position(|b| b == name) {
+                    Some(i) => *index = i as u16,
+                    None if ticked => {
+                        eprintln!("u6e-agent: an event of {name}, which is gone, not sent");
+                        continue;
+                    }
+                    None => {
+                        events.push_front(h);
+                        ring.put_back(events);
+                        self.due = Instant::now();
+                        return Ok(());
+                    }
+                }
+            }
+            write_frame(out, &AgentMsg::Event(h.event))?;
+        }
         Ok(())
     }
 
@@ -851,7 +893,9 @@ mod tests {
 
     use rustls::{ServerConfig, ServerConnection};
     use u6e_proto::guard::Request;
-    use u6e_proto::msg::{Bss, Command, CommandKind, EventKind, SpectrumFrame, Station, Temp};
+    use u6e_proto::msg::{
+        Bss, Command, CommandKind, Event, EventKind, SpectrumFrame, Station, Temp,
+    };
     use u6e_proto::version;
 
     use crate::apply::Worker;
@@ -935,6 +979,14 @@ mod tests {
         Event {
             at_ms,
             kind: EventKind::RadioUp { phy: "phy0".into() },
+        }
+    }
+
+    /// [`event`], as the events' thread hands it over.
+    fn happened(at_ms: u64) -> Happened {
+        Happened {
+            event: event(at_ms),
+            bss: None,
         }
     }
 
@@ -1129,7 +1181,7 @@ mod tests {
 
     /// A link running in its own thread (it lives until the test process ends).
     struct Agent {
-        events: SyncSender<Event>,
+        events: SyncSender<Happened>,
         /// Each snapshot taken: its seq and when.
         ticks: mpsc::Receiver<(u64, Instant)>,
         ring: Arc<Ring>,
@@ -1168,7 +1220,7 @@ mod tests {
             snapshot: impl FnMut(u64) -> Snapshot + Send + 'static,
             flows: impl FlowSource + Send + 'static,
         ) -> Self {
-            let (events, rx) = sync_channel(256);
+            let (events, rx) = sync_channel(EVENTS_MAX);
             let (tick_tx, ticks) = mpsc::channel();
             let ring = Ring::relay(&Arc::new(Mutex::new(Some(rx)))).unwrap();
             let mut cfg = Config::new(
@@ -1381,7 +1433,7 @@ mod tests {
         assert_eq!(p.recv(), AgentMsg::Pong(41));
         // The tick is 15 s: an event arriving now is not held for it.
         let sent = Instant::now();
-        agent.events.send(event(5)).unwrap();
+        agent.events.send(happened(5)).unwrap();
         assert_eq!(p.recv(), AgentMsg::Event(event(5)));
         assert!(sent.elapsed() < Duration::from_secs(3));
     }
@@ -1770,6 +1822,61 @@ mod tests {
         assert_eq!(fulls, [true, false]);
     }
 
+    /// An event's BSS goes as its index in the snapshot the controller has: one
+    /// of a BSS that came up since waits for the next, which it brings at
+    /// once, and one of a BSS gone by then goes nowhere.
+    #[test]
+    fn an_event_names_its_bss_by_the_snapshot_sent_before_it() {
+        let names = Arc::new(Mutex::new(vec!["wlan5"]));
+        let now = Arc::clone(&names);
+        let fake = Fake::new();
+        let agent = Agent::spawn(&fake, move |seq| Snapshot {
+            bsss: now
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|n| Bss {
+                    ifname: (*n).into(),
+                    bssid: [2, 0, 0, 0, 0, 1],
+                    ssid: "ssid-a".into(),
+                    phy: "phy0".into(),
+                    vlan: 0,
+                })
+                .collect(),
+            ..blank(seq)
+        });
+        let mut p = fake.accept();
+        assert!(matches!(p.recv(), AgentMsg::Hello(_)));
+        assert!(matches!(p.recv(), AgentMsg::Key(s) if s.seq == 1));
+        let mac = [2, 0, 0, 0, 0, 8];
+        let joins = |bss: &str| {
+            let kind = EventKind::Assoc { mac, bss: 0 };
+            let bss = Some(bss.to_owned());
+            let event = Event { at_ms: 5, kind };
+            agent.events.send(Happened { event, bss }).unwrap();
+        };
+        let at = |m| match m {
+            AgentMsg::Event(Event {
+                kind: EventKind::Assoc { bss, .. },
+                ..
+            }) => bss,
+            other => panic!("expected an association, got {other:?}"),
+        };
+        joins("wlan5");
+        assert_eq!(at(p.recv()), 0);
+        // wlan24 comes up and sorts before it: known from the snapshot on.
+        *names.lock().unwrap() = vec!["wlan24", "wlan5"];
+        joins("wlan5");
+        assert_eq!(at(p.recv()), 0, "as the controller has it");
+        joins("wlan24");
+        assert!(matches!(p.recv(), AgentMsg::Delta(d) if d.seq == 2));
+        assert_eq!(at(p.recv()), 0);
+        joins("wlan6");
+        assert!(matches!(p.recv(), AgentMsg::Delta(d) if d.seq == 3));
+        joins("wlan5");
+        assert_eq!(at(p.recv()), 1);
+    }
+
     #[test]
     fn event_near_a_tick_rides_with_it() {
         let fake = Fake::new();
@@ -1782,7 +1889,7 @@ mod tests {
         p.expect_delta(2);
         // 25 ms before tick 3: sent alone it would arrive before that tick.
         thread::sleep((t2 + Duration::from_millis(975)).saturating_duration_since(Instant::now()));
-        agent.events.send(event(7)).unwrap();
+        agent.events.send(happened(7)).unwrap();
         p.expect_delta(3);
         assert_eq!(p.recv(), AgentMsg::Event(event(7)));
     }
@@ -1808,7 +1915,7 @@ mod tests {
         );
         // Down, the link takes no snapshots and keeps the events for later.
         for n in 0..3 {
-            agent.events.send(event(n)).unwrap();
+            agent.events.send(happened(n)).unwrap();
         }
         assert!(agent.ticks.try_recv().is_err());
         let mut p = fake.handshake(sock).expect("the agent's handshake");
@@ -1826,18 +1933,19 @@ mod tests {
         let fake = Fake::new();
         let agent = Agent::spawn(&fake, blank);
         for n in 0..1000 {
-            agent.events.send(event(n)).unwrap();
+            agent.events.send(happened(n)).unwrap();
         }
         let start = Instant::now();
-        while agent.ring.lock().back() != Some(&event(999)) {
+        while agent.ring.events.lock().unwrap().0.back() != Some(&happened(999)) {
             assert!(start.elapsed() < WAIT, "the ring never took the last event");
             thread::sleep(Duration::from_millis(10));
         }
         {
-            let ring = agent.ring.lock();
-            assert_eq!(ring.len(), RING_CAP);
-            assert_eq!(ring.front(), Some(&event(744)));
-            assert!(ring.capacity() < 2 * RING_CAP);
+            let (ring, lost) = &*agent.ring.events.lock().unwrap();
+            assert_eq!(*lost, 744);
+            assert_eq!(ring.len(), EVENTS_MAX);
+            assert_eq!(ring.front(), Some(&happened(744)));
+            assert!(ring.capacity() < 2 * EVENTS_MAX);
         }
         // No snapshot is taken (or kept) while down.
         assert!(agent.ticks.try_recv().is_err());
@@ -1923,7 +2031,7 @@ mod tests {
         let agent = Agent::spawn_with(&fake, 1, |_| {}, blank);
         let mut p = fake.accept();
         p.start();
-        agent.events.send(event(1)).unwrap();
+        agent.events.send(happened(1)).unwrap();
         p.send(CtlMsg::Ping(7));
         assert_eq!(p.recv(), AgentMsg::Pong(7), "no ring, no events");
         drop(p);

@@ -712,15 +712,13 @@ fn vlan_of(sys: &Path, ifname: &str) -> u16 {
         .unwrap_or(0)
 }
 
-/// The name of the wiphy an interface belongs to, from sysfs; empty for none.
+/// The name of the wiphy an interface belongs to, from sysfs.
 /// Never derived from the wiphy's number: the kernel numbers radios in the
 /// order they probe, which can change between boots, so the image names each
 /// one by the device it sits on.
-pub fn phy_of(sys: &Path, ifname: &str) -> String {
-    fs::read_link(sys.join("class/net").join(ifname).join("phy80211"))
-        .ok()
-        .and_then(|l| Some(l.file_name()?.to_string_lossy().into_owned()))
-        .unwrap_or_default()
+pub fn phy_of(sys: &Path, ifname: &str) -> Option<String> {
+    let link = fs::read_link(sys.join("class/net").join(ifname).join("phy80211"));
+    Some(link.ok()?.file_name()?.to_string_lossy().into_owned())
 }
 
 /// One BSS per name in `order`; an interface nl80211 does not list (hostapd
@@ -736,7 +734,7 @@ fn bsss(sys: &Path, order: &[String], ifaces: &[Iface]) -> Vec<Bss> {
                 ifname: name.clone(),
                 bssid: iface.map_or([0; 6], |i| i.mac),
                 ssid: iface.map_or_else(String::new, |i| i.ssid.clone()),
-                phy: iface.map_or_else(String::new, |_| phy_of(sys, name)),
+                phy: iface.and_then(|_| phy_of(sys, name)).unwrap_or_default(),
                 vlan: vlan_of(sys, name),
             }
         })
@@ -949,7 +947,7 @@ mod tests {
             }
             let mut ifaces = nl80211::parse_interfaces(INTERFACES);
             for i in &mut ifaces {
-                let radio = phy_of(&sys, &i.name);
+                let radio = phy_of(&sys, &i.name).unwrap();
                 i.wiphy = numbers[devices.iter().position(|d| d.0 == radio).unwrap()];
             }
             let all = radios(

@@ -22,15 +22,15 @@
 use std::io;
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use u6e_proto::msg::{
-    Band, BeaconMode, BeaconReport, Event, EventKind, HEARD_MAX, HeardBss, LinkReport, Measure,
+    Band, BeaconMode, BeaconReport, EventKind, HEARD_MAX, HeardBss, LinkReport, Measure,
     MeasureReport, Measurement, SSID_MAX,
 };
 use u6e_proto::{mac, text};
 
-use crate::events::unprefixed;
+use crate::events::{Happened, unprefixed};
 use crate::hostapd::Events;
 
 /// The measurements that may run on the AP at once.
@@ -423,19 +423,15 @@ impl Drop for Claim {
     }
 }
 
-/// Sends the event of command `id`'s measurement of `mac` on BSS `bss`.
-pub fn report(tx: &SyncSender<Event>, id: u64, mac: [u8; 6], bss: u16, report: MeasureReport) {
-    let at_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
+/// Sends the event of command `id`'s measurement of `mac` on the BSS `bss`.
+pub fn report(tx: &SyncSender<Happened>, id: u64, mac: [u8; 6], bss: &str, report: MeasureReport) {
     let kind = EventKind::Measured(Measurement {
         id,
         mac,
-        bss,
+        bss: 0,
         report,
     });
-    // A full channel drops it, as it drops any event.
-    let _ = tx.try_send(Event { at_ms, kind });
+    let _ = tx.try_send(Happened::now(kind, Some(bss)));
 }
 
 #[cfg(test)]

@@ -518,6 +518,28 @@ pub enum EventKind {
     Measured(Measurement),
 }
 
+impl EventKind {
+    /// The index in [`Snapshot::bsss`] of the BSS it happened on, if on one.
+    pub fn bss_mut(&mut self) -> Option<&mut u16> {
+        match self {
+            EventKind::Assoc { bss, .. }
+            | EventKind::Disassoc { bss, .. }
+            | EventKind::EapStart { bss, .. }
+            | EventKind::EapOk { bss, .. }
+            | EventKind::EapFail { bss, .. }
+            | EventKind::EapTimeout { bss, .. }
+            | EventKind::PskMismatch { bss, .. }
+            | EventKind::BtmQuery { bss, .. }
+            | EventKind::BtmResponse { bss, .. }
+            | EventKind::Measured(Measurement { bss, .. }) => Some(bss),
+            EventKind::RadioUp { .. }
+            | EventKind::RadioDown { .. }
+            | EventKind::FwCrash { .. }
+            | EventKind::GuardViolation(_) => None,
+        }
+    }
+}
+
 /// An address the client guards admit for a MAC: one its DHCP server
 /// acknowledged, one the controller seeded from the leases, or a static one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
