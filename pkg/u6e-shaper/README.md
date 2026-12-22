@@ -71,7 +71,7 @@ One request per connection, in the framing of [u6e-proto](../u6e-proto/README.md
 
 **The uplink is guarded.** Building the uplink's tree could cut the agent's own link to the controller. A sync that built it waits on the same connection for the agent's `Confirm` within 20 s, and is undone without it. The agent confirms only once the controller has acknowledged the bytes the agent sent after the sync.
 
-**Undoing is a rebuild.** A sync keeps the state before it in a pending file until it is done. Undoing tears every tree and tag down and syncs the state before again from its spec, so every limit lapses for those moments, not only the ones the sync changed. The state lives in `/run`: a reboot clears it, and the NSS with it.
+**Undoing is a rebuild.** A sync keeps the state before it in a pending file until it is done. Undoing tears every tree and tag down and syncs the state before again from its spec, so every limit lapses for those moments, not only the ones the sync changed. It builds the uplink's tree only if that state had it, since nothing confirms an undoing. The state lives in `/run`: a reboot clears it, and the NSS with it.
 
 ## Checks and limits
 

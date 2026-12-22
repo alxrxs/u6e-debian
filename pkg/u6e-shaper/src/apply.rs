@@ -628,14 +628,16 @@ pub fn teardown<H: Host>(h: &mut H) {
 /// are taken down, then `prev`'s spec is synced as on an empty AP, so what
 /// a sync that was not confirmed, or that the helper died in, did is gone
 /// whatever it was. Every limit lapses meanwhile, not only those that sync
-/// changed, until the trees are built again.
+/// changed, until the trees are built again. The uplink's is built only if
+/// `prev` had it: nothing confirms an undoing.
 pub fn revert<H: Host>(h: &mut H, prev: &State) -> State {
     teardown(h);
     let from = State {
         slots: prev.slots.clone(),
         ..State::default()
     };
-    match sync(h, &from, &prev.spec, false) {
+    let away = !prev.trees.iter().any(|t| t.dev.name == UPLINK);
+    match sync(h, &from, &prev.spec, away) {
         Ok(s) => s.state,
         Err(e) => {
             eprintln!("u6e-shaper: the shaping before could not be put back: {e}");
@@ -1023,6 +1025,17 @@ pub mod tests {
         );
         assert_eq!(back.slots, before.slots);
         assert_eq!(back.tags, before.tags);
+    }
+
+    #[test]
+    fn revert_builds_no_uplink_tree_that_was_not_there() {
+        let mut h = Fake::new();
+        // Made away, so its upload waits; then the tree that is not confirmed.
+        let away = sync(&mut h, &State::default(), &spec(), true).unwrap();
+        assert!(synced(&mut h, &away.state, &spec()).built);
+        let back = revert(&mut h, &away.state);
+        assert!(!h.roots.contains("lan"), "{:?}", h.roots);
+        assert_eq!(back.outcomes, away.state.outcomes);
     }
 
     #[test]
