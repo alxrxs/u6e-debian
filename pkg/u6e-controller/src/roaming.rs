@@ -651,9 +651,8 @@ impl Roaming {
             EventKind::EapTimeout { mac, bss, .. } => Some((*mac, *bss, Failure::EapTimedOut)),
             EventKind::PskMismatch { mac, bss } => Some((*mac, *bss, Failure::Passphrase)),
             EventKind::RadioDown { phy } => {
-                let band = naming.bands.iter().find(|(p, _)| p == phy);
-                if let Some((_, band)) = band {
-                    self.downs.insert((ap.to_owned(), *band), at);
+                if let Some(band) = naming.band(phy) {
+                    self.downs.insert((ap.to_owned(), band), at);
                 }
                 None
             }

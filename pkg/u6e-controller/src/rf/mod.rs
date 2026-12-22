@@ -95,10 +95,6 @@ struct Read {
     error: Option<String>,
 }
 
-fn round1(x: f64) -> f64 {
-    (x * 10.0).round() / 10.0
-}
-
 /// The plan of the site file `text` as the state is now.
 fn planned(settings: &Settings, state: &State, text: &str) -> Result<(Plan, Site), String> {
     let site = site::read(text).map_err(|e| format!("{}: {e}", settings.repo.file))?;
@@ -224,24 +220,24 @@ fn proposal(p: &Proposal) -> Value {
         "change": p.changes(),
         "measured": p.measured,
         "pending": p.pending,
-        "snr_change": round1(p.snr_change),
+        "snr_change": view::round1(p.snr_change),
         "reason": p.reason,
     });
     if let Some(r) = &p.runs {
         o["runs"] = setting(r);
     }
     if let Some(m) = &p.measure {
-        o["busy"] = round1(m.busy).into();
-        o["foreign"] = round1(m.foreign).into();
-        o["noise"] = round1(m.noise).into();
-        o["clients"] = round1(m.clients).into();
+        o["busy"] = view::round1(m.busy).into();
+        o["foreign"] = view::round1(m.foreign).into();
+        o["noise"] = view::round1(m.noise).into();
+        o["clients"] = view::round1(m.clients).into();
         o["hours"] = m.hours.into();
     }
     if let Some(b) = p.predicted_busy {
-        o["predicted_busy"] = round1(b).into();
+        o["predicted_busy"] = view::round1(b).into();
     }
     if let Some(s) = p.snr {
-        o["snr"] = round1(s).into();
+        o["snr"] = view::round1(s).into();
     }
     if let Some(k) = &p.kept {
         o["kept"] = k.clone().into();

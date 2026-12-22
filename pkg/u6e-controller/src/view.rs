@@ -2,43 +2,26 @@
 //! clients by MAC, temperatures by zone), so that a change goes out as a JSON
 //! merge patch (RFC 7386) of only the fields that changed. Rates, utilization
 //! and retry ratios are worked out here from the counters of the AP's last two
-//! snapshots, and rounded so that a steady value is not resent. A client
-//! carries who it is (`identity`): its `name` (the DHCP server's device for
-//! it, the host name of its lease, or the reverse DNS of its addresses; the
-//! UI shows its MAC without one), each of those, its `vendor`, `addresses`
-//! and `lease_expires`. A flow's far end carries its DNS name
-//! (`remote_name`) once one was looked up, and the addresses its AP's client
-//! guards bind to it (`bound`); a guard's violation is an event of kind
-//! `guard` (its `guard`, `detail`, whether its frame was `dropped`, and the
-//! `repeats` since the last one reported), a change of a service a device
-//! offers over mDNS one of kind `service` (`services::event_json`), on the
-//! timeline too when the device is a client; a client's query for BSS
-//! transition candidates is an event of kind `btm-query` (its `reason`), its
-//! answer to a request one of kind `btm-response` (its `status`, and the
-//! `target` it named). Each client and each AP with clients carries its
-//! Wi-Fi experience (`experience`: its score and parts). An associated
-//! client carries how
-//! it authenticated (`auth`: the method, its EAP identity and the expiry of
-//! the client certificate RADIUS last accepted for it, whether it came by a
-//! fast transition); its sessions and timeline are `history`, the clients
-//! that fail to get on `auth_problems`. The clients the policy blocks are
-//! listed whole (`blocked`), associated or not, so that one kept off every AP
-//! can still be found and unblocked; an associated client says it too.
+//! snapshots, and rounded so that a steady value is not resent.
 //!
-//! Each AP's Wi-Fi configuration is shown by hash only (`config`): the one it
-//! reports installed, the one it last acknowledged, the latest one signed for
-//! it and the one sent to it last, whether it drifts (runs another than the
-//! latest), and how the last one went. Beside the APs are what the
-//! controller manages (`manage`: whether it signs configurations, the VLANs
-//! the client guards enforce on as sent (none without the leases) and their
-//! static clients, and, when it rolls
-//! images out, each AP's kept images and those it runs) and the image
-//! rollouts with their step, gate, result and log (`rollouts`), and the
-//! newest speed tests of the APs with their figures (`speedtests`), and,
-//! when presence goes to Home Assistant, each listed device's state, place
-//! and what Home Assistant was told (`presence`), and, when admins edit it,
-//! RADIUS's MAC authentication mapping with the VLANs they may choose and
-//! the kicks pending (`mac_auth`).
+//! The live view ([`view`]) is one object:
+//!
+//! | Key | What |
+//! |---|---|
+//! | `aps` | Each AP: what it runs, its radios, BSSs, temperatures, its configuration by hash (`config`) and its clients' `experience` |
+//! | `clients` | Each associated client: where and how it is heard, who it is (`identity`), how it signed in (`auth`), the addresses its AP's guards bind to it (`bound`), its `experience` |
+//! | `blocked` | Every client the policy blocks, associated or not, so that one kept off every AP can still be found |
+//! | `config` | Each AP's configuration alone, as in `aps` |
+//! | `manage` | Whether configurations are signed, the VLANs the client guards enforce on as sent and how many static clients they have, and, when images roll out, each AP's kept ones and those it runs |
+//! | `rollouts` | Each rollout's step, gate, result and last lines |
+//! | `limits`, `speedtests` | The rate limits and how they stand; the newest speed tests of the APs |
+//! | `presence`, `mac_auth` | What Home Assistant was told; RADIUS's MAC authentication mapping: each when it is on |
+//! | `captures`, `measurements` | The admins' own: who captured or measured whom, and what a client hears |
+//! | `flows` | While the page shows them, each AP's clients' connections, a far end by its DNS name once one was looked up |
+//!
+//! Beside it are the events ([`events`]: the APs', the operators' actions,
+//! the services' changes), one client's sessions and timeline ([`history`]),
+//! and the clients that fail to get on ([`auth_problems`]).
 
 use std::time::SystemTime;
 
@@ -55,13 +38,11 @@ use crate::policy::{ConfigId, Phase, Rollout};
 use crate::services;
 use crate::sessions::Session;
 use crate::state::{Action, Ap, ClientView, Logged, State, mechanism_name};
-use crate::time::{now_ms, unix_ms};
+use crate::time::{DAY_MS, now_ms, unix_ms};
 use crate::timeline::{EapStep, End, Entry, Place, What};
 
-/// The APs and clients of the APs `wanted` says yes to, and the clients
-/// blocked, as one object, with their flows when `flows` and the captures
-/// and measurements for an `admin` (who captured or measured whom, and what
-/// a client hears, is no one else's).
+/// The live view of the APs `wanted` says yes to, with their flows when
+/// `flows`, and what is an admin's alone for an `admin`.
 pub fn view(state: &State, wanted: impl Fn(&str) -> bool, flows: bool, admin: bool) -> Value {
     let site = experience::site(state, now_ms());
     let mut v = json!({
@@ -300,7 +281,6 @@ pub fn config_of(ap: &Ap) -> Map<String, Value> {
     o
 }
 
-/// An action as the events show it.
 /// What an action's detail reads as to a viewer who is not an admin, when
 /// it is the admins' alone.
 pub const DETAIL_HIDDEN: &str = "its details are the admins'";
@@ -404,7 +384,8 @@ pub fn events(state: &State, ap: Option<&str>, admin: bool) -> Vec<Value> {
 
 /// One event as the UI shows it, its BSS or radio named as the AP last
 /// reported them, a sleep proxy's guard report with the device it answers
-/// for (`sleep_proxy_for`); `None` for a client's report, which goes with its measurement.
+/// for (`sleep_proxy_for`); `None` for a client's report, which goes with its
+/// measurement.
 pub fn event(state: &State, ap_name: &str, ap: &Ap, l: &Logged) -> Option<Value> {
     let ev = &l.ev;
     let mut o = Map::new();
@@ -490,13 +471,13 @@ impl services::Look for State {
 
 /// The band of `ap`'s radio `phy`, as the AP last reported it.
 fn band_of(ap: &Ap, phy: &str) -> Option<&'static str> {
-    let (_, b) = ap.naming.bands.iter().find(|(p, _)| p == phy)?;
-    Some(band(*b))
+    ap.naming.band(phy).map(band)
 }
 
 /// The merge patch that turns `old` into `new`, or `None` when they are
-/// equal. The views hold no nulls, so a null in a patch always means
-/// "removed".
+/// equal. A null in a patch removes the field (RFC 7386), so one in a view
+/// can say nothing but that there is no value, which the UI reads as it does
+/// a field that is not there.
 pub fn diff(old: &Value, new: &Value) -> Option<Value> {
     let (Value::Object(a), Value::Object(b)) = (old, new) else {
         return (old != new).then(|| new.clone());
@@ -596,7 +577,7 @@ pub fn spectrum(state: &State, ap: &str, radio: &str) -> Value {
     o
 }
 
-fn round1(x: f64) -> f64 {
+pub(crate) fn round1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
 }
 
@@ -731,9 +712,9 @@ fn client_view(state: &State, c: &ClientView) -> Value {
     let st = &c.station;
     let ap = state.ap(&c.ap);
     let snap = ap.and_then(|a| a.snapshot.as_ref());
-    let band = snap.and_then(|s| {
-        let phy = &s.bsss.get(usize::from(st.bss))?.phy;
-        Some(band(s.radios.iter().find(|r| &r.phy == phy)?.band))
+    let band = ap.and_then(|a| {
+        let bss = a.naming.bsss.get(usize::from(st.bss))?;
+        band_of(a, &bss.phy)
     });
     let mut o = json!({
         "ap": c.ap,
@@ -882,11 +863,13 @@ fn radius_log(state: &State) -> &'static str {
 
 /// A client's history (`/api/clients/{mac}/history`): how it authenticated
 /// last (`identity`, with its VLAN and whether it is on now), its sessions
-/// and its timeline, the newest first (`more`: the older entries left out),
-/// and whether RADIUS's verdicts are read (`radius`); a capture's detail
-/// only for an `admin`.
+/// and its timeline, the newest first (`more` and `more_sessions`: the older
+/// ones left out), and whether RADIUS's verdicts are read (`radius`); a
+/// capture's detail only for an `admin`.
 pub fn history(state: &State, mac: &[u8; 6], admin: bool) -> Value {
-    let sessions: Vec<&Session> = state.sessions.of(mac).take(HISTORY_SESSIONS).collect();
+    let mut sessions: Vec<&Session> = state.sessions.of(mac).collect();
+    let more_sessions = sessions.len().saturating_sub(HISTORY_SESSIONS);
+    sessions.truncate(HISTORY_SESSIONS);
     let timeline = &state.sessions.timeline;
     let entries: Vec<Value> = timeline
         .of(mac)
@@ -897,6 +880,7 @@ pub fn history(state: &State, mac: &[u8; 6], admin: bool) -> Value {
     let kept = timeline.of(mac).count();
     let mut o = json!({
         "sessions": sessions.iter().map(|s| session(state, s)).collect::<Vec<_>>(),
+        "more_sessions": more_sessions,
         "timeline": entries,
         "more": kept.saturating_sub(HISTORY_ENTRIES),
         "radius": radius_log(state),
@@ -1154,7 +1138,7 @@ fn entry(state: &State, e: &Entry, admin: bool) -> Value {
 }
 
 /// How far back the auth problems look.
-pub const PROBLEMS_WINDOW_MS: u64 = 24 * 3600 * 1000;
+pub const PROBLEMS_WINDOW_MS: u64 = DAY_MS;
 /// The most clients the auth problems list.
 const PROBLEMS_MAX: usize = 200;
 /// A client's EAP timeout with no RADIUS verdict this close before it never
@@ -1210,7 +1194,8 @@ fn ap_side(e: &Entry, recent: &[&Entry]) -> Option<Value> {
 /// mismatch), RADIUS's last rejection, its reason and the User-Name the
 /// client claimed in it (`radius`: `claimed`, never who the client is), how
 /// many failures there were, and whether it got on since (`connected_since`,
-/// `connected`); the ones still failing first, the latest first.
+/// `connected`); the ones still failing first, the latest first, and how
+/// many are left out (`more`).
 pub fn auth_problems(state: &State, now_ms: u64) -> Value {
     let since = now_ms.saturating_sub(PROBLEMS_WINDOW_MS);
     let mut rows: Vec<(bool, u64, Value)> = Vec::new();
@@ -1262,10 +1247,12 @@ pub fn auth_problems(state: &State, now_ms: u64) -> Value {
         rows.push((joined.is_none() && !connected, last.at_ms, o));
     }
     rows.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let more = rows.len().saturating_sub(PROBLEMS_MAX);
     rows.truncate(PROBLEMS_MAX);
     json!({
         "radius": radius_log(state),
         "since": since,
+        "more": more,
         "clients": rows.into_iter().map(|(_, _, o)| o).collect::<Vec<_>>(),
     })
 }
@@ -1303,6 +1290,8 @@ fn counters(prev: &Station, now: &Station, secs: f64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::Naming;
+    use u6e_proto::msg::{Bss, Event};
 
     #[test]
     fn the_opener_is_told_by_an_ephemeral_port_alone() {
@@ -1343,6 +1332,52 @@ mod tests {
         );
         assert_eq!(diff(&a, &a.clone()), None);
         assert_eq!(diff(&json!(1), &json!({"a": 1})), Some(json!({"a": 1})));
+    }
+
+    /// A day on which more clients failed than are listed, all at one time:
+    /// the list says how many it leaves out, and is the same at each request.
+    /// So does a client's history.
+    #[test]
+    fn a_list_cut_short_says_so() {
+        let mut s = State::new([("ap1".to_owned(), "ap1".to_owned())]);
+        let what = What::PskMismatch { ap: "ap1".into() };
+        for i in 0..PROBLEMS_MAX as u16 + 3 {
+            let mac = [2, 0, 0, 0, (i >> 8) as u8, i as u8];
+            let entry = Entry {
+                at_ms: DAY_MS,
+                what: what.clone(),
+            };
+            s.sessions.timeline.push(mac, entry);
+        }
+        let v = auth_problems(&s, DAY_MS + 1);
+        let listed = v["clients"].as_array().unwrap();
+        assert_eq!((listed.len(), &v["more"]), (PROBLEMS_MAX, &json!(3)));
+        assert_eq!(listed[0]["mac"], "02:00:00:00:00:00");
+        assert_eq!(listed[PROBLEMS_MAX - 1]["mac"], "02:00:00:00:00:c7");
+        let mac = [2, 0, 0, 0, 0, 1];
+        let bss = Bss {
+            ifname: "wlan5".into(),
+            bssid: [2, 0, 0, 0, 1, 0],
+            ssid: "ssid-a".into(),
+            phy: "phy1".into(),
+            vlan: 0,
+        };
+        let naming = Naming {
+            bsss: vec![bss],
+            bands: Vec::new(),
+        };
+        for i in 0..HISTORY_SESSIONS as u64 + 2 {
+            for (after, kind) in [
+                (0, EventKind::Assoc { mac, bss: 0 }),
+                (1000, EventKind::Disassoc { mac, bss: 0 }),
+            ] {
+                let at_ms = DAY_MS + i * 100_000 + after;
+                s.sessions.event("ap1", &naming, &Event { at_ms, kind });
+            }
+        }
+        let v = history(&s, &mac, false);
+        assert_eq!(v["sessions"].as_array().unwrap().len(), HISTORY_SESSIONS);
+        assert_eq!(v["more_sessions"], 2);
     }
 
     fn station(tx_packets: u64, tx_retries: u32, tx_bytes: u64, air_us: u64) -> Station {

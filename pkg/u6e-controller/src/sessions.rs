@@ -252,16 +252,11 @@ pub struct Sessions {
 /// Where a station of BSS `bss` of the AP is, as its `naming` says.
 pub fn place(ap: &str, naming: &Naming, bss: u16, vlan: Option<u16>) -> Option<Place> {
     let b = naming.bsss.get(usize::from(bss))?;
-    let band = naming
-        .bands
-        .iter()
-        .find(|(p, _)| *p == b.phy)
-        .map(|(_, b)| *b);
     Some(Place {
         ap: ap.to_owned(),
         bss: b.ifname.clone(),
         ssid: b.ssid.clone(),
-        band,
+        band: naming.band(&b.phy),
         vlan: vlan.unwrap_or(b.vlan),
     })
 }

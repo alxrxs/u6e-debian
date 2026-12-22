@@ -230,7 +230,7 @@ An identity (an EAP identity, or the MAC of a MAC-authenticated client) counts o
 | Identities with totals | The 256 seen last within 30 days |
 | Client certificates | As many, each by its common name (never by the User-Name a client chooses), with its last expiry |
 
-`/api/clients/{mac}/history` gives a client's sessions and timeline, newest first, and how it authenticated last. `/api/auth-problems` gives the clients that failed to get on in the last day, each with the access points' side (EAP rejected or timed out, by the client or by RADIUS, and whether it reached RADIUS; or a passphrase that did not match), RADIUS's last rejection with its reason and the User-Name claimed (never shown as who the client is), and whether it got on since.
+`/api/clients/{mac}/history` gives a client's sessions and timeline, newest first (at most 100 and 500, `more_sessions` and `more` the older ones left out), and how it authenticated last. `/api/auth-problems` gives the clients that failed to get on in the last day, each with the access points' side (EAP rejected or timed out, by the client or by RADIUS, and whether it reached RADIUS; or a passphrase that did not match), RADIUS's last rejection with its reason and the User-Name claimed (never shown as who the client is), and whether it got on since; at most 200, `more` those left out.
 
 Metrics, per identity only: `wifi_identity_sessions_total`, `wifi_identity_rx_bytes_total`, `wifi_identity_tx_bytes_total`, `wifi_identity_clients`; per certificate: `wifi_client_cert_expiry_timestamp_seconds{cn}`.
 

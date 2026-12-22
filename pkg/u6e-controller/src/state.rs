@@ -305,6 +305,12 @@ impl Naming {
             bands: s.radios.iter().map(|r| (r.phy.clone(), r.band)).collect(),
         }
     }
+
+    /// The band of the radio `phy`.
+    pub fn band(&self, phy: &str) -> Option<Band> {
+        let radio = self.bands.iter().find(|(p, _)| p == phy);
+        radio.map(|(_, b)| *b)
+    }
 }
 
 /// One configured AP.

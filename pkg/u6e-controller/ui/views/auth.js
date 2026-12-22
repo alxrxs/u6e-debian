@@ -71,7 +71,9 @@ export default {
       update() {
         if (!loading && Date.now() - fetched > REFRESH_MS) load();
         const rows = data?.clients || [];
-        sub.textContent = data?.clients ? `${rows.length} failed client${rows.length === 1 ? '' : 's'} in 24 h` : '';
+        const failed = rows.length + (data?.more || 0);
+        sub.textContent = data?.clients
+          ? `${failed} failed client${failed === 1 ? '' : 's'} in 24 h${data.more ? `, ${rows.length} shown` : ''}` : '';
         note.hidden = !data?.radius || data.radius === 'up';
         note.textContent = data?.radius === 'off'
           ? 'RADIUS log not read. AP view only.'

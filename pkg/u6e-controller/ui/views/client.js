@@ -498,7 +498,9 @@ export default {
       const entries = hist?.timeline || [];
       sessions.hidden = !list.length;
       allSessions.hidden = list.length <= sessionsShown;
-      allSessions.textContent = `Show all ${list.length} sessions`;
+      allSessions.textContent = hist?.more_sessions
+        ? `Show the newest ${list.length} of ${list.length + hist.more_sessions} sessions`
+        : `Show all ${list.length} sessions`;
       if (list.length) sessions.replaceChildren(sessionsTable(list.slice(0, sessionsShown)));
       timeline.hidden = !entries.length;
       if (entries.length) timeline.replaceChildren(...timelineItems(entries));
