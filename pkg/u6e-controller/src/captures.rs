@@ -39,8 +39,8 @@ use u6e_proto::{capture, mac, text};
 
 use crate::actions::{Via, Web, is_admin, refusal, user};
 use crate::http::{NOT_A_STATION, error, json_response, unsent};
-use crate::sessions::unix_ms;
 use crate::state::{Action, Shared, State};
+use crate::time::{now_ms, unix_ms};
 
 /// How long a capture's file is kept, and how much of them in all: an
 /// ended capture's file at its size, a running one's at the most it may
@@ -112,7 +112,7 @@ impl Captures {
         }
         Ok(Captures {
             dir: Some(dir.to_owned()),
-            next_id: unix_ms(SystemTime::now()),
+            next_id: now_ms(),
             list: VecDeque::new(),
             forgotten: Vec::new(),
         })

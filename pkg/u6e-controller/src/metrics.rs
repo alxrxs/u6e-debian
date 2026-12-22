@@ -46,7 +46,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use axum::Router;
 use axum::extract::State as Ext;
@@ -63,10 +63,10 @@ use crate::mtls;
 use crate::roaming::{Answer, Kind};
 use crate::services::Table;
 use crate::sessions::Totals;
-use crate::sessions::unix_ms;
 use crate::spectrum::Scan;
 use crate::speedtest;
 use crate::state::{ACTIONS, Ap, OUTCOMES, RESULTS, Shared, State, is_failure};
+use crate::time::{now_ms, unix};
 use crate::view::{band, guard_name};
 
 /// The most clients with an experience series of their own.
@@ -129,8 +129,7 @@ fn escape(v: &str) -> String {
 }
 
 fn unix_seconds(t: SystemTime) -> f64 {
-    t.duration_since(UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64())
+    unix(t).as_secs_f64()
 }
 
 const GAUGE: &str = "gauge";
@@ -782,7 +781,7 @@ fn guards(m: &mut Text, aps: &[(&str, &Ap)]) {
 
 /// What each AP's client guards read of mDNS.
 fn services(m: &mut Text, state: &State) {
-    let now = unix_ms(SystemTime::now());
+    let now = now_ms();
     let tables: Vec<(&str, &Table)> = state.services.aps().collect();
     let mut per_ap = |name, kind, help, of: &dyn Fn(&Table) -> usize| {
         m.family(name, kind, help);
@@ -854,7 +853,7 @@ fn roaming(m: &mut Text, state: &State, aps: &[(&str, &Ap)]) {
             m.sample(&[("ap", ap), ("kind", name)], n as f64);
         }
     }
-    let now = unix_ms(SystemTime::now());
+    let now = now_ms();
     let sticky = r.sticky(now);
     let per_ap: [(&str, &str, &str, ApValue); 4] = [
         (
@@ -904,7 +903,7 @@ fn roaming(m: &mut Text, state: &State, aps: &[(&str, &Ap)]) {
 /// The experience score per AP with clients and its parts, and per named
 /// client, at most [`EXPERIENCE_CLIENTS`].
 fn experience(m: &mut Text, state: &State) {
-    let site = experience::site(state, unix_ms(SystemTime::now()));
+    let site = experience::site(state, now_ms());
     m.family(
         "wifi_ap_experience",
         GAUGE,

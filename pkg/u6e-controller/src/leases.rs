@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use tokio::time::interval;
 use u6e_proto::{mac, text};
@@ -25,6 +25,7 @@ use crate::fetch::Server;
 use crate::mtls::{self, Endpoint};
 use crate::names;
 use crate::state::Shared;
+use crate::time::unix;
 
 /// The exporters, and the certificate they are read with over mutual TLS.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -205,20 +206,16 @@ impl Leases {
 
     /// What the leases say of `mac` at `now`.
     pub fn of(&self, mac: &[u8; 6], now: SystemTime) -> Option<Leased> {
-        self.by_mac.get(mac)?.at(unix(now))
+        self.by_mac.get(mac)?.at(unix(now).as_secs())
     }
 
     /// Every client with a lease at `now`, by MAC.
     pub fn all(&self, now: SystemTime) -> impl Iterator<Item = ([u8; 6], Leased)> + '_ {
-        let now = unix(now);
+        let now = unix(now).as_secs();
         self.by_mac
             .iter()
             .filter_map(move |(m, l)| Some((*m, l.at(now)?)))
     }
-}
-
-fn unix(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// The leases by client: each address once, with its newest expiry; the
@@ -295,6 +292,7 @@ pub async fn read(server: &Server, tls: Option<&mtls::Files>) -> Result<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// The exporter's own spelling: labels sorted by name, the value in

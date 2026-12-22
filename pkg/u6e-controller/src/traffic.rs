@@ -41,9 +41,9 @@ use u6e_proto::msg::{Flows, Snapshot};
 use u6e_proto::{file, mac};
 
 use crate::names::Name;
-use crate::sessions::unix_ms;
 use crate::state::Shared;
 use crate::store;
+use crate::time::{DAY_MS, HOUR_MS, now_ms, unix_ms};
 
 pub const DAYS: usize = 7;
 pub const CLIENTS: usize = 512;
@@ -53,8 +53,6 @@ pub const DESTS_SHOWN: usize = 20;
 pub const CONNS: usize = 16_384;
 pub const CONN_IDLE_MS: u64 = 15 * 60 * 1000;
 pub const SAVE_EVERY: Duration = Duration::from_secs(300);
-const HOUR_MS: u64 = 3600 * 1000;
-const DAY_MS: u64 = 24 * HOUR_MS;
 /// What a summary's interval is allowed to run over, the link's delays.
 const SLACK_MS: u64 = 5000;
 const MARK: &[u8; 4] = b"U6CT";
@@ -396,7 +394,7 @@ fn add_dest(day: &mut Day, end: End, named: Option<String>, bytes: Bytes) {
 pub async fn save(state: &Shared, path: &Path) {
     let bytes = {
         let mut s = state.write();
-        s.traffic.prune(unix_ms(SystemTime::now()));
+        s.traffic.prune(now_ms());
         if !s.traffic.dirty {
             return;
         }

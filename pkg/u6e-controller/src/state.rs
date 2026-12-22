@@ -47,7 +47,6 @@ use u6e_proto::{PROTOCOL, mac};
 
 use crate::captures::{self, Captures};
 use crate::configs::Signer;
-use crate::configs::unix_ms;
 use crate::fetch::Server;
 use crate::identity::Identity;
 use crate::leases::{Lease, Leases};
@@ -67,6 +66,7 @@ use crate::sessions::{self, Sessions};
 use crate::sleep_proxy;
 use crate::spectrum::{Limits, Scan, Stopped};
 use crate::speedtest::SpeedTests;
+use crate::time::{now_ms, unix_ms};
 use crate::traffic::{self, Traffic};
 
 /// Events kept per AP, newest last.
@@ -1232,7 +1232,7 @@ impl State {
                 None
             }
             AgentMsg::Event(ev) => {
-                let sleep_proxy_for = self.sleep_proxy(ap, &ev, sessions::unix_ms(now));
+                let sleep_proxy_for = self.sleep_proxy(ap, &ev, unix_ms(now));
                 let Some(entry) = self.live(ap, id) else {
                     return Ok(());
                 };
@@ -1323,7 +1323,7 @@ impl State {
                 Some(Change::Captures)
             }
             AgentMsg::Services(s) => {
-                let changed = self.services.apply(ap, s, sessions::unix_ms(now));
+                let changed = self.services.apply(ap, s, unix_ms(now));
                 self.service_events(changed);
                 None
             }
@@ -1342,7 +1342,7 @@ impl State {
             self.history.observe(ap, prev, *then, now, at);
             self.traffic.snapshot(prev, *then, now, at);
         }
-        let now_ms = sessions::unix_ms(now);
+        let now_ms = unix_ms(now);
         if let Some(a) = self.aps.get(ap) {
             match &change {
                 Some(Change::Event(
@@ -1839,7 +1839,7 @@ impl State {
             .as_ref()
             .ok_or("rollouts are off: the controller has no [rollouts]")?;
         // One AP down at a time: none while another is being rebooted.
-        let now = unix_ms();
+        let now = now_ms();
         if let Some((held, h)) = self.holds.iter().find(|(_, h)| h.until_ms > now) {
             return Err(format!("{held} is held: {}", h.reason));
         }
@@ -1988,7 +1988,7 @@ impl State {
 
     /// The hold on `ap`, while it lasts.
     pub fn held(&self, ap: &str) -> Option<&Hold> {
-        let now = unix_ms();
+        let now = now_ms();
         self.holds.get(ap).filter(|h| h.until_ms > now)
     }
 
@@ -2012,7 +2012,7 @@ impl State {
         let ttl = u64::try_from(HOLD_TTL.as_millis()).unwrap_or(u64::MAX);
         let hold = Hold {
             reason: reason.to_owned(),
-            until_ms: unix_ms().saturating_add(ttl),
+            until_ms: now_ms().saturating_add(ttl),
         };
         self.holds.insert(ap.to_owned(), hold);
         self.policy_dirty = true;
@@ -2038,7 +2038,7 @@ impl State {
 
     /// Ends the holds whose time is up, as release would.
     pub fn expire_holds(&mut self) {
-        let now = unix_ms();
+        let now = now_ms();
         let ended: Vec<(String, Hold)> = self
             .holds
             .extract_if(.., |_, h| h.until_ms <= now)
@@ -2190,7 +2190,7 @@ impl State {
         if !self.leases.take(exporter, read, now) {
             return;
         }
-        self.sessions.leases(&self.leases, sessions::unix_ms(now));
+        self.sessions.leases(&self.leases, unix_ms(now));
         let Some(seed) = self.seed() else { return };
         for ap in self.aps.values() {
             // A session that far behind is stalled; its next one is seeded.
@@ -2216,7 +2216,7 @@ impl State {
     /// Looks at the services again at `now`: a TTL that ran out is a change
     /// no message brings.
     pub fn services_tick(&mut self, now: SystemTime) {
-        let changed = self.services.watch(sessions::unix_ms(now));
+        let changed = self.services.watch(unix_ms(now));
         self.service_events(changed);
     }
 
@@ -2252,7 +2252,7 @@ impl State {
     pub fn sessions_tick(&mut self, now: SystemTime) {
         let aps = &self.aps;
         let up = |ap: &str| aps.get(ap).is_some_and(Ap::is_up);
-        self.sessions.tick(sessions::unix_ms(now), up);
+        self.sessions.tick(unix_ms(now), up);
     }
 
     /// The DNS name of `ip`, as last looked up.
@@ -3026,7 +3026,7 @@ mod tests {
                 dropped: false,
                 repeats: 2,
             };
-            let at_ms = sessions::unix_ms(SystemTime::now());
+            let at_ms = now_ms();
             let kind = EventKind::GuardViolation(v);
             s.apply("ap1", id, AgentMsg::Event(Event { at_ms, kind }))
                 .unwrap();

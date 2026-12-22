@@ -11,12 +11,13 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use u6e_proto::file::{replace, sync_dir};
 use u6e_proto::frame::{read_frame, write_frame, zeroize};
+
+use crate::time::now_ms;
 
 /// What every file starts with: a mark, and the format of what follows,
 /// raised with every change to what the files hold.
@@ -101,11 +102,8 @@ impl Store {
 /// Moves `path` aside, as `<path>.corrupt-<ms>`, and syncs its directory so
 /// the move outlives a crash; that path.
 pub fn set_aside(path: &Path) -> io::Result<PathBuf> {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
     let mut aside = path.as_os_str().to_owned();
-    aside.push(format!("{ASIDE}{ms}"));
+    aside.push(format!("{ASIDE}{}", now_ms()));
     let aside = PathBuf::from(aside);
     fs::rename(path, &aside)?;
     sync_dir(path)?;

@@ -40,7 +40,7 @@
 //! RADIUS's MAC authentication mapping with the VLANs they may choose and
 //! the kicks pending (`mac_auth`).
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use serde_json::{Map, Value, json};
 use u6e_proto::PROTOCOL;
@@ -55,6 +55,7 @@ use crate::policy::{ConfigId, Phase};
 use crate::services;
 use crate::sessions::Session;
 use crate::state::{Action, Ap, ClientView, Logged, Rollout, State, mechanism_name, outcome_name};
+use crate::time::{now_ms, unix_ms};
 use crate::timeline::{EapStep, End, Entry, Place, What};
 
 /// The APs and clients of the APs `wanted` says yes to, and the clients
@@ -62,7 +63,7 @@ use crate::timeline::{EapStep, End, Entry, Place, What};
 /// and measurements for an `admin` (who captured or measured whom, and what
 /// a client hears, is no one else's).
 pub fn view(state: &State, wanted: impl Fn(&str) -> bool, flows: bool, admin: bool) -> Value {
-    let site = experience::site(state, unix_ms(SystemTime::now()));
+    let site = experience::site(state, now_ms());
     let mut v = json!({
         "aps": aps_of(state, &site, &wanted),
         "clients": clients_of(state, &site, &wanted),
@@ -337,11 +338,7 @@ pub fn action(a: &Action, admin: bool) -> Value {
 
 /// Every wanted AP by name.
 pub fn aps(state: &State, wanted: impl Fn(&str) -> bool) -> Value {
-    aps_of(
-        state,
-        &experience::site(state, unix_ms(SystemTime::now())),
-        wanted,
-    )
+    aps_of(state, &experience::site(state, now_ms()), wanted)
 }
 
 /// Every wanted AP by name, with its experience as `site` has it.
@@ -361,11 +358,7 @@ fn aps_of(state: &State, site: &experience::Site, wanted: impl Fn(&str) -> bool)
 
 /// Every client of a wanted AP by MAC.
 pub fn clients(state: &State, wanted: impl Fn(&str) -> bool) -> Value {
-    clients_of(
-        state,
-        &experience::site(state, unix_ms(SystemTime::now())),
-        wanted,
-    )
+    clients_of(state, &experience::site(state, now_ms()), wanted)
 }
 
 /// Every client of a wanted AP by MAC, with its experience as `site` has
@@ -600,11 +593,6 @@ pub fn spectrum(state: &State, ap: &str, radio: &str) -> Value {
         o["detail"] = scan.detail.clone().into();
     }
     o
-}
-
-fn unix_ms(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn round1(x: f64) -> f64 {

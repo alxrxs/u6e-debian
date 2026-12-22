@@ -25,12 +25,13 @@ use serde_json::{Map, Value, json};
 use u6e_proto::mac;
 use u6e_proto::msg::{AuthKind, Band, Event, EventKind, Snapshot, StationAuth};
 
-use crate::sessions::{self, Roamed, Session, Sessions, unix_ms};
+use crate::sessions::{self, Roamed, Session, Sessions};
 use crate::state::{Action, Naming};
+use crate::time::{DAY_MS, HOUR_MS, unix_ms};
 use crate::timeline::{End, Place};
 
 /// How long roams and steering records are kept, and how many at most.
-pub const KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
+pub const KEEP_MS: u64 = 7 * DAY_MS;
 pub const ROAMS_MAX: usize = 2000;
 pub const STEERS_MAX: usize = 1000;
 /// The steering records kept of one client: one sending query after query
@@ -44,7 +45,7 @@ pub const STICKY_DBM: i8 = -72;
 pub const BETTER_DB: i16 = 8;
 /// The oldest reading that stands for another AP's view, and how far the
 /// client's signal may drift on its current AP before the view is dropped.
-pub const VIEW_MS: u64 = 24 * 3600 * 1000;
+pub const VIEW_MS: u64 = DAY_MS;
 pub const MOVED_DB: i16 = 6;
 /// The longest step between two readings counted as sticky.
 pub const STEP_MS: u64 = 30_000;
@@ -72,8 +73,6 @@ pub const ROAMS_SHOWN: usize = 200;
 pub const STEERS_SHOWN: usize = 100;
 /// Sticky time is kept in 5-minute buckets over the last day.
 const BUCKET_MS: u64 = 300_000;
-const DAY_MS: u64 = 24 * 3600 * 1000;
-const HOUR_MS: u64 = 3600 * 1000;
 
 /// How a client authenticated on the AP it roamed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

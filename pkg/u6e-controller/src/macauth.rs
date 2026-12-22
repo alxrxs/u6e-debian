@@ -50,8 +50,8 @@ use u6e_proto::{mac, text};
 use crate::actions::{self, Ctx, Via, Web};
 use crate::fetch::{self, Answer, Server};
 use crate::http::{NOT_A_STATION, error, json_response};
-use crate::sessions::unix_ms;
 use crate::state::{Action, Change, Shared, State};
+use crate::time::unix_ms;
 
 /// The most entries the controller lets the mapping hold, unless set.
 pub const ENTRIES_MAX: usize = 512;

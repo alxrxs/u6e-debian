@@ -40,8 +40,9 @@ use u6e_proto::mac;
 
 use crate::fetch::{self, Server};
 use crate::secret::Secret;
-use crate::sessions::{Sessions, unix_ms};
+use crate::sessions::Sessions;
 use crate::state::{Action, Change, Shared};
+use crate::time::{now_ms, unix_ms};
 use crate::timeline::Place;
 use crate::view;
 
@@ -438,7 +439,7 @@ pub async fn supervise(state: Shared, settings: Settings) {
         let mut s = state.write();
         let s = &mut *s;
         let Some(p) = s.presence.as_mut() else { return };
-        if p.tick(unix_ms(SystemTime::now()), &s.sessions) {
+        if p.tick(now_ms(), &s.sessions) {
             s.notify(Change::Presence);
         }
         wake.notify_one();
@@ -924,7 +925,7 @@ mod tests {
     }
 
     fn join(state: &Shared) {
-        let now = unix_ms(SystemTime::now());
+        let now = now_ms();
         let mut s = state.write();
         ev(&mut s.sessions, "ap1", now, true);
     }
@@ -1016,7 +1017,7 @@ mod tests {
         wait_for("the join", || home(&state) == Some(true)).await;
         // The sender is now held by the request; the device leaves.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let now = unix_ms(SystemTime::now());
+        let now = now_ms();
         ev(&mut state.write().sessions, "ap1", now, false);
         let start = Instant::now();
         wait_for("the leave", || home(&state) == Some(false)).await;

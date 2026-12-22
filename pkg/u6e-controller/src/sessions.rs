@@ -50,9 +50,9 @@ use crate::radius::Line;
 use crate::sleep_proxy::Turn;
 use crate::state::{Action, Naming, Shared};
 use crate::store;
+use crate::time::{DAY_MS, unix_ms};
 use crate::timeline::{EapStep, End, Entry, Place, Roam, Timeline, What};
 
-const DAY_MS: u64 = 24 * 3600 * 1000;
 /// How long ended sessions are kept, and how many at most.
 pub const SESSIONS_KEEP_MS: u64 = 30 * DAY_MS;
 pub const SESSIONS_MAX: usize = 10_000;
@@ -255,12 +255,6 @@ pub struct Sessions {
     next_id: u64,
     dirty: bool,
     roamed: VecDeque<Roamed>,
-}
-
-/// Milliseconds since the epoch.
-pub fn unix_ms(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// When `ev`, heard at `now_ms`, happened: its AP's time, unless that is so

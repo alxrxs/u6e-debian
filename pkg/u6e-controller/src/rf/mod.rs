@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::State as Ext;
@@ -47,6 +47,7 @@ use u6e_proto::msg::Band;
 use crate::actions::{self, Via, Web};
 use crate::http::{error, json_response};
 use crate::state::{Action, Shared, State};
+use crate::time::{now_ms, unix_ms};
 use crate::view;
 
 use self::config::Settings;
@@ -91,11 +92,6 @@ struct Read {
     text: String,
     fetched: Option<SystemTime>,
     error: Option<String>,
-}
-
-fn unix_ms(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn round1(x: f64) -> f64 {
@@ -312,7 +308,7 @@ pub async fn get_plan(Ext(web): Ext<Web>) -> Response {
     }
     let mut v = json!({
         "configured": true,
-        "at": unix_ms(SystemTime::now()),
+        "at": now_ms(),
         "hash": hash(&plan, &inputs),
         "window_hours": planner.settings.rules.window_hours,
         "client_dbm": planner.settings.rules.client_dbm,

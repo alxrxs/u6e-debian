@@ -24,9 +24,10 @@ use tokio::time::{interval_at, timeout};
 use u6e_proto::msg::CommandKind;
 
 use super::plan::{POWER_SLACK, Proposal};
-use super::{Planner, channels, planned, unix_ms};
+use super::{Planner, channels, planned};
 use crate::agents::Timing;
 use crate::state::{Action, NotAsPlanned, Shared, Waiter};
+use crate::time::unix_ms;
 
 /// The least time between two asks of one radio.
 pub const RETRY: Duration = Duration::from_secs(5 * 60);

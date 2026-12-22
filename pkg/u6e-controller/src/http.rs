@@ -80,8 +80,9 @@ use crate::actions::{self, Access, Via, Web};
 use crate::services;
 use crate::spectrum::{self, Watching};
 use crate::state::{Change, Full, ROLLOUT_LOG_CAP, Shared, Unsent, WatchGuard};
+use crate::time::now_ms;
 use crate::view;
-use crate::{captures, limits, macauth, measure, names, rf, sessions, speedtest, theme, traffic};
+use crate::{captures, limits, macauth, measure, names, rf, speedtest, theme, traffic};
 
 /// How long a new WebSocket may take to say what it watches.
 const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -357,7 +358,7 @@ async fn api_traffic(Ext(web): Ext<Web>, Path(m): Path<String>, req: HeaderMap) 
     let admin = actions::is_admin(&req, &web.access.admin_group);
     let (view, due) = {
         let mut s = web.state.write();
-        let now = sessions::unix_ms(std::time::SystemTime::now());
+        let now = now_ms();
         let view = traffic::view(&s.traffic, &m, now, &*s, admin);
         let shown = if admin {
             traffic::shown(&s.traffic, &m, now)
@@ -371,7 +372,7 @@ async fn api_traffic(Ext(web): Ext<Web>, Path(m): Path<String>, req: HeaderMap) 
 }
 
 async fn api_auth_problems(Ext(state): Ext<Shared>) -> Response {
-    let now = sessions::unix_ms(std::time::SystemTime::now());
+    let now = now_ms();
     json_response(&view::auth_problems(&state.read(), now))
 }
 
@@ -386,7 +387,7 @@ async fn api_services(Ext(state): Ext<Shared>, Query(q): Query<ServicesQuery>) -
         Ok(m) => m,
         Err(why) => return error(StatusCode::BAD_REQUEST, why),
     };
-    let now = sessions::unix_ms(std::time::SystemTime::now());
+    let now = now_ms();
     let s = state.read();
     json_response(&services::view(
         &s.services,
@@ -407,7 +408,7 @@ async fn api_roaming(Ext(state): Ext<Shared>, Query(q): Query<RoamingQuery>) -> 
         Ok(m) => m,
         Err(why) => return error(StatusCode::BAD_REQUEST, why),
     };
-    let now = sessions::unix_ms(std::time::SystemTime::now());
+    let now = now_ms();
     let s = state.read();
     let name = |m: &[u8; 6]| s.identity(m).name().map(str::to_owned);
     json_response(&s.roaming.view(client, now, name))
@@ -423,7 +424,7 @@ async fn api_services_see(Ext(state): Ext<Shared>, Query(q): Query<SeeQuery>) ->
     let (Some(from), Some(to)) = (mac::parse_station(&q.from), mac::parse_station(&q.to)) else {
         return error(StatusCode::BAD_REQUEST, NOT_A_STATION);
     };
-    let now = sessions::unix_ms(std::time::SystemTime::now());
+    let now = now_ms();
     json_response(&services::see_view(&state.read().services, from, to, now))
 }
 

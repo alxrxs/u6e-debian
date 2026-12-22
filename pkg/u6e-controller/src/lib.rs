@@ -70,6 +70,7 @@ mod stall;
 pub mod state;
 mod store;
 pub mod theme;
+pub mod time;
 pub mod timeline;
 pub mod traffic;
 pub mod view;

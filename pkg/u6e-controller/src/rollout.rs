@@ -43,11 +43,11 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 
-use crate::configs::unix_ms;
 use crate::images::{Adding, Images, Kept};
 use crate::policy::{Phase, Store};
 use crate::stage::{Credentials, Stage, Staged, Target};
 use crate::state::{RolloutOutcome, Shared};
+use crate::time::now_ms;
 
 /// The longest gate.
 pub const GATE_MAX: Duration = Duration::from_secs(30 * 60);
@@ -296,7 +296,7 @@ impl Engine {
                         Staged::Done => {
                             let gate =
                                 u64::try_from(self.0.settings.gate.as_millis()).unwrap_or(u64::MAX);
-                            let deadline_ms = unix_ms().saturating_add(gate);
+                            let deadline_ms = now_ms().saturating_add(gate);
                             Next::Phase(Phase::Gate { deadline_ms })
                         }
                         Staged::Untouched(why) if !resumed => {
@@ -310,7 +310,7 @@ impl Engine {
                     }
                 }
                 Phase::Gate { deadline_ms } => {
-                    let wait = Duration::from_millis(deadline_ms.saturating_sub(unix_ms()));
+                    let wait = Duration::from_millis(deadline_ms.saturating_sub(now_ms()));
                     let wait = if resumed {
                         wait.max(self.0.resume)
                     } else {

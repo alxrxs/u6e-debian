@@ -49,8 +49,9 @@ use u6e_proto::mac;
 use super::{Measured, SpeedTests, Status, mbits};
 use crate::actions::{Access, Via, Web, cross_site, user};
 use crate::http::{error, json_response};
-use crate::sessions::{self, unix_ms};
+use crate::sessions;
 use crate::state::{Action, Shared, State};
+use crate::time::unix_ms;
 use crate::view;
 
 /// Each user's tests in an hour, and the tests running across the site.

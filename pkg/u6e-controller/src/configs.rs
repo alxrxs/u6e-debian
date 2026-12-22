@@ -23,7 +23,6 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
@@ -35,6 +34,7 @@ use u6e_proto::tls::Identity;
 
 use crate::policy::ConfigId;
 use crate::store::{Store, Unreadable};
+use crate::time::now_ms;
 
 /// The checked `[configs]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,11 +87,6 @@ pub fn signing_key(pem: &str, identity: &Identity) -> Result<Ed25519KeyPair, Str
         return Err("the signing key is the link's key: it must be one of its own".into());
     }
     Ok(key)
-}
-
-pub(crate) fn unix_ms() -> u64 {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH);
-    since.map_or(0, |d| d.as_millis() as u64)
 }
 
 /// The latest configuration signed for an AP: its sequence number, and when
@@ -205,7 +200,7 @@ impl Signer {
         radios: Vec<RadioConfig>,
         signed_ms: Option<u64>,
     ) -> io::Result<(SignedConfig, ConfigId)> {
-        let seq = unix_ms().max(self.last_seq + 1);
+        let seq = now_ms().max(self.last_seq + 1);
         let signed = config::sign(&self.key, hostname, seq, radios.clone());
         let latest = Latest {
             seq,

@@ -6,9 +6,11 @@
 //! hour past the window is dropped; a controller that restarts starts over.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use u6e_proto::msg::{Band, Radio, Snapshot};
+
+use crate::time::unix;
 
 /// The hours kept unless the configuration says otherwise.
 pub const WINDOW: u64 = 24;
@@ -84,8 +86,7 @@ pub struct History {
 }
 
 fn hour_of(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() / 3600)
+    unix(t).as_secs() / 3600
 }
 
 impl History {
@@ -204,6 +205,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
     use u6e_proto::msg::{Bss, Station};
 
     fn radio(channel: u16, active: u64, busy: u64, tx: u64) -> Radio {

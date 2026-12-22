@@ -58,6 +58,7 @@ use u6e_proto::{mac, text};
 use crate::fetch::{self, Server};
 use crate::mtls::{self, Endpoint, Failure};
 use crate::state::Shared;
+use crate::time::unix;
 
 /// How often Loki is read.
 pub const EVERY: Duration = Duration::from_secs(60);
@@ -305,8 +306,7 @@ struct Read {
 }
 
 fn nanos(t: SystemTime) -> u64 {
-    t.duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64)
+    unix(t).as_nanos() as u64
 }
 
 fn key(ns: u64, l: &Line) -> (u64, u64) {
