@@ -57,6 +57,9 @@ use crate::wificonf::{self, Class, Conf, Set};
 pub const CS_COUNT: u32 = 5;
 /// How long a switch may take: [`CS_COUNT`] beacons and some.
 const SWITCH_WAIT: Duration = Duration::from_secs(2);
+/// How often a switch is looked for: a beacon interval, as each look dumps
+/// the radio's interfaces and channels.
+const SWITCH_POLL: Duration = Duration::from_millis(100);
 /// Time the steered clients get to move before u6e-wifi restarts.
 const STEER_GRACE: Duration = Duration::from_secs(3);
 const DETAIL_MAX: usize = 1000;
@@ -109,7 +112,13 @@ impl NlPhy {
 /// Switches the radio of `band` as `s` says, announced over [`CS_COUNT`]
 /// beacons, and waits up to `wait` for it to operate there. The modes of
 /// the switch are those the radio runs.
-fn switch(h: &mut Hostapd, band: Band, s: &Switch, wait: Duration) -> Result<String, String> {
+fn switch(
+    h: &mut Hostapd,
+    phy: &mut dyn Phy,
+    band: Band,
+    s: &Switch,
+    wait: Duration,
+) -> Result<(), String> {
     let iface = wificonf::iface(band);
     let status = h
         .request(iface, "STATUS")
@@ -134,20 +143,20 @@ fn switch(h: &mut Hostapd, band: Band, s: &Switch, wait: Duration) -> Result<Str
         }
     }
     ask(h, iface, &cmd)?;
-    let want = format!("freq={}", s.freq_mhz);
     let end = Instant::now() + wait;
     loop {
-        let status = h.request(iface, "STATUS").unwrap_or_default();
-        if status.lines().any(|l| l == want) {
-            return Ok(format!("{iface}: on {} MHz", s.freq_mhz));
-        }
+        let why = match phy.radio(band) {
+            Ok(now) if now.runs(s) => return Ok(()),
+            Ok(_) => format!(
+                "{iface}: not on {} MHz, {} MHz wide, after the switch",
+                s.freq_mhz, s.width_mhz
+            ),
+            Err(e) => e,
+        };
         if Instant::now() >= end {
-            return Err(format!(
-                "{iface}: not on {} MHz after the switch",
-                s.freq_mhz
-            ));
+            return Err(why);
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(SWITCH_POLL);
     }
 }
 
@@ -155,6 +164,13 @@ fn switch(h: &mut Hostapd, band: Band, s: &Switch, wait: Duration) -> Result<Str
 fn ask(h: &mut Hostapd, iface: &str, cmd: &str) -> Result<(), String> {
     h.command(iface, cmd)
         .map_err(|e| format!("{iface}: {cmd}: {e}"))
+}
+
+/// Rebuilds the beacons of a radio's BSSs, its own (the first) last: in a
+/// Multiple BSSID set its beacon carries the others'.
+fn update_beacons(h: &mut Hostapd, bsss: &[String]) -> Result<(), String> {
+    let mut each = bsss.iter().rev();
+    each.try_for_each(|b| ask(h, b, "UPDATE_BEACON"))
 }
 
 /// The controller's radio commands, as a radio runs: a channel switch,
@@ -196,7 +212,9 @@ impl Radios {
         if now.runs(&s) {
             return Ok(format!("{name}: on {} MHz already", s.freq_mhz));
         }
-        switch(&mut self.hostapd, band, &s, self.switch_wait)
+        let phy = self.phy.as_mut();
+        switch(&mut self.hostapd, phy, band, &s, self.switch_wait)?;
+        Ok(format!("{name}: on {} MHz", s.freq_mhz))
     }
 
     /// Sets the transmit power of the radio of `band` to `dbm`, held to
@@ -225,9 +243,13 @@ struct Step {
     clamped: Option<String>,
 }
 
-/// What undoes a step that was taken.
+/// What undoes a step that was taken, or that may have been: hostapd did not
+/// answer in time.
 enum Undo {
     Set(Set),
+    /// The beacons of these BSSs are rebuilt, once the settings before it on
+    /// the way back are.
+    Beacons(Vec<String>),
     Switch(Band, Switch),
 }
 
@@ -469,12 +491,18 @@ impl Apply {
             // The helper set it.
             Class::Power => Ok(Mechanism::Power),
             Class::InPlace(sets) => {
+                let bsss: Vec<String> = s.new.bsss.iter().map(|b| b.iface.clone()).collect();
+                undo.push(Undo::Beacons(bsss.clone()));
                 for set in sets {
                     let cmd = format!("SET {} {}", set.key, set.value);
-                    ask(&mut self.hostapd, &set.iface, &cmd)?;
-                    undo.push(Undo::Set(set.clone()));
+                    let done = self.hostapd.command(&set.iface, &cmd);
+                    let silent = |e: &io::Error| e.kind() == io::ErrorKind::TimedOut;
+                    if done.is_ok() || done.as_ref().is_err_and(silent) {
+                        undo.push(Undo::Set(set.clone()));
+                    }
+                    done.map_err(|e| format!("{}: {cmd}: {e}", set.iface))?;
                 }
-                self.update_beacons(&s.new)?;
+                update_beacons(&mut self.hostapd, &bsss)?;
                 Ok(Mechanism::InPlace)
             }
             Class::Channel => {
@@ -484,43 +512,36 @@ impl Apply {
                 if now.runs(sw) {
                     return Ok(Mechanism::Unchanged);
                 }
-                switch(&mut self.hostapd, s.band, sw, self.switch_wait)?;
                 undo.push(Undo::Switch(s.band, now.here()));
+                self.switch(s.band, sw)?;
                 Ok(Mechanism::ChannelSwitch)
             }
         }
     }
 
-    /// Rebuilds the beacons of a radio's BSSs, its own last: in a Multiple
-    /// BSSID set its beacon carries the others'.
-    fn update_beacons(&mut self, radio: &Conf) -> Result<(), String> {
-        for bss in radio.bsss.iter().rev() {
-            ask(&mut self.hostapd, &bss.iface, "UPDATE_BEACON")?;
-        }
-        Ok(())
+    fn switch(&mut self, band: Band, to: &Switch) -> Result<(), String> {
+        let phy = self.phy.as_mut();
+        switch(&mut self.hostapd, phy, band, to, self.switch_wait)
     }
 
     /// Undoes what was taken, last first, and has the helper put the
     /// previous configuration back; says how that went.
     fn undo(&mut self, undo: Vec<Undo>) -> String {
         let mut failed = Vec::new();
-        let mut beacons = Vec::new();
         for u in undo.into_iter().rev() {
-            let r = match u {
+            let done = match u {
                 Undo::Set(s) => {
-                    beacons.push(s.iface.clone());
                     let cmd = format!("SET {} {}", s.key, s.old);
                     ask(&mut self.hostapd, &s.iface, &cmd)
                 }
-                Undo::Switch(band, back) => {
-                    switch(&mut self.hostapd, band, &back, self.switch_wait).map(drop)
-                }
+                Undo::Beacons(bsss) => update_beacons(&mut self.hostapd, &bsss),
+                // One that did not switch is where it was.
+                Undo::Switch(band, back) => match self.phy.radio(band) {
+                    Ok(now) if now.runs(&back) => Ok(()),
+                    _ => self.switch(band, &back),
+                },
             };
-            failed.extend(r.err());
-        }
-        beacons.dedup();
-        for b in beacons {
-            failed.extend(ask(&mut self.hostapd, &b, "UPDATE_BEACON").err());
+            failed.extend(done.err());
         }
         failed.extend(self.helper.ask(&Request::Revert).err());
         if failed.is_empty() {
@@ -675,46 +696,51 @@ mod tests {
     #[derive(Default)]
     struct Hostapds {
         fail: Option<String>,
+        /// A command it does and does not answer.
+        silent: Option<String>,
+        /// Channel switches are taken and lead nowhere.
+        stuck: bool,
         said: &'static str,
-        freq: HashMap<String, u32>,
+        /// Each radio's primary frequency, width and centre, MHz.
+        at: HashMap<String, (u32, u16, u32)>,
         log: Vec<String>,
     }
 
     impl Hostapds {
-        fn answer(&mut self, iface: &str, req: &str) -> String {
+        fn answer(&mut self, iface: &str, req: &str) -> Option<String> {
             let radio = iface.split('-').next().unwrap_or(iface).to_owned();
             if req == "STATUS" {
-                let freq = self.freq.get(&radio).copied().unwrap_or(0);
-                return format!(
-                    "state=ENABLED\nfreq={freq}\nieee80211n=1\nieee80211ac=1\nieee80211ax=1\n"
-                );
+                return Some("state=ENABLED\nieee80211n=1\nieee80211ac=1\nieee80211ax=1\n".into());
             }
             if let Some(mac) = req.strip_prefix("STA ") {
-                return format!("{mac}\nflags=[AUTH][ASSOC][AUTHORIZED]\n{}", self.said);
+                let flags = "[AUTH][ASSOC][AUTHORIZED]";
+                return Some(format!("{mac}\nflags={flags}\n{}", self.said));
             }
             self.log.push(format!("{iface} {req}"));
             if self.fail.as_deref() == Some(req) {
-                return "FAIL\n".into();
+                return Some("FAIL\n".into());
             }
-            if let Some(rest) = req.strip_prefix("CHAN_SWITCH ") {
-                let freq = rest
-                    .split(' ')
-                    .nth(1)
-                    .and_then(|f| f.parse().ok())
-                    .unwrap_or(0);
-                self.freq.insert(radio, freq);
+            if req.starts_with("CHAN_SWITCH ") && !self.stuck {
+                let word = |key: &str| {
+                    let mut words = req.split(' ');
+                    words.find_map(|w| w.strip_prefix(key)?.parse::<u32>().ok())
+                };
+                let freq = req.split(' ').nth(2).unwrap().parse().unwrap();
+                let width = word("bandwidth=").unwrap_or(20) as u16;
+                let centre = word("center_freq1=").unwrap_or(freq);
+                self.at.insert(radio, (freq, width, centre));
             }
-            "OK\n".into()
+            (self.silent.as_deref() != Some(req)).then(|| "OK\n".into())
         }
     }
 
-    /// A fixed radio state per band, as the AP's three radios are in the
-    /// fixture: 2.4 GHz on 13, 5 GHz on 149 at 80 MHz, 6 GHz on 53 at 160.
-    struct FakePhy;
+    /// The AP's three radios, where the hostapds have them; in the fixture
+    /// 2.4 GHz is on 13, 5 GHz on 149 at 80 MHz, 6 GHz on 53 at 160.
+    struct FakePhy(Arc<Mutex<Hostapds>>);
 
     impl Phy for FakePhy {
         fn radio(&mut self, band: Band) -> Result<RadioState, String> {
-            Ok(match band {
+            let mut r = match band {
                 Band::B24 => RadioState {
                     caps: BandCaps {
                         channels: (1..=13)
@@ -739,7 +765,18 @@ mod tests {
                 },
                 Band::B5 => radio5(),
                 Band::B6 => radio6(),
-            })
+            };
+            let at = self
+                .0
+                .lock()
+                .unwrap()
+                .at
+                .get(wificonf::iface(band))
+                .copied();
+            if let Some(at) = at {
+                (r.freq_mhz, r.width_mhz, r.center_mhz) = at;
+            }
+            Ok(r)
         }
     }
 
@@ -769,12 +806,9 @@ mod tests {
                 said: "ext_capab=0400080000400040000010\n",
                 ..Hostapds::default()
             }));
-            hostapds.lock().unwrap().freq = [("wlan24", 2472), ("wlan5", 5745), ("wlan6", 6215)]
-                .map(|(i, f)| (i.to_owned(), f))
-                .into();
             let answers = Arc::clone(&hostapds);
             fake(&ctrl, &BSSS, move |iface, req| {
-                Some(answers.lock().unwrap().answer(iface, req))
+                answers.lock().unwrap().answer(iface, req)
             });
             let helper_log = t.path().join("helper.log");
             let server = Server {
@@ -811,7 +845,7 @@ mod tests {
                     socket: sock,
                     wait: Duration::from_secs(10),
                 },
-                phy: Box::new(FakePhy),
+                phy: Box::new(FakePhy(Arc::clone(&hostapds))),
                 targets,
                 signer: Some(signer_public()),
                 ap: "ap1".into(),
@@ -1107,6 +1141,8 @@ mod tests {
                 "wlan5 SET bss_load_update_period 60",
                 "wlan5 SET dtim_period 1",
                 "wlan5 SET bss_load_update_period 50",
+                "wlan5-2 UPDATE_BEACON",
+                "wlan5-1 UPDATE_BEACON",
                 "wlan5 UPDATE_BEACON",
             ]
         );
@@ -1127,7 +1163,7 @@ mod tests {
                 "wlan5 CHAN_SWITCH 5 5180 sec_channel_offset=1 center_freq1=5210 bandwidth=80 ht vht he"
             ]
         );
-        assert_eq!(r.hostapds.lock().unwrap().freq["wlan5"], 5180);
+        assert_eq!(r.hostapds.lock().unwrap().at["wlan5"], (5180, 80, 5210));
         assert_eq!(r.installed(), new);
     }
 
@@ -1185,21 +1221,12 @@ mod tests {
     fn a_radio_already_on_the_new_channel_is_left_alone() {
         let text = edit(WLAN5, "channel=149", "channel=157");
         let mut r = Rig::new();
-        r.apply.phy = Box::new(On157);
+        let on157 = (5785, 80, 5775);
+        r.hostapds.lock().unwrap().at = [("wlan5".to_owned(), on157)].into();
         let done = r.run(signed(1, with5(&text, 23)));
         assert_eq!(mechanisms(&done), [Unchanged, Unchanged, Unchanged]);
         assert!(r.requests().is_empty());
         assert_eq!(r.installed(), with5(&text, 23));
-    }
-
-    struct On157;
-
-    impl Phy for On157 {
-        fn radio(&mut self, band: Band) -> Result<RadioState, String> {
-            let mut r = FakePhy.radio(band)?;
-            r.freq_mhz = 5785;
-            Ok(r)
-        }
     }
 
     /// A radio switched before another's step failed is switched back.
@@ -1230,7 +1257,45 @@ mod tests {
                 "wlan5 CHAN_SWITCH 5 5745 sec_channel_offset=1 center_freq1=5775 bandwidth=80 ht vht he",
             ]
         );
-        assert_eq!(r.hostapds.lock().unwrap().freq["wlan5"], 5745);
+        assert_eq!(r.hostapds.lock().unwrap().at["wlan5"], (5745, 80, 5775));
+        assert_eq!(r.installed(), fixture());
+    }
+
+    /// A setting hostapd took without a word in time is undone with the rest.
+    #[test]
+    fn a_step_hostapd_did_not_answer_is_undone() {
+        let mut r = Rig::new();
+        r.hostapds.lock().unwrap().silent = Some("SET dtim_period 1".into());
+        let text = edit(WLAN5, "dtim_period=3", "dtim_period=1");
+        let done = r.run(signed(1, with5(&text, 23)));
+        assert_eq!(
+            done.detail,
+            "wlan5: SET dtim_period 1: no answer; undone, the previous configuration is back"
+        );
+        assert_eq!(r.requests()[1], "wlan5 SET dtim_period 3");
+        assert_eq!(r.installed(), fixture());
+    }
+
+    /// A radio that keeps its primary channel and changes width has switched
+    /// only once it runs the new width; one that never did is left alone by
+    /// the undoing.
+    #[test]
+    fn a_change_of_width_is_waited_for() {
+        let text = edit(WLAN5, "vht_oper_chwidth=", "vht_oper_chwidth=0");
+        let text = edit(&text, "he_oper_chwidth=", "he_oper_chwidth=0");
+        let mut r = Rig::new();
+        let done = r.run(signed(1, with5(&text, 23)));
+        assert_eq!((done.ok, done.detail.as_str()), (true, "installed"));
+        assert_eq!(r.hostapds.lock().unwrap().at["wlan5"].1, 40);
+        let mut r = Rig::new();
+        r.hostapds.lock().unwrap().stuck = true;
+        let done = r.run(signed(1, with5(&text, 23)));
+        assert_eq!(
+            done.detail,
+            "wlan5: not on 5745 MHz, 40 MHz wide, after the switch; undone, the previous \
+             configuration is back"
+        );
+        assert_eq!(r.requests().len(), 1);
         assert_eq!(r.installed(), fixture());
     }
 
@@ -1334,7 +1399,7 @@ mod tests {
             )
             .unwrap(),
             helper: r.apply.helper.clone(),
-            phy: Box::new(FakePhy),
+            phy: Box::new(FakePhy(Arc::clone(&r.hostapds))),
             switch_wait: Duration::from_secs(2),
         }
     }
