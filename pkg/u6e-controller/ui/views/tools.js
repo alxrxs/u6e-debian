@@ -375,7 +375,6 @@ export function capturePanel(store, mac) {
     lock.replaceChildren(admin ? '' : lockNote(store, 'Capturing'));
     const done = mine.filter((c) => !c.running);
     list.replaceChildren(done.length ? h('ul', { class: 'captures' }, done.map((c) => {
-      const ok = /^(stopped|its time is up|its size limit is reached)$/.test(c.reason);
       const file = c.file && admin
         ? h('a', { class: 'btn quiet', href: `/api/captures/${c.id}/file`, download: '' }, icon(DOWN), h('span', {}, 'Download'))
         : null;
@@ -383,7 +382,7 @@ export function capturePanel(store, mac) {
         h('div', { class: 'cap-main' },
           h('b', {}, `${hm(c.at)}`), h('span', { class: 'muted' }, ` ${ago(c.at)} on ${c.ap}${c.user ? `, by ${c.user}` : ''}`),
           h('small', { class: 'block' }, `${bytes(c.bytes)}, ${c.packets} packets${c.dropped ? `, ${c.dropped} dropped` : ''} · filter ${c.filter} · `,
-            h('span', { class: ok ? '' : 'q-poor' }, c.reason),
+            h('span', { class: c.ok ? '' : 'q-poor' }, c.reason),
             c.mechanism ? ` · ${c.mechanism === 'mirror' ? 'mirrored by the NSS' : 'taken off the offload'}` : '',
             c.file ? '' : ' · its file is no longer kept')),
         file);

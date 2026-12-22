@@ -5,8 +5,9 @@
 //! capture's size, to `<id>.pcapng` (0600) in `captures_path`, then
 //! acknowledged, which lets the AP send another. A capture the AP does not
 //! end in its time and a minute is ended here as lost, and one whose AP's
-//! link goes ends with it. The files are kept 24 hours and 250 MB in all,
-//! the oldest going first; a restarted controller starts with none.
+//! link goes ends with it. The files are kept for [`KEEP`], [`TOTAL_MAX`]
+//! bytes in all and with the newest [`RECORDS_MAX`] captures, the oldest
+//! going first; a restarted controller starts with none.
 //!
 //!   POST /api/clients/{mac}/capture  {"secs": 60, "max_mb": 10, "snaplen": 128,
 //!                                     "filter": {"proto": "tcp", "port": 443, "host": null}}
@@ -18,7 +19,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::net::IpAddr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -34,7 +35,7 @@ use u6e_proto::msg::{
     CaptureChunk, CaptureFilter, CaptureMechanism, CaptureRequest, CaptureState, CtlMsg,
     FilterProto,
 };
-use u6e_proto::{mac, text};
+use u6e_proto::{capture, mac, text};
 
 use crate::actions::{Via, Web, is_admin, refusal, user};
 use crate::http::{NOT_A_STATION, error, json_response, unsent};
@@ -46,7 +47,8 @@ use crate::state::{Action, Shared, State};
 /// reach.
 pub const KEEP: Duration = Duration::from_secs(24 * 3600);
 pub const TOTAL_MAX: u64 = 250_000_000;
-/// The captures remembered, newest last; a running one is never forgotten.
+/// The captures remembered, newest last, a page's list of them; a running
+/// one is never forgotten.
 const RECORDS_MAX: usize = 32;
 /// Past its time, how long a capture may still take to end.
 const LATE: Duration = Duration::from_secs(60);
@@ -74,10 +76,7 @@ pub struct Capture {
 impl Capture {
     /// Whether it ended as a capture ends: asked to, its time or size up.
     pub fn ended_well(&self) -> bool {
-        matches!(
-            self.reason.as_str(),
-            "stopped" | "its time is up" | "its size limit is reached"
-        )
+        capture::ended_well(&self.reason)
     }
 }
 
@@ -87,6 +86,8 @@ pub struct Captures {
     pub dir: Option<PathBuf>,
     next_id: u64,
     pub list: VecDeque<Capture>,
+    /// The ids of those forgotten whose files are still there.
+    forgotten: Vec<u64>,
 }
 
 pub fn mechanism_name(m: CaptureMechanism) -> &'static str {
@@ -113,6 +114,7 @@ impl Captures {
             dir: Some(dir.to_owned()),
             next_id: unix_ms(SystemTime::now()),
             list: VecDeque::new(),
+            forgotten: Vec::new(),
         })
     }
 
@@ -170,11 +172,8 @@ impl Captures {
             .mode(0o600)
             .open(path)
             .map_err(|e| format!("its file: {e}"))?;
-        if let Some(old) = forget.and_then(|i| self.list.remove(i))
-            && let Some(p) = self.path(old.id)
-        {
-            let _ = fs::remove_file(p);
-        }
+        let old = forget.and_then(|i| self.list.remove(i));
+        self.forgotten.extend(old.filter(|c| c.file).map(|c| c.id));
         self.list.push_back(Capture {
             id: request.id,
             ap: ap.to_owned(),
@@ -250,10 +249,11 @@ impl Captures {
             .collect()
     }
 
-    /// The files no longer kept at `now`, their records marked so: past
-    /// [`KEEP`], then the oldest ended ones beyond [`TOTAL_MAX`].
+    /// The files no longer kept at `now`, their records marked so: those
+    /// forgotten, those past [`KEEP`], then the oldest ended ones beyond
+    /// [`TOTAL_MAX`].
     pub fn expired(&mut self, now: SystemTime) -> Vec<PathBuf> {
-        let mut gone = Vec::new();
+        let mut gone = std::mem::take(&mut self.forgotten);
         for c in self.list.iter_mut().filter(|c| c.file && !c.running) {
             let old = c
                 .ended
@@ -335,6 +335,7 @@ pub fn view(state: &State) -> Value {
             "packets": c.packets,
             "dropped": c.dropped,
             "reason": c.reason,
+            "ok": c.running || c.ended_well(),
             "ended": c.ended.map(unix_ms),
             "file": c.file && !c.running,
         })
@@ -363,11 +364,7 @@ struct StartBody {
 fn request(m: [u8; 6], b: StartBody) -> Result<CaptureRequest, String> {
     let proto = match b.filter.proto.as_deref() {
         None => None,
-        Some("tcp") => Some(FilterProto::Tcp),
-        Some("udp") => Some(FilterProto::Udp),
-        Some("icmp") => Some(FilterProto::Icmp),
-        Some("arp") => Some(FilterProto::Arp),
-        Some(_) => return Err("the protocol is tcp, udp, icmp or arp".into()),
+        Some(name) => Some(FilterProto::named(name)?),
     };
     let r = CaptureRequest {
         id: 0,
@@ -489,8 +486,16 @@ pub async fn file(Ext(web): Ext<Web>, UrlPath(id): UrlPath<String>, req: HeaderM
         return error(StatusCode::NOT_FOUND, "no such file");
     };
     let read = tokio::task::spawn_blocking(move || fs::read(path)).await;
-    let Ok(Ok(bytes)) = read else {
-        return error(StatusCode::NOT_FOUND, "no such file");
+    let bytes = match read.unwrap_or_else(|e| Err(io::Error::other(e))) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return error(StatusCode::NOT_FOUND, "no such file");
+        }
+        Err(e) => {
+            let why = format!("the file of capture {} could not be read: {e}", c.id);
+            eprintln!("u6e-controller: {why}");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, &why);
+        }
     };
     let name = format!(
         "{}-{}-{}.pcapng",
@@ -565,7 +570,7 @@ pub fn supervise(state: &Shared, now: SystemTime) {
     };
     for p in gone {
         if let Err(e) = fs::remove_file(&p)
-            && e.kind() != io::ErrorKind::NotFound
+            && e.kind() != ErrorKind::NotFound
         {
             eprintln!("u6e-controller: {}: {e}", p.display());
         }
@@ -694,6 +699,9 @@ mod tests {
         assert_eq!(c.list.len(), RECORDS_MAX);
         assert!(c.get(first.id).is_some_and(|x| x.running), "it is kept");
         assert!(c.get(first.id + 1).is_none(), "the oldest ended goes");
+        let file = c.path(first.id + 1).unwrap();
+        assert_eq!(c.expired(SystemTime::now()), [file], "and its file");
+        assert!(c.expired(SystemTime::now()).is_empty(), "once");
         c.end("ap2", r.id, "stopped");
 
         // An ended file goes once what a running capture may still write

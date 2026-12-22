@@ -12,7 +12,7 @@ use u6e_proto::msg::{
     AgentMsg, CaptureChunk, CaptureMechanism, CaptureRequest, CaptureState, Limit, LimitState,
     LimitStatus, LimitTarget, Snapshot,
 };
-use u6e_proto::text;
+use u6e_proto::{capture, text};
 
 /// How each limit stands on the AP `snap` is of.
 pub fn states(limits: &[Limit], snap: &Snapshot) -> Vec<LimitState> {
@@ -91,6 +91,8 @@ pub struct Capture {
 
 /// The chunks the controller may leave unacknowledged.
 const CREDIT: u64 = 4;
+/// The packets of a second's chunk.
+const CHUNK_PACKETS: u64 = 40;
 
 impl Capture {
     pub fn start(ap: usize, request: CaptureRequest, now_s: u64) -> (Self, AgentMsg) {
@@ -132,7 +134,7 @@ impl Capture {
     /// end when its time or size is up.
     pub fn next(&mut self, now_s: u64) -> (Option<AgentMsg>, Option<AgentMsg>) {
         if now_s >= self.started + u64::from(self.request.secs) {
-            return (None, Some(self.state(false, "its time is up")));
+            return (None, Some(self.state(false, capture::TIME_UP)));
         }
         let unacked = self.seq - self.acked.map_or(0, |a| a + 1);
         if unacked >= CREDIT {
@@ -143,14 +145,14 @@ impl Capture {
         } else {
             Vec::new()
         };
-        for i in 0..40 {
+        for i in 0..CHUNK_PACKETS {
             data.extend(packet(&self.request, now_s, i));
         }
         if self.bytes + data.len() as u64 > u64::from(self.request.max_bytes) {
-            return (None, Some(self.state(false, "its size limit is reached")));
+            return (None, Some(self.state(false, capture::FULL)));
         }
         self.bytes += data.len() as u64;
-        self.packets += 40;
+        self.packets += CHUNK_PACKETS;
         let chunk = CaptureChunk {
             id: self.request.id,
             seq: self.seq,

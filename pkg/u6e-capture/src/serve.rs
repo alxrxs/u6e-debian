@@ -21,6 +21,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+use u6e_proto::capture::{FULL, STOPPED, TIME_UP};
 use u6e_proto::frame::{read_frame, write_frame};
 use u6e_proto::local::{poll, pollfd};
 use u6e_proto::msg::{
@@ -281,7 +282,7 @@ impl Capture {
         loop {
             let now = Instant::now();
             if now >= deadline {
-                return "its time is up".into();
+                return TIME_UP.into();
             }
             if now >= scanned + RESCAN_EVERY {
                 scanned = now;
@@ -320,7 +321,7 @@ impl Capture {
             if fds[1].revents & libc::POLLIN != 0 {
                 let mut b = [0u8; 16];
                 match self.conn.read(&mut b) {
-                    Ok(0) => return "stopped".into(),
+                    Ok(0) => return STOPPED.into(),
                     Ok(_) => return "the agent sent more than its request".into(),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                     Err(e) => return format!("the agent went: {e}"),
@@ -398,7 +399,7 @@ impl Capture {
         }
         block.extend(pcapng::packet(id, r.ts_ns, data, r.orig_len, dir));
         if self.bytes + block.len() as u64 > u64::from(self.req.max_bytes) {
-            return Err("its size limit is reached".into());
+            return Err(FULL.into());
         }
         if self.chunk.len() + block.len() > CHUNK_TARGET {
             // The agent takes what it can first; an error is the loop's to see.

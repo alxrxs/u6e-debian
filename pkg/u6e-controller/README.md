@@ -312,7 +312,7 @@ GET  /api/captures/{id}/file
 | Snaplen | 64 to 65535 bytes |
 | Filter | Protocol, port and host, a closed structure |
 | At once | One per access point, on the access point the client is on |
-| Kept | 24 hours and 250 MB in all, the oldest first; a running capture counts at the most it may write, and one that could take the running ones past the total is refused |
+| Kept | 24 hours, 250 MB in all and the newest 32 captures, the oldest going first; a running capture counts at the most it may write, and one that could take the running ones past the total is refused |
 
 - Chunks are written in order and within the capture's size to `<id>.pcapng` in `captures_path`, each acknowledged after it is written, which lets the access point send the next.
 - A capture the access point does not end within its time and a minute is ended as lost; one whose access point's link goes ends with it. None is kept across a restart.

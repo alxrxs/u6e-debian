@@ -1506,7 +1506,8 @@ async fn agent(
                 }
                 CtlMsg::CaptureStop { id } => {
                     if let Some(c) = capture.take_if(|c| c.request.id == id) {
-                        send(&mut wr, &c.state(false, "stopped")).await?;
+                        let stopped = c.state(false, u6e_proto::capture::STOPPED);
+                        send(&mut wr, &stopped).await?;
                     }
                 }
                 CtlMsg::CaptureAck { id, seq } => {

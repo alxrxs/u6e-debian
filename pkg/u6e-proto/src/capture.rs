@@ -10,6 +10,17 @@
 /// Where the helper listens.
 pub const SOCKET: &str = "/run/u6e-capture/sock";
 
+/// Why a capture ended, as the helper's last state gives it, when it ended
+/// as captures do; any other reason says what went wrong.
+pub const STOPPED: &str = "stopped";
+pub const TIME_UP: &str = "its time is up";
+pub const FULL: &str = "its size limit is reached";
+
+/// Whether a capture that ended for `reason` ended as captures do.
+pub fn ended_well(reason: &str) -> bool {
+    [STOPPED, TIME_UP, FULL].contains(&reason)
+}
+
 /// What a capture changed, written before it changes anything and removed
 /// once it is put back: while it exists the NSS offload is held back.
 pub const RESTORE: &str = "/run/u6e-capture/restore";

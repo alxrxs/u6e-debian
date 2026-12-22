@@ -2096,6 +2096,15 @@ fn a_capture_is_streamed_kept_and_downloaded_by_an_admin() {
     assert!(head.starts_with("HTTP/1.0 403"), "{head}");
     let (head, _) = http_get_full(r.c.http, "/api/captures/1/file", ADMIN);
     assert!(head.starts_with("HTTP/1.0 404"), "{head}");
+    // A file that is there and cannot be read is another matter.
+    let file = {
+        let captures = &r.c.state.read().captures;
+        captures.path(captures.list[0].id).unwrap()
+    };
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    let (head, _) = http_get_full(r.c.http, &path, ADMIN);
+    assert!(head.starts_with("HTTP/1.0 500"), "{head}");
     // Its start, the stop asked and its end are events naming who.
     let events = json_get(r.c.http, "/api/events");
     let captures: Vec<&Value> = events

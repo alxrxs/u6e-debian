@@ -1087,6 +1087,33 @@ pub enum FilterProto {
     Arp,
 }
 
+impl FilterProto {
+    const ALL: [FilterProto; 4] = [
+        FilterProto::Tcp,
+        FilterProto::Udp,
+        FilterProto::Icmp,
+        FilterProto::Arp,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FilterProto::Tcp => "tcp",
+            FilterProto::Udp => "udp",
+            FilterProto::Icmp => "icmp",
+            FilterProto::Arp => "arp",
+        }
+    }
+
+    /// The protocol of that [`FilterProto::name`].
+    pub fn named(name: &str) -> Result<Self, String> {
+        let found = Self::ALL.into_iter().find(|p| p.name() == name);
+        found.ok_or_else(|| {
+            let names = Self::ALL.map(FilterProto::name).join(", ");
+            format!("the protocol is one of {names}")
+        })
+    }
+}
+
 /// What of a client's traffic a capture keeps: every field set must match.
 /// A port is either end's (of TCP or UDP, either without a protocol); a
 /// host is either end's address (with ARP, the sender's or the target's).
@@ -1101,15 +1128,7 @@ pub struct CaptureFilter {
 impl fmt::Display for CaptureFilter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut parts = Vec::new();
-        parts.extend(self.proto.map(|p| {
-            let name = match p {
-                FilterProto::Tcp => "tcp",
-                FilterProto::Udp => "udp",
-                FilterProto::Icmp => "icmp",
-                FilterProto::Arp => "arp",
-            };
-            name.to_owned()
-        }));
+        parts.extend(self.proto.map(|p| p.name().to_owned()));
         parts.extend(self.port.map(|p| format!("port {p}")));
         parts.extend(self.host.map(|h| format!("host {h}")));
         if parts.is_empty() {
