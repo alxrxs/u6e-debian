@@ -56,8 +56,6 @@ use self::site::{Change, Setting, Site};
 
 /// How long the site file read from the clone is taken as current.
 const FETCH_EVERY: Duration = Duration::from_secs(60);
-/// The most radios one apply names.
-const MAX_RADIOS: usize = 16;
 
 /// Why a radio is not moved live onto a DFS block.
 const RADAR: &str = "DFS radar check (CAC) · applies at next config push";
@@ -463,12 +461,13 @@ pub async fn apply(Ext(web): Ext<Web>, req: HeaderMap, body: Bytes) -> Response 
             "not {\"plan\", \"radios\": [{\"key\", \"channel\", \"width\", \"center\", \"power\"}, …]}",
         );
     };
-    if b.radios.is_empty() || b.radios.len() > MAX_RADIOS {
-        return error(StatusCode::BAD_REQUEST, "radios must name 1 to 16 radios");
+    if b.radios.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "radios must name a radio");
     }
     let user = actions::user(&req);
     {
-        // Only names of this site's radios reach the events and the journal.
+        // Only names of this site's radios reach the events and the journal,
+        // each once, which bounds them.
         let state = web.state.read();
         let mut seen = BTreeMap::new();
         for c in &b.radios {

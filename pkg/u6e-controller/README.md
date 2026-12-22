@@ -578,7 +578,7 @@ A range holds every channel of its band from its first to its last. `dfs = true`
 
 `GET /api/rf/plan` shows each radio's proposal with its predicted busy time and client SNR, the site file's power as the radio takes it (`planned_power`), the assumed client power, and the plan's hash. It reads the site file from the clone, fetched at most once a minute.
 
-An admin's `POST /api/rf/apply` (`{"plan": "<hash>", "radios": [{"key", "channel", "width", "center", "power"}, …]}`, at most 16 radios) applies exactly the confirmed proposals while they are still the plan's (409 when the plan, any proposal or the site file changed, when a group is applied in part, or when the result would put two access points on one spectrum):
+An admin's `POST /api/rf/apply` (`{"plan": "<hash>", "radios": [{"key", "channel", "width", "center", "power"}, …]}`) applies exactly the confirmed proposals while they are still the plan's (409 when the plan, any proposal or the site file changed, when a group is applied in part, or when the result would put two access points on one spectrum):
 
 1. The controller edits only the keys that state the change, keeping every other line and comment, in its own clone.
 2. It commits as `wifi-controller` naming the user, and pushes with its deploy key over SSH checked against its own known_hosts, never forced, each git command bounded in time (see [u6e-git](../u6e-git/README.md)). A push turned down because the branch moved is made again on the new branch, the proposals checked again there, never rebased; at most 3 attempts.
