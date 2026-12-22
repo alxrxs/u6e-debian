@@ -62,117 +62,97 @@ fn mac_at(p: &mut Vec<Ins<L>>, at: u32, mac: [u8; 6], to: L, part: u32) {
     ]);
 }
 
-/// Jumps to `to` when the 4 words at `at` are `ip`.
-fn v6_at(p: &mut Vec<Ins<L>>, at: u32, ip: [u8; 16], to: L, part: u32) {
-    let miss = ("v6_miss", part * 1000 + at);
-    for i in 0..4 {
-        let w = word(&ip[i * 4..i * 4 + 4]);
-        let next = ("v6_next", part * 1000 + at + i as u32);
-        p.extend([
-            Op(LD | W | ABS, at + 4 * i as u32),
-            Jump(JMP | JEQ, w, if i == 3 { to } else { next }),
-            goto(miss),
-        ]);
-        if i < 3 {
+/// Where the filter's fields are in an IP packet, by its version.
+struct Version {
+    proto: u32,
+    src: u32,
+    dst: u32,
+    icmp: u8,
+    v6: bool,
+}
+
+const V4: Version = Version {
+    proto: 9,
+    src: 12,
+    dst: 16,
+    icmp: ICMP,
+    v6: false,
+};
+const V6: Version = Version {
+    proto: 6,
+    src: 8,
+    dst: 24,
+    icmp: ICMPV6,
+    v6: true,
+};
+
+/// Jumps to `to` when the words at `at` are `ip`; falls through when not.
+fn address_at(p: &mut Vec<Ins<L>>, at: u32, ip: &[u8], to: L) {
+    let miss = ("ip_miss", at);
+    let words = ip.chunks(4).map(word);
+    let last = at + ip.len() as u32 - 4;
+    for (at, w) in (at..).step_by(4).zip(words) {
+        let next = if at == last { to } else { ("ip_next", at) };
+        p.extend([Op(LD | W | ABS, at), Jump(JMP | JEQ, w, next), goto(miss)]);
+        if at != last {
             p.push(Label(next));
         }
     }
     p.push(Label(miss));
 }
 
-/// The filter on an IPv4 packet at `b`, then `keep`.
-fn v4(p: &mut Vec<Ins<L>>, f: &CaptureFilter, b: u32, keep: L) {
-    let proto = match f.proto {
-        Some(FilterProto::Tcp) => Some(TCP),
-        Some(FilterProto::Udp) => Some(UDP),
-        Some(FilterProto::Icmp) => Some(ICMP),
+/// The filter on an IP packet of `version` at `b`, then `keep`.
+fn ip(p: &mut Vec<Ins<L>>, f: &CaptureFilter, version: &Version, b: u32, keep: L) {
+    let part = 2 * b + u32::from(version.v6);
+    let protos = match f.proto {
+        Some(FilterProto::Tcp) => vec![TCP],
+        Some(FilterProto::Udp) => vec![UDP],
+        Some(FilterProto::Icmp) => vec![version.icmp],
         Some(FilterProto::Arp) => return p.push(Op(RET, 0)),
-        None => None,
+        None if f.port.is_some() => vec![TCP, UDP],
+        None => Vec::new(),
     };
     let host = match f.host {
-        Some(IpAddr::V4(ip)) => Some(u32::from(ip)),
-        Some(IpAddr::V6(_)) => return p.push(Op(RET, 0)),
-        None => None,
+        Some(IpAddr::V4(ip)) if !version.v6 => ip.octets().to_vec(),
+        Some(IpAddr::V6(ip)) if version.v6 => ip.octets().to_vec(),
+        Some(_) => return p.push(Op(RET, 0)),
+        None => Vec::new(),
     };
-    if proto.is_some() || f.port.is_some() {
-        p.push(Op(LD | B | ABS, b + 9));
-        match proto {
-            Some(n) => p.push(Jump(JMP | JEQ, n.into(), ("v4_proto", b))),
-            None => p.extend([
-                Jump(JMP | JEQ, TCP.into(), ("v4_proto", b)),
-                Jump(JMP | JEQ, UDP.into(), ("v4_proto", b)),
-            ]),
-        }
-        p.extend([Op(RET, 0), Label(("v4_proto", b))]);
+    if !protos.is_empty() {
+        let hit = ("proto", part);
+        p.push(Op(LD | B | ABS, b + version.proto));
+        p.extend(protos.iter().map(|n| Jump(JMP | JEQ, (*n).into(), hit)));
+        p.extend([Op(RET, 0), Label(hit)]);
     }
-    if let Some(ip) = host {
-        p.extend([
-            Op(LD | W | ABS, b + 12),
-            Jump(JMP | JEQ, ip, ("v4_host", b)),
-            Op(LD | W | ABS, b + 16),
-            Jump(JMP | JEQ, ip, ("v4_host", b)),
-            Op(RET, 0),
-            Label(("v4_host", b)),
-        ]);
+    if !host.is_empty() {
+        let hit = ("host", part);
+        address_at(p, b + version.src, &host, hit);
+        address_at(p, b + version.dst, &host, hit);
+        p.extend([Op(RET, 0), Label(hit)]);
     }
-    if let Some(port) = f.port {
+    let Some(port) = f.port else {
+        return p.push(goto(keep));
+    };
+    let drop = ("drop", part);
+    // Past the IPv4 header, as long as it says it is; at the end of the
+    // fixed IPv6 one.
+    let (mode, at) = if version.v6 {
+        (ABS, b + 40)
+    } else {
         p.extend([
             Op(LD | H | ABS, b + 6),
-            Jump(JMP | JSET, 0x1fff, ("v4_drop", b)),
+            Jump(JMP | JSET, 0x1fff, drop),
             Op(LDX | B | MSH, b),
-            Op(LD | H | IND, b),
-            Jump(JMP | JEQ, u32::from(port), keep),
-            Op(LD | H | IND, b + 2),
-            Jump(JMP | JEQ, u32::from(port), keep),
-            Label(("v4_drop", b)),
-            Op(RET, 0),
         ]);
-    } else {
-        p.push(goto(keep));
-    }
-}
-
-/// The filter on an IPv6 packet at `b`, then `keep`.
-fn v6(p: &mut Vec<Ins<L>>, f: &CaptureFilter, b: u32, keep: L) {
-    let proto = match f.proto {
-        Some(FilterProto::Tcp) => Some(TCP),
-        Some(FilterProto::Udp) => Some(UDP),
-        Some(FilterProto::Icmp) => Some(ICMPV6),
-        Some(FilterProto::Arp) => return p.push(Op(RET, 0)),
-        None => None,
+        (IND, b)
     };
-    let host = match f.host {
-        Some(IpAddr::V6(ip)) => Some(ip.octets()),
-        Some(IpAddr::V4(_)) => return p.push(Op(RET, 0)),
-        None => None,
-    };
-    if proto.is_some() || f.port.is_some() {
-        p.push(Op(LD | B | ABS, b + 6));
-        match proto {
-            Some(n) => p.push(Jump(JMP | JEQ, n.into(), ("v6_proto", b))),
-            None => p.extend([
-                Jump(JMP | JEQ, TCP.into(), ("v6_proto", b)),
-                Jump(JMP | JEQ, UDP.into(), ("v6_proto", b)),
-            ]),
-        }
-        p.extend([Op(RET, 0), Label(("v6_proto", b))]);
-    }
-    if let Some(ip) = host {
-        v6_at(p, b + 8, ip, ("v6_host", b), 1);
-        v6_at(p, b + 24, ip, ("v6_host", b), 2);
-        p.extend([Op(RET, 0), Label(("v6_host", b))]);
-    }
-    if let Some(port) = f.port {
+    for at in [at, at + 2] {
         p.extend([
-            Op(LD | H | ABS, b + 40),
+            Op(LD | H | mode, at),
             Jump(JMP | JEQ, u32::from(port), keep),
-            Op(LD | H | ABS, b + 42),
-            Jump(JMP | JEQ, u32::from(port), keep),
-            Op(RET, 0),
         ]);
-    } else {
-        p.push(goto(keep));
     }
+    p.extend([Label(drop), Op(RET, 0)]);
 }
 
 /// The filter on an Ethernet frame (`l2`) or an IP packet: what it keeps
@@ -200,9 +180,9 @@ fn body(p: &mut Vec<Ins<L>>, f: &CaptureFilter, l2: bool, keep: L) {
         ]);
     }
     p.push(Label(("v4", b)));
-    v4(p, f, b, keep);
+    ip(p, f, &V4, b, keep);
     p.push(Label(("v6", b)));
-    v6(p, f, b, keep);
+    ip(p, f, &V6, b, keep);
     if l2 {
         p.push(Label(("arp", b)));
         match (f.proto, f.port, f.host) {
