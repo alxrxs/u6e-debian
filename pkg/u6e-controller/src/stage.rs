@@ -6,7 +6,8 @@
 //! AP's host name, stock's, which answers on the same address, under
 //! `<host name>-stock`, as `boot/lib.sh` checks them). Every command it runs
 //! there is one of a fixed few, with only numbers and names it made itself
-//! in it, and each has a time bound past which its process group is killed.
+//! in it, and each may take so long and say so much, past which its process
+//! group is killed.
 //!
 //! From the AP's image, it disarms the next boot and reboots into stock;
 //! there, each of the image's four files becomes a file in stock's
@@ -20,14 +21,16 @@
 //! tests hold the env and the extents to what `go8.sh` and `ext4map.py`
 //! make of the same inputs, so a change to either shows here.
 
+use std::fmt;
 use std::future::Future;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 use u6e_proto::mac;
@@ -100,7 +103,8 @@ const CHUNK: usize = 65536;
 /// The most chunks one write carries (through stock's RAM).
 const RUN_MAX: usize = 256;
 /// The names the payloads have on stock, each with its file of the image
-/// and the address U-Boot loads it at.
+/// and the address U-Boot loads it at: `boot/go8.sh` says why there, and a
+/// test that they are the same.
 const STAGED: [(&str, &str, u64); 4] = [
     ("u6e.zimg", "shim.bin", 0x4400_0000),
     ("u6e.dtb", "u6e.dtb", 0x47f0_0000),
@@ -114,6 +118,26 @@ const STALE: &str = "z8r0 z8r1 z8r2 z8r3 z8crc d8r0 d8r1 d8crc i8r0 i8r1 i8r2 i8
                      i8crc k8r0 k8r1 k8r2 k8r3 k8crc u8z u8d u8i u8k c8go c8ret";
 /// The partition stock's /tmp/log is on.
 const PARTITION: &str = "/dev/mmcblk0p5";
+/// The longest value U-Boot's environment is given (`go8.sh`'s bound).
+const ENV_VALUE_MAX: usize = 1000;
+
+/// How long ssh may take to connect, and a command that only looks which
+/// system answers.
+const CONNECT: Duration = Duration::from_secs(5);
+const LOOK: Duration = Duration::from_secs(10);
+/// How long a small command may take, one that reboots the AP, one that
+/// hashes a payload on it, and one that writes a run of chunks to the eMMC:
+/// as long as `boot/lib.sh`, `stage.sh` and `go8.sh` give them, the hashes
+/// twice as long.
+const COMMAND: Duration = Duration::from_secs(60);
+const REBOOT: Duration = Duration::from_secs(20);
+const HASHES: Duration = Duration::from_secs(120);
+const WRITE: Duration = Duration::from_secs(300);
+/// The most read of what a command says: the hashes of the longest payload
+/// an image may have are a quarter of it.
+const OUTPUT_MAX: u64 = 1 << 20;
+/// `sshpass`'s exit status when the password is refused.
+const PASSWORD_REFUSED: i32 = 5;
 
 /// How long the steps of a staging may take.
 #[derive(Debug, Clone, Copy)]
@@ -130,10 +154,10 @@ pub struct Waits {
 impl Waits {
     /// The access points': `boot/stage.sh` waits as long.
     pub const AP: Waits = Waits {
-        settle: secs(30),
-        stock: secs(400),
-        image: secs(600),
-        poll: secs(10),
+        settle: Duration::from_secs(30),
+        stock: Duration::from_secs(400),
+        image: Duration::from_secs(600),
+        poll: Duration::from_secs(10),
     };
 
     /// The longest a staging waits for the AP to come back: from its image to
@@ -214,16 +238,21 @@ impl Ssh {
         };
         let r = async {
             if now == System::Image {
+                let disarm = "/usr/local/sbin/u6e-arm disarm";
+                self.run(t, System::Image, disarm, None, COMMAND)
+                    .await
+                    .map_err(|e| format!("{} was not disarmed: {e}", t.ap))?;
                 // The session dies with the reboot, so its status says nothing.
-                let disarm = "/usr/local/sbin/u6e-arm disarm && systemctl reboot";
-                let _ = self.run(t, System::Image, disarm, None, secs(20)).await;
+                let _ = self
+                    .run(t, System::Image, "systemctl reboot", None, REBOOT)
+                    .await;
                 log(format!("{}: disarmed, rebooting into stock", t.ap));
                 sleep(self.waits.settle).await;
                 self.wait_for(t, System::Stock, self.waits.stock, log)
                     .await?;
             }
             self.go8(t, image, log).await?;
-            let _ = self.run(t, System::Stock, "reboot", None, secs(20)).await;
+            let _ = self.run(t, System::Stock, "reboot", None, REBOOT).await;
             log(format!("{}: rebooting into {}", t.ap, image.id));
             sleep(self.waits.settle).await;
             self.wait_for(t, System::Image, self.waits.image, log).await
@@ -235,18 +264,15 @@ impl Ssh {
     }
 
     /// What the AP answers as: one of its systems, stock refusing the
-    /// password (sshpass's exit status 5), or nothing.
+    /// password, or nothing.
     async fn answer(&self, t: &Target) -> Answer {
-        if self
-            .run(t, System::Image, "true", None, secs(10))
-            .await
-            .is_ok()
-        {
+        let look = |system| self.run(t, system, "true", None, LOOK);
+        if look(System::Image).await.is_ok() {
             return Answer::As(System::Image);
         }
-        match self.run(t, System::Stock, "true", None, secs(10)).await {
+        match look(System::Stock).await {
             Ok(_) => Answer::As(System::Stock),
-            Err(e) if e.starts_with("exit status: 5:") => Answer::PasswordRefused,
+            Err(e) if e.code == Some(PASSWORD_REFUSED) => Answer::PasswordRefused,
             Err(_) => Answer::Nothing,
         }
     }
@@ -272,8 +298,8 @@ impl Ssh {
                     log(format!("{}: in {what} after {s} s", t.ap));
                     return Ok(());
                 }
-                // The UniFi controller changed it: the copy the controller
-                // stages with (wifi/keys.yml's) is stale.
+                // The vendor's own controller sets it, and has changed it
+                // since this one was given it.
                 Answer::PasswordRefused if want == System::Stock => {
                     return Err(format!("{}: the stock firmware refused the password", t.ap));
                 }
@@ -305,7 +331,7 @@ impl Ssh {
             ssh.arg("-o").arg(o);
         };
         opt("LogLevel=ERROR".into());
-        opt("ConnectTimeout=5".into());
+        opt(format!("ConnectTimeout={}", CONNECT.as_secs()));
         opt("StrictHostKeyChecking=yes".into());
         opt(format!("UserKnownHostsFile={}", c.known_hosts.display()));
         opt("GlobalKnownHostsFile=/dev/null".into());
@@ -336,7 +362,7 @@ impl Ssh {
         cmd: &str,
         input: Option<Vec<u8>>,
         within: Duration,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, Failed> {
         let mut c = self.command(t, system, cmd);
         c.process_group(0)
             .kill_on_drop(true)
@@ -352,44 +378,32 @@ impl Ssh {
 
     /// Stages each payload and arms the boot (`go8.sh`), from stock.
     async fn go8(&self, t: &Target, image: &Kept, log: Log<'_>) -> Result<(), String> {
-        let part_start = self
-            .run(
-                t,
-                System::Stock,
-                "cat /sys/block/mmcblk0/mmcblk0p5/start",
-                None,
-                secs(60),
-            )
-            .await?;
-        let part_start: u64 = String::from_utf8_lossy(&part_start)
+        let start = "cat /sys/block/mmcblk0/mmcblk0p5/start";
+        let start = self.run(t, System::Stock, start, None, COMMAND).await?;
+        // In sectors, which 32 bits count on any eMMC.
+        let part_start: u32 = String::from_utf8_lossy(&start)
             .trim()
             .parse()
             .map_err(|_| "the partition's start is not a number")?;
         let mut loads = Vec::new();
         for (name, file, base) in STAGED {
-            let extents = self
-                .payload(t, name, &image.file(file), part_start, log)
-                .await?;
-            let bytes = std::fs::read(image.file(file)).map_err(|e| format!("{file}: {e}"))?;
+            let path = image.file(file);
+            let payload = tokio::task::spawn_blocking(move || Payload::read(&path)).await;
+            let payload = payload.map_err(|e| e.to_string())??;
             loads.push(Load {
                 base,
-                size: bytes.len() as u64,
-                crc: crc32(&bytes),
-                extents,
+                size: payload.size,
+                crc: payload.crc,
+                extents: self
+                    .payload(t, name, &payload, part_start.into(), log)
+                    .await?,
             });
         }
-        let env = env(&loads)?;
-        self.run(
-            t,
-            System::Stock,
-            "fw_setenv -s -",
-            Some(env.into_bytes()),
-            secs(60),
-        )
-        .await?;
-        let armed = self
-            .run(t, System::Stock, "fw_printenv bootcmd_real", None, secs(60))
+        let env = Some(env(&loads)?.into_bytes());
+        self.run(t, System::Stock, "fw_setenv -s -", env, COMMAND)
             .await?;
+        let print = "fw_printenv bootcmd_real";
+        let armed = self.run(t, System::Stock, print, None, COMMAND).await?;
         log(format!(
             "{}: armed {}",
             t.ap,
@@ -410,39 +424,34 @@ impl Ssh {
              2>/dev/null | sha256sum | cut -c1-64; done",
             chunks as i64 - 1
         );
-        let out = self.run(t, System::Stock, &cmd, None, secs(120)).await?;
+        let out = self.run(t, System::Stock, &cmd, None, HASHES).await?;
         let text = String::from_utf8_lossy(&out);
         Ok(text.lines().map(str::to_owned).collect())
     }
 
-    /// Makes `name` on stock the file at `path`, padded to whole chunks,
-    /// writing only the chunks that differ; its extents.
+    /// Makes `name` on stock `payload`, writing only the chunks that differ;
+    /// its extents.
     async fn payload(
         &self,
         t: &Target,
         name: &str,
-        path: &Path,
+        payload: &Payload,
         part_start: u64,
         log: Log<'_>,
     ) -> Result<Vec<Extent>, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let padded = pad(bytes);
-        let chunks = padded.len() / CHUNK;
-        let want: Vec<String> = padded
-            .chunks(CHUNK)
-            .map(|c| mac::hex(digest::digest(&digest::SHA256, c).as_ref()))
-            .collect();
+        let (padded, want) = (&payload.padded, &payload.hashes);
+        let chunks = want.len();
         let mkdir = format!("mkdir -p {STAGE_DIR}");
-        self.run(t, System::Stock, &mkdir, None, secs(60)).await?;
+        self.run(t, System::Stock, &mkdir, None, COMMAND).await?;
         let have = self.staged_hashes(t, name, chunks).await?;
         let mut written = 0;
-        for (start, len) in runs(&want, &have) {
+        for (start, len) in runs(want, &have) {
             let cmd = format!(
                 "cat > /tmp/u6e-chunk && dd if=/tmp/u6e-chunk of={STAGE_DIR}/{name} bs={CHUNK} \
                  seek={start} conv=notrunc,fsync 2>/dev/null; rc=$?; rm -f /tmp/u6e-chunk; exit $rc"
             );
             let part = padded[start * CHUNK..(start + len) * CHUNK].to_vec();
-            self.run(t, System::Stock, &cmd, Some(part), secs(300))
+            self.run(t, System::Stock, &cmd, Some(part), WRITE)
                 .await
                 .map_err(|e| format!("{name}: {e}"))?;
             written += len;
@@ -451,13 +460,13 @@ impl Ssh {
         let cut = format!(
             "dd if=/dev/null of={STAGE_DIR}/{name} bs={CHUNK} seek={chunks} 2>/dev/null && sync"
         );
-        self.run(t, System::Stock, &cut, None, secs(60)).await?;
-        if self.staged_hashes(t, name, chunks).await? != want {
+        self.run(t, System::Stock, &cut, None, COMMAND).await?;
+        if self.staged_hashes(t, name, chunks).await? != *want {
             return Err(format!("{name}: verify failed"));
         }
         let ls = format!("ls -i {STAGE_DIR}/{name}");
-        let ls = self.run(t, System::Stock, &ls, None, secs(60)).await?;
-        let ino = String::from_utf8_lossy(&ls)
+        let ls = self.run(t, System::Stock, &ls, None, COMMAND).await?;
+        let ino: u32 = String::from_utf8_lossy(&ls)
             .split_whitespace()
             .next()
             .and_then(|i| i.parse().ok())
@@ -476,54 +485,104 @@ impl Ssh {
     }
 }
 
-const fn secs(n: u64) -> Duration {
-    Duration::from_secs(n)
+/// Why a command did not do what it was run for: its exit status and the last
+/// line of its stderr, or what kept it from ending.
+#[derive(Debug)]
+struct Failed {
+    /// The code it exited with, if it did.
+    code: Option<i32>,
+    why: String,
+}
+
+impl fmt::Display for Failed {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl From<Failed> for String {
+    fn from(f: Failed) -> String {
+        f.why
+    }
 }
 
 /// Runs `c`, `input` its stdin, within `within`, killing its process group
-/// past it; its stdout, or why it failed (its exit and stderr's last line).
-async fn run(mut c: Command, input: Option<Vec<u8>>, within: Duration) -> Result<Vec<u8>, String> {
-    let mut child = c.spawn().map_err(|e| format!("ssh: {e}"))?;
+/// when it does not end in that time or says too much; its stdout.
+async fn run(mut c: Command, input: Option<Vec<u8>>, within: Duration) -> Result<Vec<u8>, Failed> {
+    let failed = |why| Failed { code: None, why };
+    let mut child = c.spawn().map_err(|e| failed(format!("ssh: {e}")))?;
     let group = child.id();
-    let stdin = child.stdin.take();
-    let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());
+    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let work = async {
         let feed = async {
             if let (Some(mut s), Some(bytes)) = (stdin, input) {
                 // A command that ends early says why on stderr.
                 let _ = s.write_all(&bytes).await;
             }
+            io::Result::Ok(())
         };
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let read = async {
-            if let Some(o) = stdout.as_mut() {
-                let _ = o.read_to_end(&mut out).await;
-            }
-        };
-        let read_err = async {
-            if let Some(e) = stderr.as_mut() {
-                let _ = e.read_to_end(&mut err).await;
-            }
-        };
-        let ((), (), ()) = tokio::join!(feed, read, read_err);
-        let status = child.wait().await;
-        (status, out, err)
+        let ((), out, err) = tokio::try_join!(feed, said(stdout), said(stderr))?;
+        Ok((child.wait().await?, out, err))
     };
-    match timeout(within, work).await {
-        Ok((Ok(status), out, _)) if status.success() => Ok(out),
-        Ok((Ok(status), _, err)) => {
+    let ended = timeout(within, work).await.unwrap_or_else(|_| {
+        let why = format!("no end in {within:?}");
+        Err(io::Error::new(ErrorKind::TimedOut, why))
+    });
+    match ended {
+        Ok((status, out, _)) if status.success() => Ok(out),
+        Ok((status, _, err)) => {
             let err = String::from_utf8_lossy(&err);
-            let last = err.lines().last().unwrap_or_default().to_owned();
-            Err(format!("{status}: {last:.200}"))
+            let last = err.lines().last().unwrap_or_default();
+            Err(Failed {
+                code: status.code(),
+                why: format!("{status}: {last:.200}"),
+            })
         }
-        Ok((Err(e), _, _)) => Err(e.to_string()),
-        Err(_) => {
+        Err(e) => {
             if let Some(pid) = group.and_then(|p| i32::try_from(p).ok()) {
                 // SAFETY: a signal to the command's own process group.
                 unsafe { libc::kill(-pid, libc::SIGKILL) };
             }
-            Err(format!("no end in {within:?}"))
+            Err(failed(e.to_string()))
         }
+    }
+}
+
+/// All a command says on `pipe`, at most [`OUTPUT_MAX`]: the stock firmware is
+/// a peer like any other.
+async fn said(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
+    let mut said = Vec::new();
+    if let Some(p) = pipe {
+        p.take(OUTPUT_MAX + 1).read_to_end(&mut said).await?;
+    }
+    if said.len() as u64 > OUTPUT_MAX {
+        return Err(io::Error::other(format!("said over {OUTPUT_MAX} B")));
+    }
+    Ok(said)
+}
+
+/// A file of the image as it is staged.
+struct Payload {
+    /// The file, padded with zeros to whole chunks, and each chunk's SHA-256.
+    padded: Vec<u8>,
+    hashes: Vec<String>,
+    /// The file's own length and CRC-32, which U-Boot checks.
+    size: u64,
+    crc: u32,
+}
+
+impl Payload {
+    fn read(path: &Path) -> Result<Payload, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (size, crc) = (bytes.len() as u64, crc32(&bytes));
+        let padded = pad(bytes);
+        let sha256 = |c| mac::hex(digest::digest(&digest::SHA256, c).as_ref());
+        Ok(Payload {
+            hashes: padded.chunks(CHUNK).map(sha256).collect(),
+            padded,
+            size,
+            crc,
+        })
     }
 }
 
@@ -569,10 +628,8 @@ impl Disk for StockDisk<'_> {
         let skip = off / 512;
         let count = (off + n as u64).div_ceil(512) - skip;
         let cmd = format!("dd if={PARTITION} bs=512 skip={skip} count={count} 2>/dev/null");
-        let out = self
-            .ssh
-            .run(self.t, System::Stock, &cmd, None, secs(60))
-            .await?;
+        let run = self.ssh.run(self.t, System::Stock, &cmd, None, COMMAND);
+        let out = run.await?;
         let s = (off - skip * 512) as usize;
         out.get(s..s + n)
             .map(<[u8]>::to_vec)
@@ -595,38 +652,62 @@ fn u32_at(b: &[u8], o: usize) -> u64 {
     u64::from(u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]))
 }
 
+/// The largest block ext4 has, by its shift from 1 KiB: 64 KiB.
+const BLOCK_SHIFT_MAX: u64 = 6;
+/// No partition reaches this far: an eMMC holds a few dozen gigabytes.
+const PARTITION_MAX: u64 = 1 << 40;
+/// The blocks of a file's extent tree that are read, at most: one lists some
+/// 340 extents, and the boot command has room for some thirty.
+const TREE_MAX: usize = 64;
+
+/// Where on the partition `off` in block `block` of `bsz` bytes is. What an AP
+/// says may be anything: the numbers it gives are checked here.
+fn on_partition(block: u64, bsz: u64, off: u64) -> Result<u64, String> {
+    let at = block.checked_mul(bsz).and_then(|b| b.checked_add(off));
+    at.filter(|at| *at < PARTITION_MAX)
+        .ok_or_else(|| format!("block {block} is on no such partition"))
+}
+
 /// The extents of inode `ino` of the ext4 file system on the partition that
 /// starts at sector `part_start` (`boot/ext4map.py`), in file order, with
 /// no hole between them.
-async fn map(disk: &mut impl Disk, part_start: u64, ino: u64) -> Result<Vec<Extent>, String> {
+async fn map(disk: &mut impl Disk, part_start: u64, ino: u32) -> Result<Vec<Extent>, String> {
     let sb = disk.read(1024, 1024).await?;
-    if u16_at(&sb, 0x38) != 0xEF53 {
+    let shift = u32_at(&sb, 24);
+    if u16_at(&sb, 0x38) != 0xEF53 || shift > BLOCK_SHIFT_MAX {
         return Err("not ext4".into());
     }
-    let bsz = 1024u64 << u32_at(&sb, 24);
+    let bsz = 1024u64 << shift;
     let (ipg, isz, fdb) = (u32_at(&sb, 40), u16_at(&sb, 88), u32_at(&sb, 20));
     let is64 = u32_at(&sb, 96) & 0x80 != 0;
     let dsz = if is64 { u16_at(&sb, 254) } else { 32 };
-    if ipg == 0 || ino == 0 || isz < 0x28 + 60 {
+    if ipg == 0 || ino == 0 || !(0x28 + 60..=bsz).contains(&isz) || !(32..=bsz).contains(&dsz) {
         return Err("not an inode of this file system".into());
     }
-    let (g, idx) = ((ino - 1) / ipg, (ino - 1) % ipg);
-    let gd = disk.read((fdb + 1) * bsz + g * dsz, dsz as usize).await?;
+    let (g, idx) = (u64::from(ino - 1) / ipg, u64::from(ino - 1) % ipg);
+    let gd = disk.read(on_partition(fdb + 1, bsz, g * dsz)?, dsz as usize);
+    let gd = gd.await?;
     let mut itab = u32_at(&gd, 8);
     if is64 && dsz >= 64 {
         itab |= u32_at(&gd, 0x28) << 32;
     }
-    let inode = disk.read(itab * bsz + idx * isz, isz as usize).await?;
+    let inode = disk.read(on_partition(itab, bsz, idx * isz)?, isz as usize);
+    let inode = inode.await?;
     if u32_at(&inode, 0x20) & 0x80000 == 0 {
         return Err("not extent-mapped".into());
     }
     let mut leaves: Vec<(u64, u64, u64)> = Vec::new();
-    let mut nodes = vec![inode[0x28..0x28 + 60].to_vec()];
-    while let Some(node) = nodes.pop() {
+    // Each node with the depth its parent says it has, the root's its own.
+    let mut nodes = vec![(None, inode[0x28..0x28 + 60].to_vec())];
+    let mut read = 0;
+    while let Some((below, node)) = nodes.pop() {
         if node.len() < 12 || u16_at(&node, 0) != 0xF30A {
             return Err("not an extent node".into());
         }
         let (n, depth) = (u16_at(&node, 2) as usize, u16_at(&node, 6));
+        if below.is_some_and(|d| d != depth) {
+            return Err("an extent node at the wrong depth".into());
+        }
         for i in 0..n {
             let e = node
                 .get(12 + 12 * i..24 + 12 * i)
@@ -638,8 +719,15 @@ async fn map(disk: &mut impl Disk, part_start: u64, ino: u64) -> Result<Vec<Exte
                 }
                 leaves.push((lblk, (u16_at(e, 6) << 32) | u32_at(e, 8), len));
             } else {
+                read += 1;
+                if read > TREE_MAX {
+                    return Err("too many extents".into());
+                }
                 let child = (u16_at(e, 8) << 32) | u32_at(e, 4);
-                nodes.push(disk.read(child * bsz, bsz as usize).await?);
+                let child = disk
+                    .read(on_partition(child, bsz, 0)?, bsz as usize)
+                    .await?;
+                nodes.push((Some(depth - 1), child));
             }
         }
     }
@@ -652,7 +740,7 @@ async fn map(disk: &mut impl Disk, part_start: u64, ino: u64) -> Result<Vec<Exte
         }
         next += len;
         out.push(Extent {
-            disk_sector: part_start + pblk * bsz / 512,
+            disk_sector: part_start + on_partition(pblk, bsz, 0)? / 512,
             sectors: len * bsz / 512,
         });
     }
@@ -728,7 +816,7 @@ fn env(loads: &[Load]) -> Result<String, String> {
         }
     }
     for (k, v) in &env {
-        if v.len() >= 1000 {
+        if v.len() >= ENV_VALUE_MAX {
             return Err(format!("{k} too long ({})", v.len()));
         }
         out += &format!("{k} {v}\n");
@@ -778,11 +866,48 @@ mod tests {
         found
     }
 
+    /// The file at `path` of this repository.
+    fn repository(path: &str) -> String {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        fs::read_to_string(root.join(path)).unwrap()
+    }
+
+    /// The address that follows `before` in the script `text`.
+    fn address<'a>(text: &'a str, before: &str) -> &'a str {
+        let at = text.find(before).expect(before) + before.len();
+        let end = text[at..].find(|c: char| !c.is_ascii_alphanumeric());
+        &text[at..][..end.unwrap()]
+    }
+
+    /// Where go8.sh loads the four payloads, as `STAGED` lists them, and
+    /// keeps their CRCs.
+    const GO8_ADDRESSES: [&str; 5] = [
+        "\nZIMG_ADDR=",
+        "\nDTB_ADDR=",
+        "\nINITRD_ADDR=",
+        "\nKERNEL64_ADDR=",
+        "\nCRC_SCRATCH=",
+    ];
+
+    /// The layout is written in go8.sh, here, and, of the initrd and the
+    /// kernel, in what the image itself is built with: an AP whose boot finds
+    /// a payload elsewhere does not come up.
+    #[test]
+    fn the_addresses_are_the_ones_the_image_is_built_for() {
+        let go8 = repository("boot/go8.sh");
+        let [zimg, dtb, initrd, kernel, crc] = GO8_ADDRESSES.map(|a| address(&go8, a).to_owned());
+        let ours = STAGED.map(|(_, _, base)| format!("{base:#x}"));
+        assert_eq!(ours, [zimg, dtb, initrd.clone(), kernel.clone()]);
+        assert_eq!(format!("{CRC_SCRATCH:#x}"), crc);
+        let image = repository("prep-rootfs.sh");
+        assert_eq!(address(&image, "\nINITRD_ADDR="), initrd);
+        let shim = repository("shim/build.sh");
+        assert_eq!(address(&shim, "KERNEL_ENTRY=\"${1:-"), kernel);
+    }
+
     /// The env of go8.sh's own Python, for the same files and extents.
     fn go8_env(dir: &Path, files: &[PathBuf], maps: &[Vec<Extent>]) -> String {
-        let go8 =
-            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../boot/go8.sh"))
-                .unwrap();
+        let go8 = repository("boot/go8.sh");
         let start = go8.find("<<'PY'\n").unwrap() + 7;
         let len = go8[start..].find("\nPY\n").unwrap();
         fs::write(dir.join("go8.py"), &go8[start..start + len]).unwrap();
@@ -798,13 +923,7 @@ mod tests {
         }
         let mut py = Std::new("python3");
         py.arg("-I").arg(dir.join("go8.py")).arg(dir).args(files);
-        py.args([
-            "0x44000000",
-            "0x47f00000",
-            "0x52200000",
-            "0x41000000",
-            "0x4f000000",
-        ]);
+        py.args(GO8_ADDRESSES.map(|a| address(&go8, a)));
         assert!(py.output().unwrap().status.success());
         fs::read_to_string(dir.join("env")).unwrap()
     }
@@ -846,6 +965,29 @@ mod tests {
         assert!(ours.contains("bootcmd_real setenv bootcmd_real bootubnt; saveenv; run u80;"));
     }
 
+    /// An ext4 image of `size` in `dir` whose `u6e.initrd` holds `body`, made
+    /// as the build host makes one; the image, and the file's inode.
+    fn ext4(dir: &Path, size: &str, body: &[u8]) -> (PathBuf, u32) {
+        let (root, img) = (dir.join("root"), dir.join("p5.img"));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("u6e.initrd"), body).unwrap();
+        let mkfs = Std::new("mkfs.ext4")
+            .args(["-q", "-F", "-b", "4096", "-d"])
+            .args([&root, &img])
+            .arg(size)
+            .output()
+            .unwrap();
+        assert!(mkfs.status.success(), "{mkfs:?}");
+        let stat = Std::new("debugfs")
+            .args(["-R", "stat /u6e.initrd"])
+            .arg(&img)
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&stat.stdout);
+        let mut words = stat.split_whitespace().skip_while(|w| *w != "Inode:");
+        (img, words.nth(1).unwrap().parse().unwrap())
+    }
+
     /// A disk image's file as `Disk` reads it.
     struct Image(Vec<u8>);
 
@@ -867,35 +1009,8 @@ mod tests {
             return;
         }
         let t = TestDir::new();
-        let root = t.path().join("root");
-        fs::create_dir_all(&root).unwrap();
-        // Big enough for an extent tree past the inode's four extents is not
-        // needed: a few MiB, written as the build writes its payloads.
         let body: Vec<u8> = (0..3_500_000u32).map(|n| (n % 251) as u8).collect();
-        fs::write(root.join("u6e.initrd"), &body).unwrap();
-        fs::write(root.join("small"), b"x").unwrap();
-        let img = t.path().join("p5.img");
-        let mkfs = Std::new("mkfs.ext4")
-            .args(["-q", "-F", "-b", "4096", "-d"])
-            .arg(&root)
-            .arg(&img)
-            .arg("16M")
-            .output()
-            .unwrap();
-        assert!(mkfs.status.success(), "{mkfs:?}");
-        let stat = Std::new("debugfs")
-            .args(["-R", "stat /u6e.initrd"])
-            .arg(&img)
-            .output()
-            .unwrap();
-        let stat = String::from_utf8_lossy(&stat.stdout);
-        let ino: u64 = stat
-            .split_whitespace()
-            .skip_while(|w| *w != "Inode:")
-            .nth(1)
-            .unwrap()
-            .parse()
-            .unwrap();
+        let (img, ino) = ext4(t.path(), "16M", &body);
         // The stand-in: the partition is the image, starting at sector 2048.
         let ssh = link_fixture(t.path(), "partition-ssh", "ssh");
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../boot/ext4map.py");
@@ -935,6 +1050,92 @@ mod tests {
         assert!(rt.block_on(map(&mut Image(vec![0; 4096]), 0, ino)).is_err());
     }
 
+    /// The least an ext4 partition can be: its superblock, the group's
+    /// descriptor, inode 11 and, in block 5, a node of that file's extents.
+    fn tiny_ext4() -> Vec<u8> {
+        let mut d = vec![0u8; 8 * 4096];
+        let mut put = |at: usize, b: &[u8]| d[at..at + b.len()].copy_from_slice(b);
+        put(1024 + 0x38, &0xEF53u16.to_le_bytes());
+        put(1024 + 24, &2u32.to_le_bytes()); // 4 KiB blocks
+        put(1024 + 40, &8192u32.to_le_bytes()); // inodes a group
+        put(1024 + 88, &256u16.to_le_bytes()); // an inode's size
+        put(4096 + 8, &2u32.to_le_bytes()); // the inode table's block
+        let inode = 2 * 4096 + 10 * 256;
+        put(inode + 0x20, &0x80000u32.to_le_bytes());
+        let node = |depth: u16, entry: [u32; 3]| {
+            let head = [0xF30A, 1, 4, depth, 0, 0].map(u16::to_le_bytes).concat();
+            [head, entry.map(u32::to_le_bytes).concat()].concat()
+        };
+        put(inode + 0x28, &node(1, [0, 5, 0]));
+        put(5 * 4096, &node(0, [0, 3, 100])); // three blocks from block 100
+        d
+    }
+
+    /// The stock firmware is not ours: whatever its partition says ends in an
+    /// answer or an error, not in a panic or a walk without end.
+    #[test]
+    fn what_a_partition_says_is_checked() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let read = |change: &[(usize, &[u8])]| {
+            let mut d = tiny_ext4();
+            for (at, b) in change {
+                d[*at..*at + b.len()].copy_from_slice(b);
+            }
+            rt.block_on(map(&mut Image(d), 2048, 11))
+        };
+        let extent = Extent {
+            disk_sector: 2048 + 800,
+            sectors: 24,
+        };
+        assert_eq!(read(&[]), Ok(vec![extent]));
+        let at = |place: usize, bytes: &'static [u8]| (place, bytes);
+        let is64 = at(1024 + 96, &[0x80]);
+        let inode = 2 * 4096 + 10 * 256;
+        for (what, change) in [
+            ("no size of a descriptor", vec![is64]),
+            ("a descriptor of 4 B", vec![is64, at(1024 + 254, &[4])]),
+            ("blocks of 2^73 B", vec![at(1024 + 24, &[63])]),
+            ("an inode of 64 KiB", vec![at(1024 + 88, &[255, 255])]),
+            ("an inode table past the end", vec![at(4096 + 8, &[255; 4])]),
+            ("a node past it", vec![at(inode + 0x28 + 20, &[255, 255])]),
+            ("an extent past it", vec![at(5 * 4096 + 18, &[255, 255])]),
+            // Block 5 says it is a node like the root, of itself.
+            (
+                "a tree that is a circle",
+                vec![at(5 * 4096 + 6, &[1]), at(5 * 4096 + 16, &[5])],
+            ),
+        ] {
+            assert!(read(&change).is_err(), "{what}");
+        }
+    }
+
+    /// A command that says more than any should is stopped, and one that
+    /// fails says its code.
+    #[test]
+    fn a_command_is_heard_out_only_so_far() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sh = |script: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", script])
+                .process_group(0)
+                .kill_on_drop(true)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            rt.block_on(async { run(c, None, Duration::from_secs(20)).await })
+        };
+        assert_eq!(sh("echo hello").unwrap(), b"hello\n");
+        let endless = sh("while :; do echo hello; done").unwrap_err();
+        assert_eq!(endless.why, format!("said over {OUTPUT_MAX} B"));
+        let refused = sh("echo first >&2; echo no >&2; exit 5").unwrap_err();
+        assert_eq!(refused.code, Some(5));
+        assert_eq!(refused.why, "exit status: 5: no");
+    }
+
     /// The fixture `name` (tests/fixtures/stage) linked into `dir` as
     /// `as_name`. Linked, never written: an executable a test wrote could
     /// still be open for writing in a child another test thread forked, and
@@ -952,7 +1153,7 @@ mod tests {
     /// stock's payload directory, its RAM file and its partition (an ext4
     /// image whose file `ino` every `ls -i` names) are files of `dir`. Every
     /// call is logged to `calls`.
-    fn fake_ap(dir: &Path, ino: u64) -> (PathBuf, PathBuf) {
+    fn fake_ap(dir: &Path, ino: u32) -> (PathBuf, PathBuf) {
         fs::write(dir.join("ino"), ino.to_string()).unwrap();
         (
             link_fixture(dir, "ap-ssh", "ssh"),
@@ -970,31 +1171,7 @@ mod tests {
             return;
         }
         let t = TestDir::new();
-        let root = t.path().join("root");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("u6e.initrd"), vec![7u8; 200_000]).unwrap();
-        let img = t.path().join("p5.img");
-        let mkfs = Std::new("mkfs.ext4")
-            .args(["-q", "-F", "-b", "4096", "-d"])
-            .arg(&root)
-            .arg(&img)
-            .arg("8M")
-            .output()
-            .unwrap();
-        assert!(mkfs.status.success(), "{mkfs:?}");
-        let stat = Std::new("debugfs")
-            .args(["-R", "stat /u6e.initrd"])
-            .arg(&img)
-            .output()
-            .unwrap();
-        let stat = String::from_utf8_lossy(&stat.stdout);
-        let ino: u64 = stat
-            .split_whitespace()
-            .skip_while(|w| *w != "Inode:")
-            .nth(1)
-            .unwrap()
-            .parse()
-            .unwrap();
+        let (img, ino) = ext4(t.path(), "8M", &[7; 200_000]);
         let ap = t.path().join("ap");
         fs::create_dir_all(ap.join("stage")).unwrap();
         fs::copy(&img, ap.join("p5.img")).unwrap();
@@ -1107,6 +1284,14 @@ mod tests {
             Staged::Done
         );
         up.join().unwrap();
+
+        // An image that cannot be disarmed is not rebooted, and why is said.
+        fs::write(ap.join("no-env"), "").unwrap();
+        let r = rt.block_on(stager.stage(&target, &kept, Duration::ZERO, &log));
+        let why = "ap1 was not disarmed: exit status: 1: Cannot access MTD device";
+        assert_eq!(r, Staged::Failed(why.into()));
+        assert_eq!(read("state"), "debian\n");
+        fs::remove_file(ap.join("no-env")).unwrap();
 
         // Stock refusing the password says so, apart from an AP away.
         fs::write(ap.join("refuse"), "").unwrap();

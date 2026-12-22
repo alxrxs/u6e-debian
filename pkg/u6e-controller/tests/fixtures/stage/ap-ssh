@@ -15,7 +15,10 @@ want=debian; [ "$sys" = stock ] && want=stock
 [ "$(cat "$d/state")" = "$want" ] || exit 255
 case $cmd in
 true) exit 0 ;;
-'/usr/local/sbin/u6e-arm disarm && systemctl reboot') echo stock > "$d/state"; exit 255 ;;
+'/usr/local/sbin/u6e-arm disarm')
+	[ -e "$d/no-env" ] || exit 0
+	echo 'Cannot access MTD device' >&2; exit 1 ;;
+'systemctl reboot') echo stock > "$d/state"; exit 255 ;;
 reboot) echo debian > "$d/state"; exit 255 ;;
 'fw_setenv -s -') cat > "$d/env"; exit 0 ;;
 'fw_printenv bootcmd_real') sed -n 's/^bootcmd_real /bootcmd_real=/p' "$d/env"; exit 0 ;;
