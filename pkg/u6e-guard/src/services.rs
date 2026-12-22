@@ -1,42 +1,22 @@
 //! What the guards read of the mDNS the bridges carry (`mdns`), as one
-//! bounded table: the devices heard (by source MAC: the port and VLAN, and
-//! the address records they send, each with its host, TTL and time: a sleep
-//! proxy's tell whose addresses it answers for), the services they
-//! offer (from their PTR, SRV and TXT records, each extending the offer's
-//! life; a PTR, or an SRV naming its target, of TTL 0 is a goodbye) and the
-//! queries they send. Nothing of a message is kept but those names,
-//! types, ports, addresses and TTLs and the few TXT keys `mdns` reads.
-//!
-//! Whether a device answers what it offers: a query (not a probe) opens a
-//! one-second window per question name, which the copies of the same query
-//! (IPv4 and IPv6) and other devices' queries for it join. Its known
-//! answers and every response record's name heard within the second are
-//! noted; when it closes, each live offer of that service type or instance
-//! answered, was listed as known by an asker (so its owner rightly kept
-//! quiet, RFC 6762 7.1), or missed. An offer past its TTL is unconfirmed,
-//! not gone: a device may stay quiet while nobody asks. A query for it that
-//! goes unanswered withdraws it then, as its goodbye would have. A window
-//! whose every question asked for a unicast answer (QU) counts no miss:
-//! that answer may never reach the host (between two clients of one BSS it
-//! never does). Nor does one that a query sent unicast or from another
-//! port than 5353 (a legacy query) joined: its answers go back the same
-//! way. Nor does one whose lists of names filled up, which cannot tell who
-//! answered.
+//! bounded table: the devices heard, the services they offer and the queries
+//! they send. The README's "The mDNS table" says what is kept of each and
+//! how a query's one-second window tells whether a device answers what it
+//! offers; the types of `u6e_proto::msg` say it field by field.
 //!
 //! Messages are taken at most [`RATE`] a second, in bursts of [`BURST`]; the
 //! rest are counted and dropped, so a client flooding mDNS costs the guards'
-//! thread a bounded share of a core whatever it sends.
+//! thread a bounded share of a core whatever it sends. A new device, offer
+//! or query takes the place of the least recently heard one at its cap; a
+//! query past the open windows, or past the askers of one, goes unwatched; a
+//! window whose lists of names fill up counts no miss. Each change numbers a
+//! generation; a reader gets the entries changed since its last and those
+//! forgotten since, from a log of the last [`GONE`], or the whole table when
+//! it is further behind.
 //!
-//! Bounds: [`MDNS_DEVICES`], [`MDNS_OFFERS`] (at most [`PER_DEVICE`] a
-//! device) and [`MDNS_QUERIES`] (as many a device), [`WINDOWS`] open
-//! windows of at most [`WINDOW_KEYS`] names each, the least recently heard
-//! entry evicted for a new one; devices unheard for [`IDLE_MS`] with no live
-//! offer, offers dead (past their TTL, or said goodbye) and queries unsent
-//! for as long are forgotten. Each change numbers a generation; a reader
-//! gets the entries changed since its last and those forgotten since, from
-//! a log of the last [`GONE`], or the whole table when it is further behind.
+//! The maps are ordered, so the same traffic always gives the same table.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
 
 use u6e_proto::msg::{
@@ -47,20 +27,26 @@ use u6e_proto::msg::{
 use crate::mdns::{self, Data, Kind, Message, Section};
 use crate::ports::Port;
 
-/// The most offers and queries one device holds.
+/// The most offers and queries one device holds: an eighth of either table,
+/// so that no one device pushes the others' out.
 pub const PER_DEVICE: usize = 32;
-/// The windows open at once, the names each notes as answers and as known
-/// (only its own name and the instances of its service type), and the
-/// askers each records.
+/// The windows open at once: more names than the devices of an AP ask for in
+/// one second.
 pub const WINDOWS: usize = 64;
-pub const WINDOW_KEYS: usize = 32;
-const ASKERS: usize = 4;
+/// The names a window notes as answers, and as known (its own and the
+/// instances of its service type): as many as one device may offer.
+pub const WINDOW_KEYS: usize = PER_DEVICE;
+/// The queries a window tells what came of it: a query's lists name as many
+/// devices.
+const ASKERS: usize = MDNS_LISTED;
 /// How long a window waits for answers: responders answer a shared record
 /// within 20–120 ms, or 400–500 ms after a truncated query.
 pub const WINDOW_MS: u64 = 1000;
-/// How long a device, a dead offer or a query is kept unheard.
+/// How long a device, a dead offer or a query is kept unheard: long enough
+/// to look into what stopped answering, not to show what left for good.
 pub const IDLE_MS: u64 = 3600 * 1000;
-/// The forgotten entries logged for readers.
+/// The forgotten entries logged for readers: a whole table of offers at
+/// once, between two reads of the agent's.
 pub const GONE: usize = 256;
 /// The messages taken a second, and in a burst: an AP's VLANs carry about
 /// one a second, a device waking a few dozen at once.
@@ -79,12 +65,6 @@ struct Offer {
 }
 
 impl Offer {
-    /// Not withdrawn, and within the life its records gave it.
-    fn live(&self, now: u64) -> bool {
-        self.wire.withdrawn.is_none()
-            && self.wire.announced_ms + u64::from(self.wire.ttl_s) * 1000 > now
-    }
-
     /// When it was last heard of.
     fn active(&self) -> u64 {
         self.wire
@@ -98,14 +78,23 @@ struct Query {
     changed: u64,
 }
 
+/// A query a window tells what came of it.
+struct Asker {
+    mac: [u8; 6],
+    qtype: u16,
+    /// It asked for a unicast answer each time.
+    unicast: bool,
+    /// It listed known answers.
+    knows: bool,
+}
+
 /// One question name's window.
 struct Window {
     name: u64,
     deadline: u64,
     /// Every question that joined asked for a unicast answer.
     unicast: bool,
-    /// Who asked, for which type, and whether they listed known answers.
-    askers: Vec<([u8; 6], u16, bool)>,
+    askers: Vec<Asker>,
     /// The names response records gave within the window (their owners and
     /// the instances PTR records point to), and those the askers listed as
     /// known.
@@ -116,14 +105,21 @@ struct Window {
     overflowed: bool,
 }
 
+/// Whether a query is its asker's first for the name and type in the window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    First,
+    Again,
+}
+
 type OfferKey = ([u8; 6], u64);
 type QueryKey = ([u8; 6], u64, u16);
 
 #[derive(Default)]
 pub struct Table {
-    devices: HashMap<[u8; 6], Device>,
-    offers: HashMap<OfferKey, Offer>,
-    queries: HashMap<QueryKey, Query>,
+    devices: BTreeMap<[u8; 6], Device>,
+    offers: BTreeMap<OfferKey, Offer>,
+    queries: BTreeMap<QueryKey, Query>,
     windows: Vec<Window>,
     generation: u64,
     gone: VecDeque<(u64, MdnsKey)>,
@@ -150,6 +146,27 @@ fn push_unique<T: PartialEq>(list: &mut Vec<T>, v: T, cap: usize) -> bool {
         return true;
     }
     false
+}
+
+/// What must go from `map` before `src` adds an entry: the least recently
+/// `active` of its own (`owner`) when it holds [`PER_DEVICE`], else of all
+/// at `cap`.
+fn victim<K: Copy, V>(
+    map: &BTreeMap<K, V>,
+    cap: usize,
+    src: [u8; 6],
+    owner: impl Fn(&K) -> [u8; 6],
+    active: impl Fn(&V) -> u64,
+) -> Option<K> {
+    let own = || map.iter().filter(|(k, _)| owner(k) == src);
+    let oldest = if own().count() >= PER_DEVICE {
+        own().min_by_key(|(_, v)| active(v))
+    } else if map.len() >= cap {
+        map.iter().min_by_key(|(_, v)| active(v))
+    } else {
+        None
+    };
+    oldest.map(|(k, _)| *k)
 }
 
 impl Table {
@@ -221,9 +238,7 @@ impl Table {
             changed: g,
         });
         let w = &mut d.wire;
-        if w.port != port.name {
-            w.port.clone_from(&port.name);
-        }
+        w.port.clone_from(&port.name);
         (w.vlan, w.wifi, w.last_ms) = (port.vlan, port.wifi, now);
         if response {
             w.responses = w.responses.saturating_add(1);
@@ -263,64 +278,34 @@ impl Table {
         }
     }
 
-    /// Makes room for one more of `src`'s offers: the least recently active
-    /// of its own when it holds [`PER_DEVICE`], else of all at the cap.
-    fn room_for_offer(&mut self, src: [u8; 6]) {
-        let mine = self.offers.iter().filter(|(k, _)| k.0 == src).count();
-        let victim = if mine >= PER_DEVICE {
-            self.offers
-                .iter()
-                .filter(|(k, _)| k.0 == src)
-                .min_by_key(|(_, o)| o.active())
-        } else if self.offers.len() >= MDNS_OFFERS {
-            self.offers.iter().min_by_key(|(_, o)| o.active())
-        } else {
-            None
-        };
-        if let Some(k) = victim.map(|(k, _)| *k) {
-            self.drop_offer(k);
-            self.evicted += 1;
-        }
-    }
-
-    fn room_for_query(&mut self, src: [u8; 6]) {
-        let mine = self.queries.keys().filter(|k| k.0 == src).count();
-        let victim = if mine >= PER_DEVICE {
-            self.queries
-                .iter()
-                .filter(|(k, _)| k.0 == src)
-                .min_by_key(|(_, q)| q.wire.last_ms)
-        } else if self.queries.len() >= MDNS_QUERIES {
-            self.queries.iter().min_by_key(|(_, q)| q.wire.last_ms)
-        } else {
-            None
-        };
-        if let Some(k) = victim.map(|(k, _)| *k) {
-            self.drop_query(k);
-            self.evicted += 1;
-        }
-    }
-
-    /// The offer of `src` for `name` of message `msg`, made if it is new;
-    /// none when `name` is no instance.
+    /// The offer of `src` for `name` of message `msg`, which a record of
+    /// `ttl` names, made if it is new; none when `name` is no instance, or
+    /// for a goodbye (TTL 0) to one not held.
     fn offer(
         &mut self,
         src: [u8; 6],
         name: &mdns::Name,
         msg: &[u8],
+        ttl: u32,
         now: u64,
     ) -> Option<&mut Offer> {
-        let service = name.service?;
+        let (service, service_text) = (name.service?, name.service_text(msg)?);
         let key = (src, name.key);
         if !self.offers.contains_key(&key) {
-            self.room_for_offer(src);
+            if ttl == 0 {
+                return None;
+            }
+            if let Some(k) = victim(&self.offers, MDNS_OFFERS, src, |k| k.0, Offer::active) {
+                self.drop_offer(k);
+                self.evicted += 1;
+            }
         }
         let g = self.bump();
         let o = self.offers.entry(key).or_insert_with(|| Offer {
             wire: MdnsOffer {
                 mac: src,
                 instance: name.text(msg),
-                service: name.service_text(msg).unwrap_or_default(),
+                service: service_text,
                 target: String::new(),
                 port: 0,
                 txt: Vec::new(),
@@ -348,12 +333,12 @@ impl Table {
                 Data::Ptr(instance)
                     if r.name.kind == Kind::Service && instance.service == Some(r.name.key) =>
                 {
-                    if let Some(o) = self.offer(src, instance, msg, now) {
+                    if let Some(o) = self.offer(src, instance, msg, r.ttl, now) {
                         announce(&mut o.wire, r.ttl, now);
                     }
                 }
                 Data::Srv { port, target } => {
-                    if let Some(o) = self.offer(src, &r.name, msg, now) {
+                    if let Some(o) = self.offer(src, &r.name, msg, r.ttl, now) {
                         let target = target.text(msg);
                         // A goodbye of another target is of an SRV record
                         // the offer no longer has.
@@ -363,20 +348,15 @@ impl Table {
                             announce(&mut o.wire, r.ttl, now);
                         }
                         if r.ttl > 0 {
-                            o.wire.port = *port;
-                            if o.wire.target != target {
-                                o.wire.target = target;
-                            }
+                            (o.wire.port, o.wire.target) = (*port, target);
                         }
                     }
                 }
                 // A TXT record's goodbye alone withdraws nothing.
                 Data::Txt(txt) if r.ttl > 0 => {
-                    if let Some(o) = self.offer(src, &r.name, msg, now) {
+                    if let Some(o) = self.offer(src, &r.name, msg, r.ttl, now) {
                         announce(&mut o.wire, r.ttl, now);
-                        if o.wire.txt != *txt {
-                            o.wire.txt.clone_from(txt);
-                        }
+                        o.wire.txt.clone_from(txt);
                     }
                 }
                 Data::A(a) => self.address(src, &r.name, msg, (*a).into(), r.ttl, now),
@@ -420,10 +400,7 @@ impl Table {
             return;
         };
         let w = &mut d.wire;
-        let text = host.text(msg);
-        if w.host != text {
-            w.host = text;
-        }
+        w.host = host.text(msg);
         w.addrs.retain(|a| a.ip != ip);
         let a = MdnsAddr {
             ip,
@@ -452,10 +429,19 @@ impl Table {
             // An answer to a direct query goes back to it alone, which
             // the host may never see, as a QU question's may not.
             let unicast = q.unicast || direct;
-            let asked = self.window(src, q.name.key, q.qtype, unicast, &known, now);
+            let watched = self.window(src, q.name.key, q.qtype, unicast, &known, now);
             let key = (src, q.name.key, q.qtype);
-            if !self.queries.contains_key(&key) {
-                self.room_for_query(src);
+            if !self.queries.contains_key(&key)
+                && let Some(k) = victim(
+                    &self.queries,
+                    MDNS_QUERIES,
+                    src,
+                    |k| k.0,
+                    |q| q.wire.last_ms,
+                )
+            {
+                self.drop_query(k);
+                self.evicted += 1;
             }
             let g = self.bump();
             let entry = self.queries.entry(key).or_insert_with(|| Query {
@@ -474,20 +460,26 @@ impl Table {
                 },
                 changed: g,
             });
+            let w = &mut entry.wire;
             // The IPv6 copy of a query, or its repeat in the window, is
             // the same query.
-            if !asked {
-                entry.wire.count = entry.wire.count.saturating_add(1);
+            if watched != Some(Asked::Again) {
+                w.count = w.count.saturating_add(1);
             }
-            (entry.wire.unicast, entry.wire.last_ms) = (unicast, now);
+            if watched.is_none() {
+                // What came of an earlier one says nothing of this one.
+                (w.answered_by, w.missed_by, w.known) = Default::default();
+                w.unlisted = 0;
+            }
+            (w.unicast, w.last_ms) = (unicast, now);
             entry.changed = g;
         }
     }
 
     /// Opens the window of `name`, or joins it, as `src` asking for
     /// `qtype` (an answer it may not see when `unicast`) with `known`
-    /// answers; whether `src` had asked it so in this window. With every
-    /// window taken the query goes unwatched, counted as evicted.
+    /// answers. With every window taken, or as many askers in it as it
+    /// holds, the query goes unwatched, counted as evicted: `None`.
     fn window(
         &mut self,
         src: [u8; 6],
@@ -496,7 +488,7 @@ impl Table {
         unicast: bool,
         known: &[u64],
         now: u64,
-    ) -> bool {
+    ) -> Option<Asked> {
         let at = match self.windows.iter().position(|w| w.name == name) {
             Some(at) => at,
             None if self.windows.len() < WINDOWS => {
@@ -513,7 +505,7 @@ impl Table {
             }
             None => {
                 self.evicted += 1;
-                return false;
+                return None;
             }
         };
         let w = &mut self.windows[at];
@@ -521,15 +513,23 @@ impl Table {
         for k in known {
             w.overflowed |= !push_unique(&mut w.known, *k, WINDOW_KEYS);
         }
-        let asked = w
-            .askers
-            .iter()
-            .any(|(mac, t, _)| *mac == src && *t == qtype);
-        if !asked {
-            // A fifth asker goes untold; the window counts the same.
-            let _ = push_unique(&mut w.askers, (src, qtype, !known.is_empty()), ASKERS);
+        let same = |a: &&mut Asker| a.mac == src && a.qtype == qtype;
+        if let Some(a) = w.askers.iter_mut().find(same) {
+            a.unicast &= unicast;
+            a.knows |= !known.is_empty();
+            return Some(Asked::Again);
         }
-        asked
+        if w.askers.len() == ASKERS {
+            self.evicted += 1;
+            return None;
+        }
+        w.askers.push(Asker {
+            mac: src,
+            qtype,
+            unicast,
+            knows: !known.is_empty(),
+        });
+        Some(Asked::First)
     }
 
     /// Closes the windows past their deadline at `now`.
@@ -544,15 +544,11 @@ impl Table {
     /// askers: a live one answered, was known or missed; an unconfirmed one
     /// that did not answer is withdrawn.
     fn settle(&mut self, w: &Window, now: u64) {
-        let (mut answered, mut missed, mut known) = (Vec::new(), Vec::new(), Vec::new());
-        let mut unlisted = 0u16;
-        let mut list = |l: &mut Vec<[u8; 6]>, mac: [u8; 6]| {
-            if !push_unique(l, mac, MDNS_LISTED) {
-                unlisted = unlisted.saturating_add(1);
-            }
-        };
+        let (mut answered, mut missed, mut known) =
+            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         let g = self.bump();
-        let asker = w.askers.first().map(|(mac, _, _)| *mac);
+        // An answer to who asked for a unicast one may have gone unheard.
+        let asker = w.askers.iter().find(|a| !a.unicast).map(|a| a.mac);
         let asked = self
             .offers
             .iter_mut()
@@ -561,35 +557,38 @@ impl Table {
             if w.answered.contains(instance) {
                 o.wire.answered = o.wire.answered.saturating_add(1);
                 (o.wire.missed_in_row, o.wire.answered_ms) = (0, Some(now));
-                list(&mut answered, *mac);
+                answered.insert(*mac);
             } else if w.known.contains(instance) {
-                list(&mut known, *mac);
+                known.insert(*mac);
                 continue;
             } else if w.unicast || w.overflowed {
                 continue;
-            } else if !o.live(now) {
+            } else if !o.wire.live(now) {
                 o.wire.withdrawn = Some(Withdrawn::Unanswered);
             } else {
                 o.wire.missed = o.wire.missed.saturating_add(1);
                 o.wire.missed_in_row = o.wire.missed_in_row.saturating_add(1);
                 (o.wire.missed_ms, o.wire.missed_by) = (Some(now), asker);
-                list(&mut missed, *mac);
+                missed.insert(*mac);
             }
             o.changed = g;
         }
-        for list in [&mut answered, &mut missed, &mut known] {
-            list.sort_unstable();
-        }
+        let mut unlisted = 0;
+        let mut list = |macs: BTreeSet<[u8; 6]>| -> Vec<[u8; 6]> {
+            unlisted += macs.len().saturating_sub(MDNS_LISTED) as u16;
+            macs.into_iter().take(MDNS_LISTED).collect()
+        };
+        let (answered, missed, known) = (list(answered), list(missed), list(known));
         let silent = !w.answered.contains(&w.name) && !w.overflowed;
-        for (mac, qtype, lists) in &w.askers {
-            let Some(q) = self.queries.get_mut(&(*mac, w.name, *qtype)) else {
+        for a in &w.askers {
+            let Some(q) = self.queries.get_mut(&(a.mac, w.name, a.qtype)) else {
                 continue;
             };
             q.wire.answered_by.clone_from(&answered);
             q.wire.missed_by.clone_from(&missed);
             q.wire.known.clone_from(&known);
             q.wire.unlisted = unlisted;
-            if silent && !lists && !w.unicast {
+            if silent && !a.knows && !a.unicast {
                 q.wire.unanswered = q.wire.unanswered.saturating_add(1);
             }
             q.changed = g;
@@ -603,7 +602,7 @@ impl Table {
         let offers: Vec<OfferKey> = self
             .offers
             .iter()
-            .filter(|(_, o)| !o.live(now) && idle(o.active()))
+            .filter(|(_, o)| !o.wire.live(now) && idle(o.active()))
             .map(|(k, _)| *k)
             .collect();
         offers.into_iter().for_each(|k| self.drop_offer(k));
@@ -614,7 +613,11 @@ impl Table {
             .map(|(k, _)| *k)
             .collect();
         queries.into_iter().for_each(|k| self.drop_query(k));
-        let offering = |mac: [u8; 6]| self.offers.iter().any(|(k, o)| k.0 == mac && o.live(now));
+        let offering = |mac: [u8; 6]| {
+            self.offers
+                .iter()
+                .any(|(k, o)| k.0 == mac && o.wire.live(now))
+        };
         let devices: Vec<[u8; 6]> = self
             .devices
             .values()
@@ -633,7 +636,7 @@ impl Table {
         self.expire(now);
         let after = since.filter(|s| *s >= self.floor && *s <= self.generation);
         let newer = |changed: u64| after.is_none_or(|s| changed > s);
-        let mut devices: Vec<MdnsDevice> = (self.devices.values())
+        let devices: Vec<MdnsDevice> = (self.devices.values())
             .filter(|d| newer(d.changed))
             .map(|d| d.wire.clone())
             .collect();
@@ -645,7 +648,6 @@ impl Table {
             .filter(|q| newer(q.changed))
             .map(|q| q.wire.clone())
             .collect();
-        devices.sort_by_key(|d| d.mac);
         offers.sort_by(|a, b| (a.mac, &a.instance).cmp(&(b.mac, &b.instance)));
         queries.sort_by(|a, b| (a.mac, &a.name, a.qtype).cmp(&(b.mac, &b.name, b.qtype)));
         let gone = match after {
@@ -683,7 +685,7 @@ fn announce(o: &mut MdnsOffer, ttl: u32, now: u64) {
     }
     let held = match o.withdrawn {
         Some(_) => now,
-        None => o.announced_ms + u64::from(o.ttl_s) * 1000,
+        None => o.expires_ms(),
     };
     let until = held.max(now + u64::from(ttl) * 1000);
     o.ttl_s = u32::try_from((until - now) / 1000).unwrap_or(u32::MAX);
@@ -691,9 +693,9 @@ fn announce(o: &mut MdnsOffer, ttl: u32, now: u64) {
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use super::*;
-    use crate::mdns::tests::{Builder, Rd, airplay_response, within};
+    use crate::mdns::tests::{Builder, Rd, airplay_response, recorded};
     use crate::mdns::{A, PTR, SRV, TXT};
 
     const PHONE: [u8; 6] = [2, 0, 0, 0, 0, 1];
@@ -928,17 +930,59 @@ pub mod tests {
         assert_eq!(offer(&r, LEFT).withdrawn, Some(Withdrawn::Goodbye));
     }
 
+    /// Each device once, however many offers of the type it holds: the
+    /// first of them by address, and how many more there are.
     #[test]
-    fn a_query_lists_sixteen_of_each_and_counts_the_rest() {
+    fn a_query_lists_the_first_devices_and_counts_the_rest() {
         let mut s = Table::default();
-        for i in 0..20u8 {
-            let msg = airplay_response(&format!("S{i}"), &format!("s{i}"), &[]);
-            s.take(&wifi(), [2, 1, 0, 0, 0, i], &msg, false, 0);
+        let mac = |i| [2, 1, 0, 0, 0, i];
+        for i in (0..MDNS_LISTED as u8 + 4).rev() {
+            for n in ["a", "b"] {
+                let msg = airplay_response(&format!("S{i}{n}"), &format!("s{i}"), &[]);
+                s.take(&wifi(), mac(i), &msg, false, 0);
+            }
         }
         s.take(&wifi(), PHONE, &browse(AIRPLAY, false, &[]), false, 1000);
         let (_, r) = s.read(None, 2100);
         let q = query(&r, PHONE);
-        assert_eq!((q.missed_by.len(), q.unlisted), (MDNS_LISTED, 4));
+        let first: Vec<_> = (0..MDNS_LISTED as u8).map(mac).collect();
+        assert_eq!((&q.missed_by, q.unlisted), (&first, 4));
+    }
+
+    /// A query a full window does not hold: counted, its earlier lists gone.
+    #[test]
+    fn an_unwatched_query_shows_no_earlier_answers() {
+        let mut s = pair();
+        s.take(&wifi(), PHONE, &browse(AIRPLAY, false, &[]), false, 100);
+        let (_, r) = s.read(None, 1200);
+        assert_eq!(query(&r, PHONE).missed_by, [LEFT, RIGHT]);
+        for i in 0..ASKERS as u8 {
+            let mac = [2, 1, 0, 0, 0, i];
+            s.take(&wifi(), mac, &browse(AIRPLAY, false, &[]), false, 2000);
+        }
+        s.take(&wifi(), PHONE, &browse(AIRPLAY, false, &[]), false, 2001);
+        let (_, r) = s.read(None, 3100);
+        let q = query(&r, PHONE);
+        assert_eq!((q.count, q.missed_by.len(), r.evicted), (2, 0, 1));
+        assert_eq!(query(&r, [2, 1, 0, 0, 0, 0]).missed_by, [LEFT, RIGHT]);
+    }
+
+    /// Making room for a goodbye would drop an offer still announced.
+    #[test]
+    fn a_goodbye_to_an_offer_not_held_changes_nothing() {
+        let mut s = Table::default();
+        let ptr = |i: usize, ttl| {
+            let mut b = Builder::new(true);
+            b.record(1, AIRPLAY, PTR, ttl, Rd::Ptr(&format!("I{i}.{AIRPLAY}")));
+            b.bytes()
+        };
+        for i in 0..PER_DEVICE {
+            s.take(&wifi(), LEFT, &ptr(i, 4500), false, 0);
+        }
+        s.take(&wifi(), LEFT, &ptr(PER_DEVICE, 0), false, 1);
+        let (_, r) = s.read(None, 2);
+        assert_eq!((r.offers.len(), r.evicted), (PER_DEVICE, 0));
+        assert!(r.offers.iter().all(|o| o.withdrawn.is_none()));
     }
 
     #[test]
@@ -1055,11 +1099,15 @@ pub mod tests {
         let (_, r) = s.read(None, 1200);
         assert_eq!(offer(&r, RIGHT).missed, 0);
         assert!(query(&r, PHONE).unicast && query(&r, PHONE).unanswered == 0);
-        // A multicast query joining it later does not make it count.
+        // A multicast query joining it is answered to all: that one was
+        // missed, and went unanswered, not the direct one.
         s.take(&wifi(), PHONE, &browse(AIRPLAY, false, &[]), true, 2000);
         s.take(&wifi(), LEFT, &browse(AIRPLAY, false, &[]), false, 2100);
         let (_, r) = s.read(None, 3200);
-        assert_eq!(offer(&r, RIGHT).missed, 1);
+        let right = offer(&r, RIGHT);
+        assert_eq!((right.missed, right.missed_by), (1, Some(LEFT)));
+        assert_eq!(query(&r, PHONE).unanswered, 0);
+        assert_eq!(query(&r, LEFT).unanswered, 1);
     }
 
     #[test]
@@ -1135,7 +1183,7 @@ pub mod tests {
                 MdnsKey::Device(PHONE)
             ]
         );
-        // A reader from before another start, or too far behind, gets it all.
+        // A place past the table's own gets it all.
         let (_, behind) = s.read(Some(g3 + 1000), later);
         assert!(behind.full);
     }
@@ -1168,7 +1216,7 @@ pub mod tests {
         );
         assert!(r.devices.iter().all(|d| d.mac != [2, 1, 0, 0, 0, 0]));
         assert_eq!(r.evicted, 2);
-        // One device's offers and queries: 32 each.
+        // One device's offers and queries.
         let mut s = Table::default();
         let mut b = Builder::new(true);
         for i in 0..PER_DEVICE + 5 {
@@ -1188,22 +1236,22 @@ pub mod tests {
         s.take(&wifi(), PHONE, &q.bytes(), false, 0);
         let (_, r) = s.read(None, 0);
         assert_eq!((r.offers.len(), r.queries.len()), (PER_DEVICE, PER_DEVICE));
-        // Windows: the 65th name finds none open.
+        // Windows: one name too many finds none open.
         let mut s = Table::default();
         for (i, mac) in [PHONE, LEFT, RIGHT].into_iter().enumerate() {
             let mut q = Builder::new(false);
-            for n in (0..WINDOWS + 1).skip(i * 31).take(31) {
+            for n in (0..WINDOWS + 1).skip(i * PER_DEVICE).take(PER_DEVICE) {
                 q.question(&format!("n{n}.local"), A, false);
             }
             s.take(&wifi(), mac, &q.bytes(), false, 0);
         }
         assert_eq!((s.windows.len(), s.evicted), (WINDOWS, 1));
         assert_eq!(s.queries.len(), WINDOWS + 1);
-        // Address records: the newest sixteen, each with its TTL and time;
+        // Address records: the newest, each with its TTL and time;
         // one sent again moves to the front, and a goodbye stays as TTL 0.
         let mut s = Table::default();
         let mut b = Builder::new(true);
-        for i in 0..18 {
+        for i in 0..MDNS_ADDRS as u8 + 2 {
             b.record(1, "h.local", A, 120, Rd::A([192, 0, 2, i]));
         }
         b.record(1, "h.local", TXT, 120, Rd::Txt(&[]));
@@ -1226,38 +1274,25 @@ pub mod tests {
                 ("192.0.2.17".into(), 120, 0),
             ]
         );
-        assert_eq!(addrs[15].0, "192.0.2.2");
+        assert_eq!(addrs.last().unwrap().0, "192.0.2.2");
         assert_eq!(d.host, "h.local");
     }
-
-    /// The frames of a pcap file (Ethernet, microseconds) and their times.
-    fn pcap(bytes: &[u8]) -> Vec<(u64, &[u8])> {
-        let mut at = 24;
-        let mut out = Vec::new();
-        while at + 16 <= bytes.len() {
-            let word = |o: usize| u32::from_le_bytes(bytes[at + o..at + o + 4].try_into().unwrap());
-            let ms = u64::from(word(0)) * 1000 + u64::from(word(4)) / 1000;
-            let len = word(8) as usize;
-            out.push((ms, &bytes[at + 16..at + 16 + len]));
-            at += 16 + len;
-        }
-        out
-    }
-
-    /// 56 s of mDNS on a 5 GHz BSS's per-VLAN port, both ways, every
-    /// identifier rewritten to documentation values.
-    const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/mdns.pcap");
 
     #[test]
     fn real_traffic_reads_whole() {
         let mut s = Table::default();
-        let frames = pcap(FIXTURE);
+        let frames = recorded();
         let start = frames[0].0;
         for (ms, f) in &frames {
             let m = mdns::payload(f).unwrap();
             assert!(!m.direct);
-            let src: [u8; 6] = f[6..12].try_into().unwrap();
-            s.take(&wifi(), src, m.payload, m.direct, ms - start);
+            s.take(
+                &wifi(),
+                f[6..12].try_into().unwrap(),
+                m.payload,
+                m.direct,
+                ms - start,
+            );
             assert!(mdns::parse(m.payload).unwrap().complete);
         }
         let end = frames.last().unwrap().0 - start + WINDOW_MS;
@@ -1297,25 +1332,6 @@ pub mod tests {
     }
 
     #[test]
-    fn taking_a_message_is_cheap() {
-        let frames: Vec<(Vec<u8>, [u8; 6])> = pcap(FIXTURE)
-            .iter()
-            .map(|(_, f)| {
-                (
-                    mdns::payload(f).unwrap().payload.to_vec(),
-                    f[6..12].try_into().unwrap(),
-                )
-            })
-            .collect();
-        let each = cost(move |s, i| {
-            let (payload, src) = &frames[i as usize % frames.len()];
-            s.take(&wifi(), *src, payload, false, i * 1000);
-        });
-        eprintln!("services: {each:?} a message");
-        assert!(each <= TARGET * DEBUG, "{each:?} a message");
-    }
-
-    #[test]
     fn a_flood_is_cut_to_the_rate() {
         let msg = browse(AIRPLAY, false, &[]);
         let mut s = Table::default();
@@ -1331,78 +1347,5 @@ pub mod tests {
         assert_eq!(s.limited, 60);
         let (_, r) = s.read(None, 2000);
         assert_eq!(r.limited, 60);
-    }
-
-    /// The plan's cost of a message on the build host, a release build: 5 µs
-    /// (the A53 is about 5 times slower). A hostile message may cost at most
-    /// [`WORST`] times that; a debug build runs about [`DEBUG`] times slower.
-    const TARGET: std::time::Duration = std::time::Duration::from_micros(5);
-    const WORST: u32 = 4;
-    const DEBUG: u32 = if cfg!(debug_assertions) { 30 } else { 1 };
-
-    /// What `take` costs a message, the `i`th, a second apart so no limit
-    /// holds one back: the best of 5 rounds of 1000, as other tests running
-    /// at once make the slower ones slower.
-    fn cost(mut take: impl FnMut(&mut Table, u64)) -> std::time::Duration {
-        (0..5)
-            .map(|round| {
-                let mut s = Table::default();
-                let started = std::time::Instant::now();
-                for i in 0..1000 {
-                    take(&mut s, round * 1000 + i);
-                }
-                started.elapsed() / 1000
-            })
-            .min()
-            .unwrap_or_default()
-    }
-
-    /// A response of 92 PTR records whose owner and data each point at one
-    /// name of 127 labels: 184 names of 127 labels to walk.
-    pub fn long_names() -> Vec<u8> {
-        let mut m = vec![0, 0, 0x84, 0, 0, 0, 0, 92, 0, 0, 0, 0];
-        for _ in 0..127 {
-            m.extend([1, b'a']);
-        }
-        m.push(0);
-        m.extend([0, 12, 0, 1, 0, 0, 0, 120, 0, 2, 0xc0, 12]);
-        for _ in 1..92 {
-            m.extend([0xc0, 12, 0, 12, 0, 1, 0, 0, 0, 120, 0, 2, 0xc0, 12]);
-        }
-        m
-    }
-
-    /// A response whose first record's data holds a chain of 381 pointers,
-    /// each to the one before, and 110 records named by its last: 110 walks
-    /// of 382 steps.
-    pub fn long_chain() -> Vec<u8> {
-        let mut m = vec![0, 0, 0x84, 0, 0, 0, 0, 111, 0, 0, 0, 0];
-        let rdlen = 3 + 2 * 381u16;
-        m.extend([0, 0, 16, 0, 1, 0, 0, 0, 120]);
-        m.extend(rdlen.to_be_bytes());
-        let first = m.len();
-        m.extend([1, b'x', 0]);
-        let mut prev = first;
-        for _ in 0..381 {
-            let here = m.len();
-            m.extend((0xc000 | prev as u16).to_be_bytes());
-            prev = here;
-        }
-        for _ in 0..110 {
-            m.extend((0xc000 | prev as u16).to_be_bytes());
-            m.extend([0, 99, 0, 1, 0, 0, 0, 120, 0, 0]);
-        }
-        m
-    }
-
-    #[test]
-    fn a_hostile_message_costs_a_few_times_a_real_one() {
-        for (what, msg) in [("long names", long_names()), ("a long chain", long_chain())] {
-            let each = within(std::time::Duration::from_secs(60), move || {
-                cost(move |s, i| s.take(&wifi(), LEFT, &msg, false, i * 1000))
-            });
-            eprintln!("{what}: {each:?} a message");
-            assert!(each <= TARGET * WORST * DEBUG, "{what}: {each:?} a message");
-        }
     }
 }

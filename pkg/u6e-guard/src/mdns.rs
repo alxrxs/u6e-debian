@@ -472,6 +472,7 @@ fn txt(mut rdata: &[u8]) -> Vec<(String, String)> {
 pub mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::time::Duration;
 
     /// Writes mDNS messages, compressing each name against the suffixes
     /// written before it, as responders do.
@@ -578,12 +579,7 @@ pub mod tests {
                     self.out.extend(port.to_be_bytes());
                     self.name(target);
                 }
-                Rd::Txt(strings) => {
-                    for s in strings {
-                        self.out.push(s.len() as u8);
-                        self.out.extend(s.as_bytes());
-                    }
-                }
+                Rd::Txt(strings) => self.out.extend(txt_strings(strings)),
                 Rd::A(a) => self.out.extend(a),
                 Rd::Aaaa(a) => self.out.extend(a.octets()),
                 Rd::Raw(r) => self.out.extend(r),
@@ -597,6 +593,29 @@ pub mod tests {
         pub fn bytes(&self) -> Vec<u8> {
             self.out.clone()
         }
+    }
+
+    /// 56 s of mDNS on a 5 GHz BSS's per-VLAN port, both ways, every
+    /// identifier rewritten to documentation values: the frames of a pcap
+    /// file (Ethernet, microseconds), each with its time in milliseconds.
+    pub fn recorded() -> Vec<(u64, &'static [u8])> {
+        let bytes: &[u8] = include_bytes!("../tests/fixtures/mdns.pcap");
+        let mut at = 24;
+        let mut out = Vec::new();
+        while at + 16 <= bytes.len() {
+            let word = |o: usize| u32::from_le_bytes(bytes[at + o..at + o + 4].try_into().unwrap());
+            let ms = u64::from(word(0)) * 1000 + u64::from(word(4)) / 1000;
+            let len = word(8) as usize;
+            out.push((ms, &bytes[at + 16..at + 16 + len]));
+            at += 16 + len;
+        }
+        out
+    }
+
+    /// The strings of a TXT record, each after its length.
+    fn txt_strings(strings: &[&str]) -> Vec<u8> {
+        let one = |s: &&str| [&[s.len() as u8], s.as_bytes()].concat();
+        strings.iter().flat_map(one).collect()
     }
 
     /// A HomePod's response to a browse for AirPlay: its PTR, SRV, TXT and
@@ -692,22 +711,15 @@ pub mod tests {
     #[test]
     fn txt_keeps_its_first_short_allowed_keys() {
         let long = format!("gpn={}", "x".repeat(TXT_VALUE_MAX + 1));
-        let rd: Vec<u8> = [
+        let mut rd = txt_strings(&[
             "MODEL=One",
             "model=Two",
             "md",
             &long,
             "gid=\u{202e}evil",
             "deviceid=02:00:00:00:00:01",
-        ]
-        .iter()
-        .flat_map(|s| {
-            let mut v = vec![s.len() as u8];
-            v.extend(s.as_bytes());
-            v
-        })
-        .chain([5, b'i', b'g', b'l'])
-        .collect();
+        ]);
+        rd.extend([5, b'i', b'g', b'l']);
         assert_eq!(
             txt(&rd),
             [
@@ -717,15 +729,7 @@ pub mod tests {
             ]
         );
         // A first copy too long to keep still wins over a later one.
-        let twice: Vec<u8> = [long.as_str(), "gpn=Room"]
-            .iter()
-            .flat_map(|s| {
-                let mut v = vec![s.len() as u8];
-                v.extend(s.as_bytes());
-                v
-            })
-            .collect();
-        assert_eq!(txt(&twice), []);
+        assert_eq!(txt(&txt_strings(&[&long, "gpn=Room"])), []);
         assert_eq!(
             txt(&[0, 0, 3, b'i', b'g', b'l']),
             [("igl".into(), String::new())]
@@ -750,9 +754,8 @@ pub mod tests {
     fn the_payload_is_taken_from_either_ip() {
         use crate::frame::tests::{CLIENT, ipv4_frame, ipv6_frame, udp};
         let msg = airplay_response("A", "a", &[]);
-        // The test frames go to 198.51.100.1 and the documentation's
-        // multicast group alike: to the mDNS group, and from its port, they
-        // are not direct.
+        // The test frames go to 198.51.100.1 and to ff02::1: to a group, and
+        // from the mDNS port, they are not direct.
         let mut v4 = ipv4_frame(CLIENT, [192, 0, 2, 10], 17, &udp(PORT, PORT, &msg));
         let unicast = payload(&v4).unwrap();
         assert_eq!(unicast.src, IpAddr::from([192, 0, 2, 10]));
@@ -760,7 +763,11 @@ pub mod tests {
         v4[14 + 16..14 + 20].copy_from_slice(&[224, 0, 0, 251]);
         assert!(!payload(&v4).unwrap().direct);
         let v6 = ipv6_frame(CLIENT, 17, &udp(PORT, PORT, &msg));
-        assert_eq!(payload(&v6).map(|m| m.payload), Some(&msg[..]));
+        let group = payload(&v6).unwrap();
+        assert!(!group.direct && group.payload == &msg[..]);
+        let mut unicast6 = v6.clone();
+        unicast6[14 + 24] = 0xfe;
+        assert!(payload(&unicast6).unwrap().direct);
         // A legacy query goes from another port to 5353, its answer back.
         let mut legacy = ipv4_frame(CLIENT, [192, 0, 2, 10], 17, &udp(40_000, PORT, &msg));
         legacy[14 + 16..14 + 20].copy_from_slice(&[224, 0, 0, 251]);
@@ -811,10 +818,7 @@ pub mod tests {
 
     /// Runs `f` on a thread of its own, failing the test past `limit`
     /// rather than hanging it.
-    pub fn within<T: Send + 'static>(
-        limit: std::time::Duration,
-        f: impl FnOnce() -> T + Send + 'static,
-    ) -> T {
+    fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(f());
@@ -824,10 +828,7 @@ pub mod tests {
 
     #[test]
     fn hostile_names_are_refused_in_time() {
-        within(
-            std::time::Duration::from_secs(10),
-            hostile_names_are_refused,
-        );
+        within(Duration::from_secs(10), hostile_names_are_refused);
     }
 
     #[test]
@@ -943,14 +944,51 @@ pub mod tests {
         assert_eq!(m.records.len(), 1);
     }
 
+    /// A response of 92 PTR records whose owner and data each point at one
+    /// name of 127 labels: 184 names of 127 labels to walk.
+    fn long_names() -> Vec<u8> {
+        let mut m = vec![0, 0, 0x84, 0, 0, 0, 0, 92, 0, 0, 0, 0];
+        for _ in 0..127 {
+            m.extend([1, b'a']);
+        }
+        m.push(0);
+        m.extend([0, 12, 0, 1, 0, 0, 0, 120, 0, 2, 0xc0, 12]);
+        for _ in 1..92 {
+            m.extend([0xc0, 12, 0, 12, 0, 1, 0, 0, 0, 120, 0, 2, 0xc0, 12]);
+        }
+        m
+    }
+
+    /// A response whose first record's data holds a chain of 381 pointers,
+    /// each to the one before, and 110 records named by its last: 110 walks
+    /// of 382 steps.
+    fn long_chain() -> Vec<u8> {
+        let mut m = vec![0, 0, 0x84, 0, 0, 0, 0, 111, 0, 0, 0, 0];
+        let rdlen = 3 + 2 * 381u16;
+        m.extend([0, 0, 16, 0, 1, 0, 0, 0, 120]);
+        m.extend(rdlen.to_be_bytes());
+        let first = m.len();
+        m.extend([1, b'x', 0]);
+        let mut prev = first;
+        for _ in 0..381 {
+            let here = m.len();
+            m.extend((0xc000 | prev as u16).to_be_bytes());
+            prev = here;
+        }
+        for _ in 0..110 {
+            m.extend((0xc000 | prev as u16).to_be_bytes());
+            m.extend([0, 99, 0, 1, 0, 0, 0, 120, 0, 0]);
+        }
+        m
+    }
+
     #[test]
     fn a_messages_names_take_at_most_its_steps() {
-        use crate::services::tests::{long_chain, long_names};
-        // 184 names of 127 labels: 8 read whole, then the steps run out.
+        // 184 names of 127 labels: those that fit are read whole.
         let m = parse(&long_names()).unwrap();
         assert!(!m.complete);
         assert_eq!(m.records.len(), STEPS / (2 * 127));
-        // 110 walks of 382 steps: 2 read.
+        // 110 walks of 382 steps: those that fit are read.
         let m = parse(&long_chain()).unwrap();
         assert!(!m.complete);
         assert_eq!(m.records.len(), 1 + (STEPS - 1) / 382);
@@ -1034,34 +1072,30 @@ pub mod tests {
         }
     }
 
-    #[test]
-    fn every_cut_and_bit_flip_of_the_fixtures_messages_parses_in_time() {
-        let fixture = include_bytes!("../tests/fixtures/mdns.pcap");
-        let mut at = 24;
-        let mut payloads = Vec::new();
-        while at + 16 <= fixture.len() {
-            let len = u32::from_le_bytes(fixture[at + 8..at + 12].try_into().unwrap()) as usize;
-            let frame = &fixture[at + 16..at + 16 + len];
-            payloads.push(payload(frame).unwrap().payload.to_vec());
-            at += 16 + len;
-        }
-        within(std::time::Duration::from_secs(60), move || {
-            for msg in &payloads {
+    /// Every cut and every flipped bit of `messages` parses within bounds,
+    /// in time.
+    fn cuts_and_flips_are_bounded(messages: Vec<Vec<u8>>) {
+        within(Duration::from_secs(60), move || {
+            for mut msg in messages {
                 for n in 0..=msg.len() {
                     bounded(&msg[..n]);
                 }
-                let mut flipped = msg.clone();
                 for bit in 0..msg.len() * 8 {
-                    flipped[bit / 8] ^= 1 << (bit % 8);
-                    bounded(&flipped);
-                    flipped[bit / 8] ^= 1 << (bit % 8);
+                    msg[bit / 8] ^= 1 << (bit % 8);
+                    bounded(&msg);
+                    msg[bit / 8] ^= 1 << (bit % 8);
                 }
             }
         });
     }
 
     #[test]
-    fn every_cut_and_bit_flip_of_real_messages_parses_within_bounds() {
+    fn damaged_messages_parse_within_bounds() {
+        let real = recorded().into_iter();
+        cuts_and_flips_are_bounded(
+            real.map(|(_, f)| payload(f).unwrap().payload.to_vec())
+                .collect(),
+        );
         let mut query = Builder::new(false);
         query
             .question("_airplay._tcp.local", PTR, false)
@@ -1073,20 +1107,9 @@ pub mod tests {
                 4500,
                 Rd::Ptr("Left._airplay._tcp.local"),
             );
-        let messages = [
+        cuts_and_flips_are_bounded(vec![
             airplay_response("Left", "Left", &["model=M", "gid=G", "igl=1", "gpn=Room"]),
             query.bytes(),
-        ];
-        for msg in &messages {
-            for n in 0..=msg.len() {
-                bounded(&msg[..n]);
-            }
-            let mut flipped = msg.clone();
-            for bit in 0..msg.len() * 8 {
-                flipped[bit / 8] ^= 1 << (bit % 8);
-                bounded(&flipped);
-                flipped[bit / 8] ^= 1 << (bit % 8);
-            }
-        }
+        ]);
     }
 }

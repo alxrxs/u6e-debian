@@ -108,7 +108,7 @@ The guards keep what they read of mDNS (RFC 6762, DNS-SD RFC 6763) as one bounde
 
 **Whether a device answers.** A query (not a probe) opens a one-second window per question name, which copies of the same query and other devices' queries for it join. When it closes, each live offer it asked for either answered, was listed by an asker as a known answer (so its owner rightly kept quiet, RFC 6762 §7.1), or missed.
 
-A window counts no miss when every question asked for a unicast answer (QU), when a unicast query or one from another port than 5353 joined it (their answers may never reach the host), or when its lists of names filled up. A query's lists of who answered, missed or was known hold 16 devices each, the rest counted.
+The answer to a query that asked for a unicast one (QU), was sent unicast or came from another port than 5353 may never reach the host, so such a query is never counted as unanswered, and a window of nothing but such queries counts no miss; nor does one whose lists of names filled up. A query's lists of who answered, missed or was known hold 16 devices each, the first by address, the rest counted. A query past the 64 open windows, or past the 16 a window tells what came of it, is counted with no lists of its own.
 
 An offer past its TTL is unconfirmed, not gone (a device may stay quiet while nobody asks). It is withdrawn by its goodbye, or by a query it does not answer after the lapse.
 
@@ -138,13 +138,13 @@ The agent connects to `/run/u6e-guard/sock` (members of its group only), one req
 | Port rescan | Every 2 s |
 | Drop count read | Every 30 s while enforcing |
 | mDNS devices, offers, queries | 96, 256, 256 (32 offers and 32 queries per device) |
-| mDNS open windows | 64, each noting up to 32 names |
+| mDNS open windows | 64, each noting up to 32 names and 16 askers |
 | mDNS idle expiry | 1 hour for devices with no live offer, dead offers and queries |
 | mDNS rate | 40 messages a second, bursts of 200 |
 | mDNS parse | 64 questions, 128 records, 2048 labels and pointers, 255-byte names |
 | Address records per device | 16 |
 
-The least recently heard entry is evicted for a new one. The whole table at every cap encodes in under half a frame.
+The least recently heard device, offer or query is evicted for a new one. The whole table at every cap encodes in under half a frame.
 
 ## Failure behaviour
 

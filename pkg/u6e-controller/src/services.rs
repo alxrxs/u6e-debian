@@ -75,14 +75,9 @@ impl Table {
     /// The offers that live (not withdrawn, TTL not run out) and miss every
     /// query in a row now.
     pub fn silent(&self, now_ms: u64) -> usize {
-        let silent = |o: &&MdnsOffer| live(o, now_ms) && o.missed_in_row >= SILENT_AFTER;
+        let silent = |o: &&MdnsOffer| o.live(now_ms) && o.missed_in_row >= SILENT_AFTER;
         self.offers.values().filter(silent).count()
     }
-}
-
-/// Whether `o` lives at `now_ms`: not withdrawn, within its TTL.
-pub fn live(o: &MdnsOffer, now_ms: u64) -> bool {
-    o.withdrawn.is_none() && o.announced_ms + u64::from(o.ttl_s) * 1000 > now_ms
 }
 
 /// How an offer stands, as the site sees it.
@@ -291,7 +286,7 @@ impl Services {
             let was = was.map(|(status, _)| *status);
             let now = if o.withdrawn.is_some() {
                 Status::Gone
-            } else if !live(o, now_ms) {
+            } else if !o.live(now_ms) {
                 Status::Unconfirmed
             } else if o.missed_in_row >= SILENT_AFTER {
                 let since_ms = match was {
@@ -513,7 +508,7 @@ fn macs(list: &[[u8; 6]]) -> Value {
 fn offer_status(o: &MdnsOffer, now_ms: u64) -> &'static str {
     if o.withdrawn.is_some() {
         "gone"
-    } else if !live(o, now_ms) {
+    } else if !o.live(now_ms) {
         "unconfirmed"
     } else if o.missed_in_row >= SILENT_AFTER {
         "silent"

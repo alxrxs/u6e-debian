@@ -1279,6 +1279,19 @@ pub struct MdnsOffer {
     pub missed_by: Option<[u8; 6]>,
 }
 
+impl MdnsOffer {
+    /// The end of the life its records gave it, on the clock of `announced_ms`.
+    pub fn expires_ms(&self) -> u64 {
+        self.announced_ms
+            .saturating_add(u64::from(self.ttl_s) * 1000)
+    }
+
+    /// Neither withdrawn nor past its life at `now`, on the same clock.
+    pub fn live(&self, now: u64) -> bool {
+        self.withdrawn.is_none() && self.expires_ms() > now
+    }
+}
+
 /// The queries one device sends for one name and type.
 ///
 /// On the wire: a change to it bumps [`crate::PROTOCOL`].

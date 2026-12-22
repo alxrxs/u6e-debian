@@ -20,7 +20,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use u6e_proto::msg::{Binding, Guard, MdnsAddr, Violation};
 
-use crate::services::{Site, live};
+use crate::services::Site;
 
 /// The service type a sleep proxy advertises.
 pub const SERVICE: &str = "_sleep-proxy._udp.local";
@@ -39,7 +39,7 @@ pub fn owner(v: &Violation, bindings: &[Binding], site: &Site, now_ms: u64) -> O
     let offers = site
         .offers
         .iter()
-        .any(|(_, o)| o.mac == v.mac && o.service.eq_ignore_ascii_case(SERVICE) && live(o, now_ms));
+        .any(|(_, o)| o.mac == v.mac && o.service.eq_ignore_ascii_case(SERVICE) && o.live(now_ms));
     let record = |mac| {
         let d = site.device(mac)?;
         d.addrs
