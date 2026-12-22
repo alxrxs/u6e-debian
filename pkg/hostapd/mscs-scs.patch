@@ -34,7 +34,9 @@ with INSUFFICIENT_TCLAS_PROCESSING_RESOURCES and a conflicting request
 with REQUEST_DECLINED. A request the BSS does not take to the service
 (from a STA without PMF, after MSCS or SCS was turned off while the
 frames stayed registered, or with four of the STA's requests or 64 in
-all waiting) is declined, so that the STA still gets an answer.
+all waiting) is declined, so that the STA still gets an answer. Only an
+SCS Request frame whose descriptors cannot be told apart (one without an
+SCSID and a type, more than 32, or incomplete elements) gets none.
 
 Each change of a STA's classification is sent, as one line with the
 STA's whole classification, to the service listening on
@@ -51,7 +53,8 @@ STA other than the one the STA was answered with (an "ok" after the
 sends it the STA's classification again. A STA that leaves or associates
 again loses its streams, and the service is told to remove whatever it
 may hold of the STA once it is done with the line it has; a BSS that
-starts flushes the service's classification of it.
+starts with a qos_mgmt_socket flushes the service's classification of it,
+also when MSCS and SCS have been turned off.
 
 A STA may also ask for MSCS in its (Re)Association Request, and is then
 answered with an MSCS Descriptor element in the (Re)Association Response
@@ -90,17 +93,17 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  src/ap/hostapd.c                |    6 +
  src/ap/ieee802_11.c             |   11 +
  src/ap/ieee802_11_shared.c      |    5 +
- src/ap/mscs_scs.c               | 1160 +++++++++++++++++++++++++++++++
- src/ap/mscs_scs.h               |  116 ++++
+ src/ap/mscs_scs.c               | 1171 +++++++++++++++++++++++++++++++
+ src/ap/mscs_scs.h               |  116 +++
  src/ap/sta_info.c               |    5 +
  src/ap/sta_info.h               |   13 +
  src/drivers/driver.h            |   10 +
  src/drivers/driver_nl80211.c    |   32 +
  src/drivers/driver_nl80211.h    |    2 +
- tests/hwsim/test_ap_mscs_scs.py |  513 ++++++++++++++
+ tests/hwsim/test_ap_mscs_scs.py |  564 +++++++++++++++
  wpa_supplicant/Android.mk       |    1 +
  wpa_supplicant/Makefile         |    1 +
- 21 files changed, 1924 insertions(+)
+ 21 files changed, 1986 insertions(+)
  create mode 100644 src/ap/mscs_scs.c
  create mode 100644 src/ap/mscs_scs.h
  create mode 100644 tests/hwsim/test_ap_mscs_scs.py
@@ -226,7 +229,7 @@ index ba9b548fc..0c37ae593 100644
  
  	unsigned int gas_max_peers;
 diff --git a/src/ap/beacon.c b/src/ap/beacon.c
-index 011d15926..26af3b6c9 100644
+index 138a7aea2..4c759d193 100644
 --- a/src/ap/beacon.c
 +++ b/src/ap/beacon.c
 @@ -35,6 +35,7 @@
@@ -237,7 +240,7 @@ index 011d15926..26af3b6c9 100644
  
  
  #ifdef NEED_AP_MLME
-@@ -2860,6 +2861,11 @@ int ieee802_11_build_ap_params(struct hostapd_data *hapd,
+@@ -2861,6 +2862,11 @@ int ieee802_11_build_ap_params(struct hostapd_data *hapd,
  		}
  	}
  
@@ -288,7 +291,7 @@ index 337bb4d03..183d58efc 100644
  #ifdef CONFIG_P2P
  	if (sta->p2p_ie == NULL && !sta->no_p2p_set) {
 diff --git a/src/ap/ieee802_11.c b/src/ap/ieee802_11.c
-index c1814069c..a3016a6e9 100644
+index c8b4486b6..15e83194d 100644
 --- a/src/ap/ieee802_11.c
 +++ b/src/ap/ieee802_11.c
 @@ -63,6 +63,7 @@
@@ -299,7 +302,7 @@ index c1814069c..a3016a6e9 100644
  
  
  #ifdef CONFIG_FILS
-@@ -7750,6 +7751,10 @@ rsnxe_done:
+@@ -7757,6 +7758,10 @@ rsnxe_done:
  		p = hostapd_eid_vendor_vht(hapd, p);
  #endif /* CONFIG_IEEE80211AC */
  
@@ -310,7 +313,7 @@ index c1814069c..a3016a6e9 100644
  	if (sta && (sta->flags & WLAN_STA_WMM))
  		p = hostapd_eid_wmm(hapd, p);
  
-@@ -8982,6 +8987,12 @@ static int handle_action(struct hostapd_data *hapd,
+@@ -8989,6 +8994,12 @@ static int handle_action(struct hostapd_data *hapd,
  		hostapd_handle_radio_measurement(hapd, (const u8 *) mgmt, len);
  		return 1;
  #endif /* CONFIG_NO_RRM */
@@ -324,7 +327,7 @@ index c1814069c..a3016a6e9 100644
  	case WLAN_ACTION_PROTECTED_EHT:
  		ieee802_11_rx_protected_eht_action(hapd, mgmt, len);
 diff --git a/src/ap/ieee802_11_shared.c b/src/ap/ieee802_11_shared.c
-index 563b4faa8..f02195a2b 100644
+index ddbc88ed0..2d3ee6e07 100644
 --- a/src/ap/ieee802_11_shared.c
 +++ b/src/ap/ieee802_11_shared.c
 @@ -21,6 +21,7 @@
@@ -355,10 +358,10 @@ index 563b4faa8..f02195a2b 100644
  #ifdef CONFIG_SAE_PK
 diff --git a/src/ap/mscs_scs.c b/src/ap/mscs_scs.c
 new file mode 100644
-index 000000000..29d6a5cc2
+index 000000000..84ec2b23e
 --- /dev/null
 +++ b/src/ap/mscs_scs.c
-@@ -0,0 +1,1160 @@
+@@ -0,0 +1,1171 @@
 +/*
 + * hostapd / MSCS and SCS (Wi-Fi QoS Management) for an AP
 + *
@@ -637,8 +640,8 @@ index 000000000..29d6a5cc2
 +}
 +
 +
-+/* The MSCS Descriptor element of a request, or NULL unless it has exactly one
-+ * with the fixed fields */
++/* The MSCS Descriptor element of a request, or NULL unless the elements are
++ * complete and exactly one is an MSCS Descriptor, with the fixed fields */
 +static const struct element * get_mscs_desc(const u8 *pos, size_t len)
 +{
 +	const struct element *elem, *desc = NULL;
@@ -648,6 +651,8 @@ index 000000000..29d6a5cc2
 +			return NULL;
 +		desc = elem;
 +	}
++	if (!for_each_element_completed(elem, pos, len))
++		return NULL;
 +	return desc && desc->datalen >= MSCS_DESC_FIXED_LEN ? desc : NULL;
 +}
 +
@@ -939,7 +944,8 @@ index 000000000..29d6a5cc2
 +}
 +
 +
-+/* A line that needs no answer to a STA (del, flush) */
++/* A line that needs no answer to a STA (del, flush), when nothing else is
++ * queued for the STA or the BSS: one still waiting is as good as another */
 +static void qm_queue_line(struct hostapd_data *hapd, const u8 *addr,
 +			  const char *line)
 +{
@@ -947,6 +953,10 @@ index 000000000..29d6a5cc2
 +
 +	if (!hapd->conf->qos_mgmt_socket)
 +		return;
++	dl_list_for_each(w, &qm_queue, struct qos_mgmt_work, list) {
++		if (w->kind == QM_LINE && os_strcmp(w->line, line) == 0)
++			return;
++	}
 +	w = qm_alloc(hapd, addr, QM_LINE);
 +	if (!w || !(w->line = os_strdup(line))) {
 +		if (w)
@@ -1455,8 +1465,13 @@ index 000000000..29d6a5cc2
 +				  struct sta_info *sta)
 +{
 +	struct qos_mgmt_work *w, *n;
-+	bool asked = false;
++	bool asked;
 +	char line[IFNAMSIZ + 30];
++
++	/* A session accepted in the (Re)Association Response of a STA that was
++	 * not authorized has not reached the service */
++	asked = sta->num_scs || sta->qm_stale ||
++		(sta->mscs && sta->mscs_assoc_state != MSCS_ASSOC_ACCEPTED);
 +
 +	dl_list_for_each_safe(w, n, &qm_queue, struct qos_mgmt_work, list) {
 +		if (!qm_is_sta(w, hapd, sta->addr))
@@ -1474,26 +1489,25 @@ index 000000000..29d6a5cc2
 +
 +	os_free(sta->mscs_assoc);
 +	sta->mscs_assoc = NULL;
-+	if (!sta->mscs && !sta->num_scs && !sta->qm_stale && !asked)
-+		return;
 +	set_mscs(sta, NULL);
 +	os_free(sta->scs);
 +	sta->scs = NULL;
 +	sta->num_scs = 0;
 +	sta->qm_stale = false;
++	if (!asked)
++		return;
 +	os_snprintf(line, sizeof(line), "del %s " MACSTR "\n",
 +		    hapd->conf->iface, MAC2STR(sta->addr));
 +	qm_queue_line(hapd, sta->addr, line);
 +}
 +
 +
-+/* A BSS that starts has no STA, so none of its classification is left */
++/* A BSS that starts has no STA, so none of its classification is left, also
++ * when MSCS and SCS have been turned off since */
 +void hostapd_mscs_scs_flush(struct hostapd_data *hapd)
 +{
 +	char line[IFNAMSIZ + 8];
 +
-+	if (!hostapd_mscs_enabled(hapd) && !hostapd_scs_enabled(hapd))
-+		return;
 +	os_snprintf(line, sizeof(line), "flush %s\n", hapd->conf->iface);
 +	qm_queue_line(hapd, NULL, line);
 +}
@@ -1642,7 +1656,7 @@ index 000000000..ac976c7bd
 +
 +#endif /* MSCS_SCS_H */
 diff --git a/src/ap/sta_info.c b/src/ap/sta_info.c
-index 34dfee101..b76e19f9f 100644
+index 339501b28..71b663845 100644
 --- a/src/ap/sta_info.c
 +++ b/src/ap/sta_info.c
 @@ -42,6 +42,7 @@
@@ -1653,7 +1667,7 @@ index 34dfee101..b76e19f9f 100644
  
  static void ap_sta_remove_in_other_bss(struct hostapd_data *hapd,
  				       struct sta_info *sta);
-@@ -599,6 +600,7 @@ void ap_free_sta(struct hostapd_data *hapd, struct sta_info *sta)
+@@ -598,6 +599,7 @@ void ap_free_sta(struct hostapd_data *hapd, struct sta_info *sta)
  #endif /* CONFIG_IEEE80211BE */
  
  	free_dscp_policies(sta);
@@ -1661,7 +1675,7 @@ index 34dfee101..b76e19f9f 100644
  
  #ifdef CONFIG_TESTING_OPTIONS
  	os_free(sta->sae_postponed_commit);
-@@ -1929,6 +1931,9 @@ void ap_sta_set_authorized_event(struct hostapd_data *hapd,
+@@ -1930,6 +1932,9 @@ void ap_sta_set_authorized_event(struct hostapd_data *hapd,
  					  AP_STA_DISCONNECTED "%s", buf);
  	}
  
@@ -1717,7 +1731,7 @@ index c80dfbb1d..2a4fc2597 100644
  	 * lci - Binary data, the content of an LCI report IE with type 8 as
  	 * defined in IEEE Std 802.11-2016, 9.4.2.22.10
 diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
-index 18c97a676..4c1042f1e 100644
+index 78340db3e..fb993c534 100644
 --- a/src/drivers/driver_nl80211.c
 +++ b/src/drivers/driver_nl80211.c
 @@ -3339,6 +3339,8 @@ static void nl80211_mgmt_unsubscribe(struct i802_bss *bss, const char *reason)
@@ -1788,10 +1802,10 @@ index 53faf2ef8..9453b58cf 100644
  	u8 prev_addr[ETH_ALEN];
 diff --git a/tests/hwsim/test_ap_mscs_scs.py b/tests/hwsim/test_ap_mscs_scs.py
 new file mode 100644
-index 000000000..26b96e3a7
+index 000000000..1636b55ff
 --- /dev/null
 +++ b/tests/hwsim/test_ap_mscs_scs.py
-@@ -0,0 +1,513 @@
+@@ -0,0 +1,564 @@
 +# Test cases for MSCS and SCS on an AP that leaves classification to a service
 +#
 +# This software may be distributed under the terms of the BSD license.
@@ -1930,7 +1944,7 @@ index 000000000..26b96e3a7
 +    dev.connect("qm", psk="12345678", ieee80211w="2", scan_freq="2412")
 +
 +MSCS_ADD = "MSCS add up_bitmap=F0 up_limit=7 stream_timeout=12345 frame_classifier=045F"
-+SCS_ADD = "SCS scs_id=1 add scs_up=6 classifier_type=4 ip_version=ipv4 src_ip=1.2.3.4 dst_ip=5.6.7.8 src_port=12345 dst_port=23456 dscp=5 protocol=udp"
++SCS_ADD = "SCS scs_id=1 add scs_up=6 classifier_type=4 ip_version=ipv4 src_ip=192.0.2.1 dst_ip=192.0.2.2 src_port=12345 dst_port=23456 dscp=5 protocol=udp"
 +
 +def mscs(dev, op, expect_status, timeout=3):
 +    cmd = MSCS_ADD
@@ -1982,7 +1996,7 @@ index 000000000..26b96e3a7
 +    scs(dev, SCS_ADD, 0)
 +    line = service.wait_line("set ")
 +    if "mscs=f0/7/12641/5f scs=1/6/" not in line or \
-+       "/4/1.2.3.4/5.6.7.8/12345/23456/5/17\n" not in line:
++       "/4/192.0.2.1/192.0.2.2/12345/23456/5/17\n" not in line:
 +        raise Exception("Unexpected request: " + line)
 +
 +    # A Remove is answered TCLAS_PROCESSING_TERMINATED (11.25.2, 11.25.3)
@@ -2155,6 +2169,11 @@ index 000000000..26b96e3a7
 +    if service.lines:
 +        raise Exception("The service was asked: " + str(service.lines))
 +
++    # A BSS that starts without them clears what the service may still hold
++    hapd.disable()
++    hapd.enable()
++    service.wait_line("flush " + hapd.ifname)
++
 +def mscs_result(dev, expect_status, timeout=3):
 +    ev = dev.wait_event(["CTRL-EVENT-MSCS-RESULT"], timeout=timeout)
 +    if ev is None or "status_code=%d" % expect_status not in ev:
@@ -2206,6 +2225,52 @@ index 000000000..26b96e3a7
 +    mscs(dev, "add", 0)
 +    line = service.wait_line("set ")
 +    service.wait_held(ifname, sta, line)
++
++def test_ap_mscs_assoc_not_authorized(dev, apdev):
++    """AP MSCS requested by a STA that does not get authorized"""
++    run_qm(dev, apdev, run_ap_mscs_assoc_not_authorized)
++
++def run_ap_mscs_assoc_not_authorized(dev, hapd, service):
++    if "OK" not in dev.request(MSCS_ADD):
++        raise Exception("MSCS add failed")
++    dev.connect("qm", psk="wrong passphrase", ieee80211w="2", scan_freq="2412",
++                wait_connect=False)
++    mscs_result(dev, 0)
++    hapd.wait_event(["AP-STA-POSSIBLE-PSK-MISMATCH"], timeout=5)
++    dev.request("REMOVE_NETWORK all")
++    dev.wait_disconnected()
++    # The AP takes no unprotected Deauthentication frame from a STA with PMF:
++    # the 4-way handshake has to time out first
++    for i in range(150):
++        if hapd.get_sta(dev.own_addr())['addr'] == "FAIL":
++            break
++        time.sleep(0.1)
++    else:
++        raise Exception("The STA was not removed")
++    time.sleep(0.2)
++    if service.lines:
++        raise Exception("The service was asked: " + str(service.lines))
++
++def test_ap_mscs_malformed(dev, apdev):
++    """AP MSCS Request frame with an incomplete element"""
++    run_qm(dev, apdev, run_ap_mscs_malformed)
++
++def run_ap_mscs_malformed(dev, hapd, service):
++    connect(dev)
++    hapd.wait_sta()
++    ap = hapd.own_addr().replace(':', '')
++    sta = dev.own_addr().replace(':', '')
++    desc = "ff0d5800f00739300000ff0359045f"
++    hapd.set("ext_mgmt_frame_handling", "1")
++    for trailer in ["dd", ""]:
++        if "OK" not in hapd.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" +
++                                    "d0403a01" + ap + sta + ap + "1000" +
++                                    "130401" + desc + trailer):
++            raise Exception("MGMT_RX_PROCESS failed")
++        if trailer and service.lines:
++            raise Exception("The service was asked: " + str(service.lines))
++    hapd.set("ext_mgmt_frame_handling", "0")
++    service.wait_line("set ")
 +
 +def test_ap_mscs_assoc_refused(dev, apdev):
 +    """AP MSCS requested in the Association Request and refused by the service"""
