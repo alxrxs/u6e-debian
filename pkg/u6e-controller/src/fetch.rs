@@ -1,249 +1,216 @@
-//! One plain HTTP/1.0 GET, the way the controller reads what the estate
-//! already publishes (the DHCP nodes' node exporters, the RADIUS log's
-//! store): no chunking, the body ends with the connection, an answer past
-//! its cap or its time refused. Plain HTTP on the estate's own network: what
-//! is read is published there already, and nothing is sent but the request.
-//! The same GET over TLS by a configuration of the caller's ([`get_tls`])
-//! reads them over mutual TLS once they require it (`mtls`), a failure of
-//! TLS itself told apart from any other.
+//! One HTTP/1.0 request at a time, to what the site already runs: the DHCP
+//! nodes' exporters and the RADIUS log's store (`leases`, `radius`), read
+//! over plain HTTP, as what they say is published there already, or over
+//! mutual TLS (`mtls`); and Home Assistant and OpenBao (`presence`,
+//! `macauth`), over TLS with a token in a header. HTTP/1.0 has no chunks:
+//! the answer ends with the connection. One past its cap or its time is
+//! refused.
 //!
-//! And one HTTPS request ([`request_tls`]) carrying a secret in one header
-//! and, for a write, a JSON body: Home Assistant's events (`presence`, a
-//! bearer token) and OpenBao's KV (`macauth`, its token). TLS 1.3 by
-//! rustls on aws-lc-rs, the server's name and chain verified against a PEM
-//! bundle of trust anchors read at each connection, so a bundle that
-//! changes counts from the next request on, with no restart. HTTP/1.0 too,
-//! so the answer is never chunked; the request, secret included, is wiped
-//! once sent. The secret is read from its file at each request
-//! ([`read_token`]) and wiped when dropped.
+//! TLS is 1.3 by rustls on aws-lc-rs, the hybrid post-quantum key exchange
+//! first. The server's name and chain are verified against a PEM bundle read
+//! at each connection, as a token is from its file, so that a new one counts
+//! from the next request on, with no restart.
 
 use std::fmt;
-use std::io;
+use std::io::{self, ErrorKind};
+use std::net::Ipv6Addr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use aws_lc_rs::digest;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::client::WantsClientCert;
+use tokio_rustls::rustls::crypto::CryptoProvider;
+use tokio_rustls::rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
-use tokio_rustls::rustls::{self, ClientConfig, RootCertStore, crypto, version};
-use u6e_proto::frame::zeroize;
+use tokio_rustls::rustls::version::TLS13;
+use tokio_rustls::rustls::{self, ClientConfig, ConfigBuilder, RootCertStore};
+use u6e_proto::text;
 
-/// The most of an HTTPS answer's status line and headers read.
+use crate::secret::Secret;
+
+/// The most of an answer's status line and headers read: some send cookies
+/// and policies, none this much.
 const HEAD_MAX: usize = 16 << 10;
-/// The largest token file read.
-const TOKEN_MAX: u64 = 4096;
+/// The longest a DNS name is.
+pub const NAME_MAX: usize = 253;
 
-/// The body `address` (`host:port`) answers `target` (a path and query)
-/// with, of at most `max` bytes, within `wait`, connecting included; why
-/// not, otherwise.
-pub async fn get(
-    address: &str,
-    target: &str,
-    accept: &str,
-    max: usize,
-    wait: Duration,
-) -> Result<String, String> {
-    timeout(wait, fetch(address, target, accept, max))
-        .await
-        .map_err(|_| format!("no answer in {} s", wait.as_secs()))?
+/// Whether `s` is spelled as a DNS name, or an IPv4 address: nothing in it a
+/// header, or a command's option, could be made of.
+pub fn is_name(s: &str) -> bool {
+    let ok = |c: char| c.is_ascii_alphanumeric() || ".-".contains(c);
+    (1..=NAME_MAX).contains(&s.len()) && !s.starts_with('-') && s.chars().all(ok)
 }
 
-async fn fetch(address: &str, target: &str, accept: &str, max: usize) -> Result<String, String> {
-    let host = address.rsplit_once(':').map_or(address, |(h, _)| h);
-    let mut sock = TcpStream::connect(address)
-        .await
-        .map_err(|e| e.to_string())?;
-    let ask = format!("GET {target} HTTP/1.0\r\nHost: {host}\r\nAccept: {accept}\r\n\r\n");
-    sock.write_all(ask.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut body = Vec::new();
-    let read = (&mut sock)
-        .take(max as u64 + 1)
-        .read_to_end(&mut body)
-        .await;
-    read.map_err(|e| e.to_string())?;
-    if body.len() > max {
-        return Err(format!("the answer is over {} MiB", max >> 20));
-    }
-    let text = String::from_utf8(body).map_err(|_| "the answer is not UTF-8".to_owned())?;
-    let (head, body) = text.split_once("\r\n\r\n").ok_or("no end of the headers")?;
-    let mut lines = head.lines();
-    let status = lines.next().unwrap_or_default();
-    if status.split_whitespace().nth(1) != Some("200") {
-        return Err(format!("answered {status:?}"));
-    }
-    let encoded = lines.any(|l| {
-        let l = l.to_ascii_lowercase();
-        l.starts_with("transfer-encoding:") || l.starts_with("content-encoding:")
-    });
-    if encoded {
-        return Err("the body is encoded".into());
-    }
-    Ok(body.to_owned())
-}
-
-/// The certificates of the PEM bundle `ca` as trust anchors; none of them
-/// parsable is an error.
-pub fn roots(ca: &Path) -> Result<RootCertStore, String> {
-    let at = |e: &dyn fmt::Display| format!("{}: {e}", ca.display());
-    let certs: Vec<CertificateDer> = CertificateDer::pem_file_iter(ca)
-        .map_err(|e| at(&e))?
-        .collect::<Result<_, _>>()
-        .map_err(|e| at(&e))?;
-    let mut roots = RootCertStore::empty();
-    let (added, _) = roots.add_parsable_certificates(certs);
-    if added == 0 {
-        return Err(at(&"no certificate to trust"));
-    }
-    Ok(roots)
-}
-
-/// A TLS 1.3 client that trusts the certificates of the PEM bundle `ca` as
-/// anchors, on aws-lc-rs (which verifies every curve the estate's CAs use).
-pub fn tls_client(ca: &Path) -> Result<Arc<ClientConfig>, String> {
-    let roots = roots(ca)?;
-    let provider = Arc::new(crypto::aws_lc_rs::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&version::TLS13])
-        .map_err(|e| format!("{}: {e}", ca.display()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Arc::new(config))
-}
-
-/// Why a request over TLS failed: TLS itself (the peer's certificate or
-/// ours refused, or a peer that speaks no TLS), or anything else
-/// (connecting, the time, the HTTP answer).
+/// Where a request goes: a DNS name or an IP address, and a port.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Failed {
-    Tls(String),
-    Other(String),
+pub struct Server {
+    pub host: String,
+    pub port: u16,
 }
 
-impl fmt::Display for Failed {
+impl Server {
+    /// The server of `host:port`, an IPv6 address in brackets; without a
+    /// port, `default`'s, if it may be left out.
+    pub fn parse(s: &str, default: Option<u16>) -> Option<Server> {
+        let (host, port) = match s.rsplit_once(':') {
+            Some((host, port)) if !port.ends_with(']') => (host, port.parse().ok()?),
+            _ => (s, default?),
+        };
+        let host = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            Some(v6) => v6.parse::<Ipv6Addr>().ok().map(|_| v6),
+            None => Some(host).filter(|h| is_name(h)),
+        };
+        (port > 0).then_some(Server {
+            host: host?.to_owned(),
+            port,
+        })
+    }
+
+    /// As a request names it (`Host`): the port only when it is not
+    /// `usual`.
+    fn authority(&self, usual: u16) -> String {
+        let name = self.to_string();
+        let port = format!(":{usual}");
+        name.strip_suffix(&port).unwrap_or(&name).to_owned()
+    }
+}
+
+/// `host:port`, as it is parsed.
+impl fmt::Display for Server {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Tls(e) => write!(f, "TLS: {e}"),
-            Self::Other(e) => f.write_str(e),
+        match self.host.parse::<Ipv6Addr>() {
+            Ok(_) => write!(f, "[{}]:{}", self.host, self.port),
+            Err(_) => write!(f, "{}:{}", self.host, self.port),
         }
     }
 }
 
-/// An I/O error of a TLS stream: TLS's own when rustls raised it.
-fn failed(e: io::Error) -> Failed {
-    match e.get_ref() {
-        Some(inner) if inner.is::<rustls::Error>() => Failed::Tls(e.to_string()),
-        _ => Failed::Other(e.to_string()),
+/// One request: a GET of `target` (a path and query), or, with `json`, a
+/// POST of it.
+#[derive(Clone, Copy)]
+pub struct Request<'a> {
+    pub target: &'a str,
+    /// A header that carries a secret: its name and any scheme, then the
+    /// secret.
+    pub auth: Option<(&'a str, &'a Secret)>,
+    pub json: Option<&'a str>,
+    /// The most of the answer's body taken.
+    pub max: usize,
+    /// The longest it may take, connecting included.
+    pub wait: Duration,
+}
+
+impl Request<'_> {
+    /// The request's bytes, to a server named `host`.
+    fn text(&self, host: &str) -> Secret {
+        let method = if self.json.is_some() { "POST" } else { "GET" };
+        let head = format!("{method} {} HTTP/1.0\r\nHost: {host}\r\n", self.target);
+        let (name, secret, end) = match self.auth {
+            Some((name, secret)) => (name, secret.as_str(), "\r\n"),
+            None => ("", "", ""),
+        };
+        let body = self.json.unwrap_or_default();
+        let kind = match self.json {
+            Some(_) => format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            ),
+            None => String::new(),
+        };
+        Secret::concat(&[&head, name, secret, end, &kind, "\r\n", body])
     }
 }
 
-/// An answer to [`request_tls`]: its status and its body.
+/// An answer: its status and its body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
     pub status: u16,
     pub body: String,
 }
 
-/// `method` `target` at `host`:`port` over TLS that `ca` verifies, with the
-/// header `auth` (its name and any scheme, then the secret) and, given one,
-/// the JSON `body`; the answer, its body at most `max` bytes, within `wait`,
-/// connecting included; why not, otherwise (never the secret).
-pub async fn request_tls(
-    (host, port): (&str, u16),
-    (method, target): (&str, &str),
-    ca: &Path,
-    (header, secret): (&str, &str),
-    body: Option<&str>,
-    max: usize,
-    wait: Duration,
-) -> Result<Answer, String> {
-    let config = tls_client(ca)?;
-    let json = body.map_or_else(String::new, |b| {
-        format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            b.len()
-        )
-    });
-    let head =
-        format!("{method} {target} HTTP/1.0\r\nHost: {host}\r\n{header}{secret}\r\n{json}\r\n");
-    let mut request = head.into_bytes();
-    request.extend_from_slice(body.unwrap_or_default().as_bytes());
-    timeout(wait, exchange_tls((host, port), config, request, max))
-        .await
-        .map_err(|_| format!("no answer in {} s", wait.as_secs()))?
-        .map_err(|e| e.to_string())
+/// Why a request failed (never the secret it carried).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// The host's own certificate, which it presents, could not be read or
+    /// used.
+    Certificate(String),
+    /// TLS itself: the peer's certificate or ours refused, or a peer that
+    /// speaks no TLS.
+    Handshake(String),
+    /// Anything else: connecting, the time, the HTTP answer.
+    Other(String),
 }
 
-/// The body `host`:`port` answers a GET of `target` with over TLS by
-/// `config` (the host's name verified), of at most `max` bytes, within
-/// `wait`, connecting included; why not, otherwise.
-pub async fn get_tls(
-    (host, port): (&str, u16),
-    config: Arc<ClientConfig>,
-    target: &str,
-    accept: &str,
-    max: usize,
-    wait: Duration,
-) -> Result<String, Failed> {
-    let authority = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_owned()
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Certificate(e) => write!(f, "the monitoring certificate: {e}"),
+            Self::Handshake(e) => write!(f, "TLS: {e}"),
+            Self::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+/// An I/O error, TLS's own when rustls raised it.
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Self {
+        match e.get_ref() {
+            Some(inner) if inner.is::<rustls::Error>() => Failure::Handshake(e.to_string()),
+            _ => Failure::Other(e.to_string()),
+        }
+    }
+}
+
+/// The answer of `server` to `ask`, over TLS with `tls`, which verifies its
+/// name.
+pub async fn ask(
+    server: &Server,
+    tls: Option<Arc<ClientConfig>>,
+    ask: Request<'_>,
+) -> Result<Answer, Failure> {
+    let answer = async {
+        let sock = TcpStream::connect((server.host.as_str(), server.port)).await?;
+        let Some(config) = tls else {
+            return exchange(sock, ask, &server.authority(80)).await;
+        };
+        let name =
+            ServerName::try_from(server.host.clone()).map_err(|e| Failure::Other(e.to_string()))?;
+        let tls = TlsConnector::from(config).connect(name, sock).await?;
+        exchange(tls, ask, &server.authority(443)).await
     };
-    let ask = format!("GET {target} HTTP/1.0\r\nHost: {authority}\r\nAccept: {accept}\r\n\r\n");
-    let answer = timeout(
-        wait,
-        exchange_tls((host, port), config, ask.into_bytes(), max),
-    )
-    .await
-    .map_err(|_| Failed::Other(format!("no answer in {} s", wait.as_secs())))??;
-    if answer.status != 200 {
-        return Err(Failed::Other(format!("answered {}", answer.status)));
-    }
-    Ok(answer.body)
+    let late = |_| Failure::Other(format!("no answer in {} s", ask.wait.as_secs()));
+    timeout(ask.wait, answer).await.map_err(late)?
 }
 
-/// The answer to `request` (wiped once sent) from `host`:`port` over TLS by
-/// `config`, whose name it verifies, its body at most `max` bytes.
-async fn exchange_tls(
-    (host, port): (&str, u16),
-    config: Arc<ClientConfig>,
-    mut request: Vec<u8>,
-    max: usize,
-) -> Result<Answer, Failed> {
-    let other = |e: &dyn fmt::Display| Failed::Other(e.to_string());
-    let name = ServerName::try_from(host.to_owned()).map_err(|e| other(&e))?;
-    let sock = TcpStream::connect((host, port))
-        .await
-        .map_err(|e| other(&e))?;
-    let mut tls = TlsConnector::from(config)
-        .connect(name, sock)
-        .await
-        .map_err(failed)?;
-    let sent = tls.write_all(&request).await;
-    zeroize(&mut request);
-    sent.map_err(failed)?;
+/// Sends `ask` on `conn` to a server named `host` and reads its answer.
+async fn exchange(
+    mut conn: impl AsyncRead + AsyncWrite + Unpin,
+    ask: Request<'_>,
+    host: &str,
+) -> Result<Answer, Failure> {
+    conn.write_all(ask.text(host).as_str().as_bytes()).await?;
+    conn.flush().await?;
     let mut answer = Vec::new();
-    let cap = (HEAD_MAX + max + 4) as u64;
-    let read = (&mut tls).take(cap).read_to_end(&mut answer).await;
-    // A server that ends without its close_notify still said what it said;
-    // one that refused our certificate (TLS 1.3 tells the client after its
-    // side of the handshake) says so here.
-    if answer.is_empty() {
-        read.map_err(failed)?;
+    let most = (HEAD_MAX + 4 + ask.max + 1) as u64;
+    let read = (&mut conn).take(most).read_to_end(&mut answer).await;
+    // A server that ends without TLS's close_notify still said what it said;
+    // one that refused our certificate (which TLS 1.3 tells the client after
+    // its side of the handshake) says so here.
+    match read {
+        Err(e) if answer.is_empty() || e.kind() != ErrorKind::UnexpectedEof => Err(e.into()),
+        _ => parse(&answer, ask.max).map_err(Failure::Other),
     }
-    parse_answer(&answer, max).map_err(Failed::Other)
 }
 
 /// The status and the body of an HTTP/1.0 answer, its body at most `max`
 /// bytes and neither chunked nor compressed.
-fn parse_answer(answer: &[u8], max: usize) -> Result<Answer, String> {
+fn parse(answer: &[u8], max: usize) -> Result<Answer, String> {
     let end = answer
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -265,53 +232,71 @@ fn parse_answer(answer: &[u8], max: usize) -> Result<Answer, String> {
     }
     let body = &answer[end + 4..];
     if body.len() > max {
-        return Err(format!("the answer is over {} KiB", max >> 10));
+        return Err(format!("the answer is over {}", text::bytes(max as u64)));
     }
     let body = String::from_utf8(body.to_vec()).map_err(|_| "the answer is not UTF-8")?;
     Ok(Answer { status, body })
 }
 
-/// The status `host`:`port` answers a POST of the JSON `body` to `target`
-/// with, sent with the bearer `token` over TLS that `ca` verifies, within
-/// `wait`, connecting included; why not, otherwise (never the token).
-pub async fn post_json_tls(
-    host: (&str, u16),
-    target: &str,
-    ca: &Path,
-    token: &str,
-    body: &str,
-    wait: Duration,
-) -> Result<u16, String> {
-    let auth = ("Authorization: Bearer ", token);
-    let post = ("POST", target);
-    let answer = request_tls(host, post, ca, auth, Some(body), 64 << 10, wait).await?;
-    Ok(answer.status)
+/// aws-lc-rs, which verifies every curve a site's CAs may use, offering
+/// X25519MLKEM768 first and the classical groups after it for a peer without
+/// it.
+pub fn provider() -> Arc<CryptoProvider> {
+    let mut provider = default_provider();
+    let hybrid = kx_group::X25519MLKEM768;
+    provider.kx_groups.retain(|g| g.name() != hybrid.name());
+    provider.kx_groups.insert(0, hybrid);
+    Arc::new(provider)
 }
 
-/// A secret read from its file, wiped when dropped.
-pub struct Token(pub String);
-
-impl Drop for Token {
-    fn drop(&mut self) {
-        // SAFETY: zeros are valid UTF-8, and the string is not read after.
-        zeroize(unsafe { self.0.as_mut_vec() });
+/// The certificates of the PEM file `path`, at least one.
+pub fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    let certs =
+        CertificateDer::pem_file_iter(path).and_then(Iterator::collect::<Result<Vec<_>, _>>);
+    match certs {
+        Ok(certs) if certs.is_empty() => Err(format!("{}: no certificate", path.display())),
+        Ok(certs) => Ok(certs),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
+}
+
+/// The certificates of the PEM bundle `ca` as trust anchors; none of them
+/// parsable is an error.
+pub fn roots(ca: &Path) -> Result<RootCertStore, String> {
+    let mut roots = RootCertStore::empty();
+    let (added, _) = roots.add_parsable_certificates(certificates(ca)?);
+    if added == 0 {
+        return Err(format!("{}: no certificate to trust", ca.display()));
+    }
+    Ok(roots)
+}
+
+/// A TLS 1.3 client that trusts the certificates of the PEM bundle `ca`;
+/// which certificate it presents is still to be said.
+pub fn trusting(ca: &Path) -> Result<ConfigBuilder<ClientConfig, WantsClientCert>, String> {
+    let config = ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&TLS13])
+        .map_err(|e| e.to_string())?;
+    Ok(config.with_root_certificates(roots(ca)?))
+}
+
+/// A TLS 1.3 client that trusts the certificates of the PEM bundle `ca` and
+/// presents none.
+pub fn tls_client(ca: &Path) -> Result<Arc<ClientConfig>, String> {
+    Ok(Arc::new(trusting(ca)?.with_no_client_auth()))
 }
 
 /// The token in the file `path`, trimmed, and its hash; why not.
-pub fn read_token(path: &Path) -> Result<(Token, [u8; 32]), String> {
-    use std::io::Read;
-    let mut text = Token(String::new());
-    std::fs::File::open(path)
-        .and_then(|f| f.take(TOKEN_MAX).read_to_string(&mut text.0))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let t = Token(text.0.trim().to_owned());
-    if t.0.is_empty() || t.0.chars().any(|c| c.is_whitespace() || c.is_control()) {
+pub fn read_token(path: &Path) -> Result<(Secret, [u8; 32]), String> {
+    let text = Secret::file(path)?;
+    let token = Secret::concat(&[text.as_str().trim()]);
+    let t = token.as_str();
+    if t.is_empty() || t.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(format!("{}: no token", path.display()));
     }
-    let hash = digest::digest(&digest::SHA256, t.0.as_bytes());
+    let hash = digest::digest(&digest::SHA256, t.as_bytes());
     let hash = hash.as_ref().try_into().expect("SHA-256 is 32 bytes");
-    Ok((t, hash))
+    Ok((token, hash))
 }
 
 /// `s` as a URL's query value: every byte but the unreserved ones
@@ -331,13 +316,14 @@ pub fn query_value(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secret;
 
     #[test]
     fn an_answer_is_its_status_and_its_whole_body_or_refused() {
-        let ok = parse_answer(b"HTTP/1.0 200 OK\r\nContent-Type: a/b\r\n\r\n{\"x\":1}", 64);
+        let ok = parse(b"HTTP/1.0 200 OK\r\nContent-Type: a/b\r\n\r\n{\"x\":1}", 64);
         let ok = ok.unwrap();
         assert_eq!((ok.status, ok.body.as_str()), (200, "{\"x\":1}"));
-        let not_found = parse_answer(b"HTTP/1.1 404 Not Found\r\n\r\n", 64).unwrap();
+        let not_found = parse(b"HTTP/1.1 404 Not Found\r\n\r\n", 64).unwrap();
         assert_eq!((not_found.status, not_found.body.as_str()), (404, ""));
         for (bad, why) in [
             (
@@ -353,7 +339,7 @@ mod tests {
             (b"garbage\r\n\r\n", "no HTTP answer"),
             (b"HTTP/1.0 200 OK\r\n\r\n\xff\xfe", "not UTF-8"),
         ] {
-            let e = parse_answer(bad, 4).unwrap_err();
+            let e = parse(bad, 4).unwrap_err();
             assert!(e.contains(why), "{e}");
         }
         let long = [
@@ -362,7 +348,75 @@ mod tests {
             b"\r\n\r\n",
         ]
         .concat();
-        assert!(parse_answer(&long, 4).is_err(), "headers past their cap");
+        assert!(parse(&long, 4).is_err(), "headers past their cap");
+    }
+
+    #[test]
+    fn a_server_is_a_host_and_a_port() {
+        let host_port = |s: &str| Server::parse(s, None);
+        for s in ["a.example.org:9100", "192.0.2.1:80", "[2001:db8::53]:9100"] {
+            assert_eq!(host_port(s).unwrap().to_string(), s);
+        }
+        assert_eq!(host_port("[2001:db8::53]:1").unwrap().host, "2001:db8::53");
+        for bad in [
+            "",
+            ":80",
+            "a",
+            "a:",
+            "a:0",
+            "a:65536",
+            "a:x",
+            "-a:80",
+            "a b:80",
+            "a/b:80",
+            "2001:db8::53",
+            "2001:db8::53:80",
+            "[a]:80",
+            "[2001:db8::53]",
+            "a:1:2",
+            "a@b:80",
+        ] {
+            assert_eq!(host_port(bad), None, "{bad}");
+        }
+        let https = |s: &str| Server::parse(s, Some(443)).map(|s| s.to_string());
+        assert_eq!(https("a.example.org").as_deref(), Some("a.example.org:443"));
+        assert_eq!(
+            https("[2001:db8::53]").as_deref(),
+            Some("[2001:db8::53]:443")
+        );
+        assert_eq!(https("a:8200").as_deref(), Some("a:8200"));
+        assert_eq!(https("2001:db8::53"), None);
+    }
+
+    /// The header names the server as a URL does: an IPv6 address in
+    /// brackets, a port that is not the usual one.
+    #[test]
+    fn a_request_names_its_server_and_carries_its_secret_and_body() {
+        let token = Secret::concat(&["s.abc"]);
+        let ask = Request {
+            target: "/v1/x?y=z",
+            auth: Some(("X-Vault-Token: ", &token)),
+            json: Some("{}"),
+            max: 64,
+            wait: Duration::from_secs(1),
+        };
+        let to = |s: &str| Server::parse(s, Some(443)).unwrap().authority(443);
+        assert_eq!(to("[2001:db8::8]"), "[2001:db8::8]");
+        assert_eq!(to("a.example.org:8443"), "a.example.org:8443");
+        assert_eq!(
+            ask.text(&to("[2001:db8::8]:8200")).as_str(),
+            "POST /v1/x?y=z HTTP/1.0\r\nHost: [2001:db8::8]:8200\r\nX-Vault-Token: s.abc\r\n\
+             Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+        );
+        let get = Request {
+            auth: None,
+            json: None,
+            ..ask
+        };
+        assert_eq!(
+            get.text("a").as_str(),
+            "GET /v1/x?y=z HTTP/1.0\r\nHost: a\r\n\r\n"
+        );
     }
 
     #[test]
@@ -370,8 +424,9 @@ mod tests {
         let dir = u6e_proto::testing::TestDir::new();
         let p = dir.path().join("token");
         std::fs::write(&p, "  s.abc123\n").unwrap();
-        assert_eq!(read_token(&p).unwrap().0.0, "s.abc123");
-        for bad in ["", "\n", "two words", "a\u{7}b"] {
+        assert_eq!(read_token(&p).unwrap().0.as_str(), "s.abc123");
+        let long = "a".repeat(secret::FILE_MAX + 1);
+        for bad in ["", "\n", "two words", "a\u{7}b", &long] {
             std::fs::write(&p, bad).unwrap();
             assert!(read_token(&p).is_err(), "{bad:?}");
         }

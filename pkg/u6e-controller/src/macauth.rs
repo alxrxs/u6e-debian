@@ -48,7 +48,7 @@ use u6e_proto::msg::{CommandKind, VLAN_IDS};
 use u6e_proto::{mac, text};
 
 use crate::actions::{self, Ctx, Via, Web};
-use crate::fetch;
+use crate::fetch::{self, Answer, Server};
 use crate::http::{NOT_A_STATION, error, json_response};
 use crate::sessions::unix_ms;
 use crate::state::{Action, Change, Shared, State};
@@ -84,9 +84,8 @@ pub fn name_description(name: &str) -> String {
 /// `[mac_auth]`, checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// OpenBao's host and port (`https://host[:port]`).
-    pub host: String,
-    pub port: u16,
+    /// OpenBao (`https://host[:port]`).
+    pub server: Server,
     /// The PEM bundle its certificate's chain is checked against.
     pub ca: PathBuf,
     /// The file of the token the controller reads and writes with.
@@ -382,19 +381,33 @@ enum Failure {
     Other(String),
 }
 
-/// The secret's KV path, under `kind` (`data`, `metadata`).
-fn target(s: &Settings, kind: &str) -> String {
-    format!("/v1/{}/{kind}/{}", s.mount, s.path)
+impl Failure {
+    fn why(self) -> String {
+        match self {
+            Failure::Conflict => "another writer came first".into(),
+            Failure::Lost(why) | Failure::Other(why) => why,
+        }
+    }
+}
+
+/// OpenBao's answer to a read of the secret, or to a write of `json` to it.
+async fn bao(s: &Settings, json: Option<&str>) -> Result<Answer, Failure> {
+    let (token, _) = fetch::read_token(&s.token).map_err(Failure::Other)?;
+    let tls = fetch::tls_client(&s.ca).map_err(Failure::Other)?;
+    let ask = fetch::Request {
+        target: &format!("/v1/{}/data/{}", s.mount, s.path),
+        auth: Some(("X-Vault-Token: ", &token)),
+        json,
+        max: ANSWER_MAX,
+        wait: REQUEST_WAIT,
+    };
+    let answer = fetch::ask(&s.server, Some(tls), ask).await;
+    answer.map_err(|e| Failure::Lost(e.to_string()))
 }
 
 /// The mapping and its version now; why not.
 async fn read(s: &Settings) -> Result<Mapping, String> {
-    let (token, _) = fetch::read_token(&s.token)?;
-    let auth = ("X-Vault-Token: ", token.0.as_str());
-    let host = (s.host.as_str(), s.port);
-    let get = ("GET", target(s, "data"));
-    let get = (get.0, get.1.as_str());
-    let a = fetch::request_tls(host, get, &s.ca, auth, None, ANSWER_MAX, REQUEST_WAIT).await?;
+    let a = bao(s, None).await.map_err(Failure::why)?;
     match a.status {
         200 => {}
         404 => return Mapping::from_kv(None, 0, &s.vlans),
@@ -408,23 +421,8 @@ async fn read(s: &Settings) -> Result<Mapping, String> {
 
 /// Writes `tree` over version `cas`; the version written.
 async fn write(s: &Settings, tree: &Value, cas: u64) -> Result<u64, Failure> {
-    let (token, _) = fetch::read_token(&s.token).map_err(Failure::Other)?;
-    let auth = ("X-Vault-Token: ", token.0.as_str());
-    let host = (s.host.as_str(), s.port);
-    let path = target(s, "data");
     let body = json!({ "options": { "cas": cas }, "data": tree }).to_string();
-    let post = ("POST", path.as_str());
-    let a = fetch::request_tls(
-        host,
-        post,
-        &s.ca,
-        auth,
-        Some(&body),
-        ANSWER_MAX,
-        REQUEST_WAIT,
-    )
-    .await
-    .map_err(Failure::Lost)?;
+    let a = bao(s, Some(&body)).await?;
     if a.status == 400 && a.body.contains("check-and-set") {
         return Err(Failure::Conflict);
     }

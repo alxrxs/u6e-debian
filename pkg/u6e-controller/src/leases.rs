@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::interval;
 use u6e_proto::{mac, text};
 
+use crate::fetch::Server;
 use crate::mtls::{self, Endpoint};
 use crate::names;
 use crate::state::Shared;
@@ -28,8 +29,7 @@ use crate::state::Shared;
 /// The exporters, and the certificate they are read with over mutual TLS.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Settings {
-    /// Each `host:port`.
-    pub exporters: Vec<String>,
+    pub exporters: Vec<Server>,
     pub tls: Option<mtls::Files>,
 }
 
@@ -167,9 +167,11 @@ pub struct Leases {
 }
 
 impl Leases {
-    /// The exporters `names`, none read yet.
-    pub fn new(names: &[String]) -> Self {
-        let exporters = names.iter().map(|n| (n.clone(), Exporter::default()));
+    /// The leases of `exporters`, each by its `host:port`, none read yet.
+    pub fn new(exporters: &[Server]) -> Self {
+        let exporters = exporters
+            .iter()
+            .map(|e| (e.to_string(), Exporter::default()));
         Leases {
             exporters: exporters.collect(),
             by_mac: HashMap::new(),
@@ -254,10 +256,11 @@ pub async fn supervise(state: Shared, settings: Settings) {
     let tls = settings.tls.map(Arc::new);
     loop {
         every.tick().await;
-        for exporter in &settings.exporters {
-            let (state, exporter, tls) = (state.clone(), exporter.clone(), tls.clone());
+        for server in &settings.exporters {
+            let (state, server, tls) = (state.clone(), server.clone(), tls.clone());
             tokio::spawn(async move {
-                let read = read(&exporter, tls.as_deref()).await;
+                let exporter = server.to_string();
+                let read = read(&server, tls.as_deref()).await;
                 if let Err(f) = &read {
                     state.write().tls_failures.count(Endpoint::Leases, f);
                 }
@@ -284,10 +287,9 @@ pub async fn supervise(state: Shared, settings: Settings) {
     }
 }
 
-/// The exposition of the exporter at `address` (`host:port`), over mutual
-/// TLS with `tls`.
-pub async fn read(address: &str, tls: Option<&mtls::Files>) -> Result<String, mtls::Failure> {
-    mtls::get(tls, address, "/metrics", "text/plain", BODY_MAX, TIMEOUT).await
+/// The exposition of the exporter `server`, over mutual TLS with `tls`.
+pub async fn read(server: &Server, tls: Option<&mtls::Files>) -> Result<String, mtls::Failure> {
+    mtls::get(tls, server, "/metrics", BODY_MAX, TIMEOUT).await
 }
 
 #[cfg(test)]
@@ -308,6 +310,10 @@ kea_subnet_addresses{family="ipv4",kind="assigned",subnet="192.0.2.0/24",subnet_
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    fn server(s: &str) -> Server {
+        Server::parse(s, None).unwrap()
     }
 
     fn mac(last: u8) -> [u8; 6] {
@@ -373,7 +379,7 @@ kea_subnet_addresses{family="ipv4",kind="assigned",subnet="192.0.2.0/24",subnet_
     #[test]
     fn the_union_keeps_the_newest_expiry_of_each_address() {
         let t = UNIX_EPOCH + Duration::from_secs(1000);
-        let mut l = Leases::new(&["a:9100".into(), "b:9100".into()]);
+        let mut l = Leases::new(&[server("a:9100"), server("b:9100")]);
         let a = vec![
             lease(1, "192.0.2.1", Some("old"), 2000),
             lease(2, "192.0.2.2", None, 3000),
@@ -415,7 +421,7 @@ kea_subnet_addresses{family="ipv4",kind="assigned",subnet="192.0.2.0/24",subnet_
     async fn an_exporter_is_read_over_http() {
         use tokio::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
+        let addr = server(&listener.local_addr().unwrap().to_string());
         let serve = |answer: &'static str| {
             let listener = &listener;
             async move {
@@ -443,13 +449,14 @@ kea_subnet_addresses{family="ipv4",kind="assigned",subnet="192.0.2.0/24",subnet_
     /// certificate missing fails the read, counted as such.
     #[tokio::test]
     async fn an_exporter_is_read_over_mutual_tls() {
-        use crate::mtls::testing::{files, leaf, server};
+        use crate::mtls::testing::{self, files, leaf};
         use crate::state::State;
         let me = files("controller");
         let admitted = ["controller.example.org"];
-        let (addr, seen) = server("127.0.0.1", "server1", &admitted, EXPOSITION).await;
+        let (addr, seen) = testing::server("127.0.0.1", "server1", &admitted, EXPOSITION).await;
         let port = addr.rsplit_once(':').unwrap().1;
-        let by_name = format!("localhost:{port}");
+        let by_name = server(&format!("localhost:{port}"));
+        let addr = server(&addr);
         assert_eq!(parse(&read(&by_name, Some(&me)).await.unwrap()).len(), 3);
         assert_eq!(seen.lock().unwrap()[0], Ok(leaf("controller")));
         let missing = mtls::Files {

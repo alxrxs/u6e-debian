@@ -21,7 +21,7 @@
 //! /etc/wifi-controller/config.toml.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -30,11 +30,14 @@ use tokio::signal::unix::{SignalKind, signal};
 use u6e_controller::agents::Timing;
 use u6e_controller::config::Config;
 use u6e_controller::names::System;
+use u6e_controller::secret::Secret;
 use u6e_controller::{local, script, sessions, traffic};
-use u6e_proto::frame::zeroize;
 use u6e_proto::tls::Identity;
 
 const DEFAULT_CONFIG: &str = "/etc/wifi-controller/config.toml";
+
+/// The largest script read: the three radios' files are a few dozen kB.
+const SCRIPT_MAX: usize = 1 << 20;
 
 const USAGE: &str = "usage: u6e-controller [apply <ap> | image add <dir> | hold <ap> <reason> | \
                      release <ap>] [--config <path>]";
@@ -97,10 +100,9 @@ fn main() -> ExitCode {
 
 /// The controller, until stopped.
 fn run(config: &Config) -> Result<(), String> {
-    let pem =
-        fs::read_to_string(&config.key).map_err(|e| format!("{}: {e}", config.key.display()))?;
+    let pem = Secret::file(&config.key)?;
     let identity =
-        Identity::from_pem(&pem).map_err(|e| format!("{}: {e}", config.key.display()))?;
+        Identity::from_pem(pem.as_str()).map_err(|e| format!("{}: {e}", config.key.display()))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -138,14 +140,8 @@ fn run(config: &Config) -> Result<(), String> {
 
 /// Applies the configuration of the script on stdin to `ap`.
 fn apply(config: &Config, ap: &str) -> Result<(), String> {
-    let mut text = String::new();
-    io::stdin()
-        .read_to_string(&mut text)
-        .map_err(|e| format!("stdin: {e}"))?;
-    let radios = script::radios(&text);
-    // SAFETY: zeros are valid UTF-8, and the script is not read after.
-    zeroize(unsafe { text.as_mut_vec() });
-    let radios = radios?;
+    let text = Secret::read(io::stdin(), SCRIPT_MAX).map_err(|e| format!("stdin: {e}"))?;
+    let radios = script::radios(text.as_str())?;
     let done = runtime()?.block_on(local::apply(&config.socket, ap, radios))?;
     println!("{done}");
     Ok(())

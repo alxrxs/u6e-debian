@@ -11,7 +11,6 @@
 //! TLS 1.3 only, the hybrid post-quantum key exchange preferred.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -24,8 +23,6 @@ use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::client::danger::HandshakeSignatureValid;
 use tokio_rustls::rustls::client::verify_server_name;
-use tokio_rustls::rustls::crypto::CryptoProvider;
-use tokio_rustls::rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use tokio_rustls::rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -39,7 +36,8 @@ use tokio_rustls::rustls::{
 };
 use tokio_rustls::server::TlsStream;
 
-use crate::fetch::{self, Failed};
+pub use crate::fetch::Failure;
+use crate::fetch::{self, Server};
 use crate::state::Shared;
 
 /// The longest a scraper's handshake may take.
@@ -108,40 +106,13 @@ impl Reason {
     }
 }
 
-/// Why a read over mutual TLS (or plain HTTP) failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Failure {
-    Certificate(String),
-    Handshake(String),
-    /// Anything else: connecting, the time, the HTTP answer.
-    Other(String),
-}
-
 impl Failure {
+    /// Why it is counted, when it is TLS's.
     pub fn reason(&self) -> Option<Reason> {
         match self {
             Self::Certificate(_) => Some(Reason::Certificate),
             Self::Handshake(_) => Some(Reason::Handshake),
             Self::Other(_) => None,
-        }
-    }
-}
-
-impl fmt::Display for Failure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Certificate(e) => write!(f, "the monitoring certificate: {e}"),
-            Self::Handshake(e) => write!(f, "TLS: {e}"),
-            Self::Other(e) => f.write_str(e),
-        }
-    }
-}
-
-impl From<Failed> for Failure {
-    fn from(f: Failed) -> Self {
-        match f {
-            Failed::Tls(e) => Self::Handshake(e),
-            Failed::Other(e) => Self::Other(e),
         }
     }
 }
@@ -170,35 +141,12 @@ impl Failures {
     }
 }
 
-/// aws-lc-rs, offering X25519MLKEM768 first and the classical groups after
-/// it for a peer without it.
-fn provider() -> Arc<CryptoProvider> {
-    let mut groups = vec![kx_group::X25519MLKEM768];
-    groups.extend(
-        default_provider()
-            .kx_groups
-            .into_iter()
-            .filter(|g| g.name() != kx_group::X25519MLKEM768.name()),
-    );
-    Arc::new(CryptoProvider {
-        kx_groups: groups,
-        ..default_provider()
-    })
-}
-
 impl Files {
     /// The chain and key as they are now in their files.
     fn certified(&self) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
-        let at = |p: &PathBuf, e: &dyn fmt::Display| format!("{}: {e}", p.display());
-        let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&self.cert)
-            .map_err(|e| at(&self.cert, &e))?
-            .collect::<Result<_, _>>()
-            .map_err(|e| at(&self.cert, &e))?;
-        if chain.is_empty() {
-            return Err(at(&self.cert, &"no certificate"));
-        }
-        let key = PrivateKeyDer::from_pem_file(&self.key).map_err(|e| at(&self.key, &e))?;
-        Ok((chain, key))
+        let key = PrivateKeyDer::from_pem_file(&self.key)
+            .map_err(|e| format!("{}: {e}", self.key.display()))?;
+        Ok((fetch::certificates(&self.cert)?, key))
     }
 
     /// A server presenting the certificate and admitting only a client
@@ -206,7 +154,7 @@ impl Files {
     pub fn server(&self, clients: &[String]) -> Result<Arc<ServerConfig>, String> {
         let (chain, key) = self.certified()?;
         let roots = Arc::new(fetch::roots(&self.ca)?);
-        let provider = provider();
+        let provider = fetch::provider();
         let inner = WebPkiClientVerifier::builder_with_provider(roots, Arc::clone(&provider))
             .build()
             .map_err(|e| e.to_string())?;
@@ -230,40 +178,35 @@ impl Files {
     /// certificate chains to the bundle (its name is the one dialled).
     pub fn client(&self) -> Result<Arc<ClientConfig>, String> {
         let (chain, key) = self.certified()?;
-        let roots = fetch::roots(&self.ca)?;
-        let config = ClientConfig::builder_with_provider(provider())
-            .with_protocol_versions(&[&TLS13])
-            .map_err(|e| e.to_string())?
-            .with_root_certificates(roots)
+        let config = fetch::trusting(&self.ca)?
             .with_client_auth_cert(chain, key)
             .map_err(|e| format!("{}: {e}", self.key.display()))?;
         Ok(Arc::new(config))
     }
 }
 
-/// The body `address` (`host:port`) answers a GET of `target` with, of at
-/// most `max` bytes, within `wait`: over mutual TLS with `tls`, else plain
-/// HTTP; why not, otherwise.
+/// The body `server` answers a GET of `target` with, of at most `max`
+/// bytes, within `wait`: over mutual TLS with `tls`, else plain HTTP.
 pub async fn get(
     tls: Option<&Files>,
-    address: &str,
+    server: &Server,
     target: &str,
-    accept: &str,
     max: usize,
     wait: Duration,
 ) -> Result<String, Failure> {
-    let Some(files) = tls else {
-        return fetch::get(address, target, accept, max, wait)
-            .await
-            .map_err(Failure::Other);
+    let config = tls.map(|files| files.client().map_err(Failure::Certificate));
+    let ask = fetch::Request {
+        target,
+        auth: None,
+        json: None,
+        max,
+        wait,
     };
-    let config = files.client().map_err(Failure::Certificate)?;
-    let (host, port) = address
-        .rsplit_once(':')
-        .and_then(|(h, p)| Some((h, p.parse().ok()?)))
-        .ok_or_else(|| Failure::Other(format!("{address:?} is not host:port")))?;
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    Ok(fetch::get_tls((host, port), config, target, accept, max, wait).await?)
+    let answer = fetch::ask(server, config.transpose()?, ask).await?;
+    if answer.status != 200 {
+        return Err(Failure::Other(format!("answered {}", answer.status)));
+    }
+    Ok(answer.body)
 }
 
 /// The verifier of the bundle, then the names: a certificate that chains
@@ -492,7 +435,8 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(5);
 
     async fn ask(tls: &Files, address: &str) -> Result<String, Failure> {
-        get(Some(tls), address, "/x", "text/plain", 1 << 20, WAIT).await
+        let server = Server::parse(address, None).unwrap();
+        get(Some(tls), &server, "/x", 1 << 20, WAIT).await
     }
 
     /// A chain of a site's shape (P-521 CAs signing SHA-512, a P-384 leaf)
@@ -530,9 +474,15 @@ mod tests {
             assert!(ask(&files(refused), &addr).await.is_err(), "{refused}");
         }
         let bare = fetch::tls_client(&files("scraper").ca).unwrap();
-        let port = addr.rsplit_once(':').unwrap().1.parse().unwrap();
-        let r = fetch::get_tls(("127.0.0.1", port), bare, "/", "*/*", 64, WAIT).await;
-        assert!(r.is_err());
+        let ask = fetch::Request {
+            target: "/",
+            auth: None,
+            json: None,
+            max: 64,
+            wait: WAIT,
+        };
+        let server = Server::parse(&addr, None).unwrap();
+        assert!(fetch::ask(&server, Some(bare), ask).await.is_err());
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen[0], Ok(leaf("scraper")));
         let why: Vec<String> = seen[1..].iter().map(|s| s.clone().unwrap_err()).collect();

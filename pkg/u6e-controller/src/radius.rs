@@ -55,7 +55,7 @@ use serde_json::Value;
 use tokio::time::interval;
 use u6e_proto::{mac, text};
 
-use crate::fetch;
+use crate::fetch::{self, Server};
 use crate::mtls::{self, Endpoint, Failure};
 use crate::state::Shared;
 
@@ -80,8 +80,8 @@ const FIELD_MAX: usize = 253;
 /// Where the log is read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// Each Loki's `host:port`, in the order they are tried.
-    pub loki: Vec<String>,
+    /// The Lokis, in the order they are tried.
+    pub loki: Vec<Server>,
     /// The LogQL stream selector of the log, `{job="..."}`.
     pub selector: String,
     /// The certificate the Lokis are read with over mutual TLS.
@@ -449,7 +449,7 @@ impl Cursor {
             let at = (self.at + i) % s.loki.len();
             let loki = &s.loki[at];
             let tls = s.tls.as_ref();
-            let answer = mtls::get(tls, loki, target, "application/json", BODY_MAX, TIMEOUT).await;
+            let answer = mtls::get(tls, loki, target, BODY_MAX, TIMEOUT).await;
             let page = match answer {
                 Ok(a) => lines(&a).ok_or_else(|| "its answer is not a list of lines".to_owned()),
                 Err(f) => {
@@ -481,7 +481,8 @@ pub async fn supervise(state: Shared, settings: Settings) {
     let mut every = interval(EVERY);
     let resume = state.read().sessions.radius_newest();
     let mut cursor = Cursor::new(SystemTime::now(), resume);
-    let lokis = settings.loki.join(", ");
+    let lokis: Vec<String> = settings.loki.iter().map(Server::to_string).collect();
+    let lokis = lokis.join(", ");
     loop {
         every.tick().await;
         let now = SystemTime::now();
@@ -764,7 +765,7 @@ mod tests {
 
     fn settings(loki: String) -> Settings {
         Settings {
-            loki: vec![loki],
+            loki: vec![Server::parse(&loki, None).unwrap()],
             selector: r#"{job="radius"}"#.into(),
             tls: None,
         }
@@ -949,7 +950,8 @@ mod tests {
         let from = cursor.from_ns;
         let t = std::time::Instant::now();
         let wait = Duration::from_millis(300);
-        let r = fetch::get(&addr, "/", "application/json", BODY_MAX, wait).await;
+        let silent = Server::parse(&addr, None).unwrap();
+        let r = mtls::get(None, &silent, "/", BODY_MAX, wait).await;
         assert!(r.is_err());
         assert!(t.elapsed() < Duration::from_secs(2));
         let garbage = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -966,9 +968,12 @@ mod tests {
 
     fn lokis(loki: Vec<String>, tls: Option<mtls::Files>) -> Settings {
         Settings {
-            loki,
+            loki: loki
+                .iter()
+                .map(|l| Server::parse(l, None).unwrap())
+                .collect(),
             tls,
-            ..settings(String::new())
+            ..settings("a:1".into())
         }
     }
 
@@ -1092,7 +1097,7 @@ mod tests {
             key: "/nonexistent/key.pem".into(),
             ..files("controller")
         };
-        let s = lokis(vec![one, s.loki[1].clone()], Some(missing));
+        let s = lokis(vec![one, s.loki[1].to_string()], Some(missing));
         let e = cursor.poll(&s, now).await.unwrap_err();
         assert!(e.contains("the monitoring certificate"), "{e}");
         let certificate = Some(Reason::Certificate);

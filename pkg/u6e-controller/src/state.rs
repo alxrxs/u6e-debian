@@ -48,6 +48,7 @@ use u6e_proto::{PROTOCOL, mac};
 use crate::captures::{self, Captures};
 use crate::configs::Signer;
 use crate::configs::unix_ms;
+use crate::fetch::Server;
 use crate::identity::Identity;
 use crate::leases::{Lease, Leases};
 use crate::limits::{self, RateLimits};
@@ -1010,7 +1011,7 @@ impl State {
 
     /// The state keeping `hours` of its radios' history.
     /// The state reading the leases of the exporters `exporters`.
-    pub fn with_leases(mut self, exporters: &[String]) -> Self {
+    pub fn with_leases(mut self, exporters: &[Server]) -> Self {
         self.leases = Leases::new(exporters);
         self
     }

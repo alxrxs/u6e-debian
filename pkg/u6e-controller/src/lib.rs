@@ -38,7 +38,7 @@ mod clean;
 pub mod config;
 pub mod configs;
 pub mod experience;
-mod fetch;
+pub mod fetch;
 mod frames;
 pub mod http;
 pub mod identity;
@@ -59,6 +59,7 @@ pub mod rf;
 pub mod roaming;
 pub mod rollout;
 pub mod script;
+pub mod secret;
 pub mod services;
 pub mod sessions;
 pub mod sleep_proxy;
@@ -85,7 +86,6 @@ use axum::Router;
 use tokio::net::{TcpListener, UnixListener};
 use tokio::time::interval;
 use tokio_rustls::TlsAcceptor;
-use u6e_proto::frame::zeroize;
 use u6e_proto::tls::{self, AllowedKeys, Identity};
 
 use crate::actions::Access;
@@ -98,6 +98,7 @@ use crate::local::Local;
 use crate::names::{Lookups, Resolve};
 use crate::policy::Store;
 use crate::rollout::Engine;
+use crate::secret::Secret;
 use crate::sessions::Sessions;
 use crate::stage::{Ssh, Stage, Target, Waits};
 use crate::state::{Shared, State};
@@ -113,19 +114,15 @@ pub struct Controller {
     pub access: Access,
 }
 
-/// The signer of `[configs]`, its key read from its file (and wiped there
-/// after), with the files it set aside.
+/// The signer of `[configs]`, with the files it set aside.
 fn signer(config: &Config, identity: &Identity) -> io::Result<Option<(Signer, SetAside)>> {
     let Some(settings) = &config.configs else {
         return Ok(None);
     };
     let path = &settings.signing_key;
-    let at = |e: String| io::Error::other(format!("{}: {e}", path.display()));
-    let mut pem = fs::read_to_string(path).map_err(|e| at(e.to_string()))?;
-    let key = configs::signing_key(&pem, identity);
-    // SAFETY: zeros are valid UTF-8, and the PEM is not read after.
-    zeroize(unsafe { pem.as_mut_vec() });
-    let key = key.map_err(at)?;
+    let pem = Secret::file(path).map_err(io::Error::other)?;
+    let key = configs::signing_key(pem.as_str(), identity)
+        .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
     let hosts = config.hostnames.values().map(String::as_str);
     Signer::open(settings, key, hosts).map(Some)
 }

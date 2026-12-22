@@ -14,7 +14,7 @@
 //! Each change is its device's one pending event: a newer change replaces
 //! it, one that undoes it cancels it. [`supervise`] looks every second, and
 //! a sender of its own, woken by it, sends what is pending, one request at
-//! a time over HTTPS (`fetch::post_json_tls`, the token read from its file
+//! a time over HTTPS (`fetch`, the token read from its file
 //! at each request and wiped after, the CA bundle at each connection),
 //! backing off from 2 s to a minute while Home Assistant fails, dropping an
 //! event not delivered within [`STALE`] of its change, and stopping at a
@@ -38,7 +38,8 @@ use tokio::sync::Notify;
 use tokio::time::{interval, timeout};
 use u6e_proto::mac;
 
-use crate::fetch;
+use crate::fetch::{self, Server};
+use crate::secret::Secret;
 use crate::sessions::{Sessions, unix_ms};
 use crate::state::{Action, Change, Shared};
 use crate::timeline::Place;
@@ -50,6 +51,8 @@ pub const EVENT: &str = "wifi_presence";
 pub const STALE: Duration = Duration::from_secs(300);
 /// The longest one request may take.
 const REQUEST_WAIT: Duration = Duration::from_secs(10);
+/// The largest answer read: a line that says the event was fired.
+const ANSWER_MAX: usize = 64 << 10;
 /// The waits after a failed request.
 const BACKOFF_MIN: Duration = Duration::from_secs(2);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -59,9 +62,8 @@ pub const DEVICES_MAX: usize = 64;
 /// `[presence]`, checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// Home Assistant's host and port (`https://host[:port]`).
-    pub host: String,
-    pub port: u16,
+    /// Home Assistant (`https://host[:port]`).
+    pub server: Server,
     /// The PEM bundle its certificate's chain is checked against.
     pub ca: PathBuf,
     /// The file of its long-lived access token.
@@ -367,14 +369,26 @@ enum Outcome {
 }
 
 /// What one request came to.
-async fn post(settings: &Settings, token: &str, body: &str) -> Outcome {
-    let target = format!("/api/events/{EVENT}");
-    let host = (settings.host.as_str(), settings.port);
-    match fetch::post_json_tls(host, &target, &settings.ca, token, body, REQUEST_WAIT).await {
-        Ok(s) if (200..300).contains(&s) => Outcome::Delivered,
+async fn post(settings: &Settings, token: &Secret, body: &str) -> Outcome {
+    let ask = fetch::Request {
+        target: &format!("/api/events/{EVENT}"),
+        auth: Some(("Authorization: Bearer ", token)),
+        json: Some(body),
+        max: ANSWER_MAX,
+        wait: REQUEST_WAIT,
+    };
+    let tls = match fetch::tls_client(&settings.ca) {
+        Ok(tls) => tls,
+        Err(e) => return Outcome::Failed(e),
+    };
+    match fetch::ask(&settings.server, Some(tls), ask)
+        .await
+        .map(|a| a.status)
+    {
+        Ok(200..300) => Outcome::Delivered,
         Ok(s @ (401 | 403)) => Outcome::Refused(format!("Home Assistant refused the token ({s})")),
         Ok(s) => Outcome::Failed(format!("Home Assistant answered {s}")),
-        Err(e) => Outcome::Failed(e),
+        Err(e) => Outcome::Failed(e.to_string()),
     }
 }
 
@@ -464,7 +478,7 @@ async fn send(state: Shared, settings: Settings, wake: Arc<Notify>) {
             continue;
         }
         for t in &tries {
-            let outcome = post(&settings, &token.0, &t.body).await;
+            let outcome = post(&settings, &token, &t.body).await;
             let mut s = state.write();
             let s = &mut *s;
             let Some(p) = s.presence.as_mut() else { return };
@@ -590,8 +604,10 @@ mod tests {
 
     fn settings(dir: &std::path::Path, port: u16) -> Settings {
         Settings {
-            host: "127.0.0.1".into(),
-            port,
+            server: Server {
+                host: "127.0.0.1".into(),
+                port,
+            },
             ca: format!("{TLS}/ca.pem").into(),
             token: dir.join("token"),
             leave_after: Duration::from_secs(300),
@@ -850,11 +866,27 @@ mod tests {
         (addr, seen)
     }
 
+    /// What a request to `port` comes to, trusting the test CA.
+    async fn ask(port: u16) -> Result<u16, String> {
+        let server = Server {
+            host: "127.0.0.1".into(),
+            port,
+        };
+        let ask = fetch::Request {
+            target: "/x",
+            auth: Some(("Authorization: Bearer ", &Secret::concat(&["tok"]))),
+            json: Some("{}"),
+            max: 64,
+            wait: Duration::from_secs(5),
+        };
+        let tls = fetch::tls_client(format!("{TLS}/ca.pem").as_ref()).unwrap();
+        let answer = fetch::ask(&server, Some(tls), ask).await;
+        answer.map(|a| a.status).map_err(|e| e.to_string())
+    }
+
     async fn post(cert: &str) -> Result<u16, String> {
         let (addr, _) = fake_ha(cert, vec![200]).await;
-        let ca = std::path::PathBuf::from(format!("{TLS}/ca.pem"));
-        let host = ("127.0.0.1", addr.port());
-        fetch::post_json_tls(host, "/x", &ca, "tok", "{}", Duration::from_secs(5)).await
+        ask(addr.port()).await
     }
 
     #[tokio::test]
@@ -874,17 +906,13 @@ mod tests {
             let (mut s, _) = plain.accept().await.unwrap();
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
         });
-        let ca = std::path::PathBuf::from(format!("{TLS}/ca.pem"));
-        let host = ("127.0.0.1", port);
-        let e = fetch::post_json_tls(host, "/x", &ca, "tok", "{}", Duration::from_secs(5))
-            .await
-            .unwrap_err();
+        let e = ask(port).await.unwrap_err();
         assert!(e.starts_with("TLS: "), "{e}");
         // A bundle with nothing to trust.
         let dir = TestDir::new();
         std::fs::write(dir.path().join("empty.pem"), "").unwrap();
         let e = fetch::tls_client(&dir.path().join("empty.pem")).unwrap_err();
-        assert!(e.ends_with("no certificate to trust"), "{e}");
+        assert!(e.ends_with("no certificate"), "{e}");
     }
 
     /// A state with ap1 and the device listed, its presence sent to `port`
@@ -941,7 +969,8 @@ mod tests {
             head.contains("\r\nAuthorization: Bearer tok-1\r\n"),
             "{head}"
         );
-        assert!(head.contains("\r\nHost: 127.0.0.1\r\n"), "{head}");
+        let host = format!("\r\nHost: {addr}\r\n");
+        assert!(head.contains(&host), "{head}");
         let body: Value = serde_json::from_str(&reqs[1].body).unwrap();
         assert_eq!(
             (&body["device"], &body["state"]),

@@ -117,7 +117,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -126,6 +126,7 @@ use u6e_proto::msg::{
     Binding, GuardConfig, Limit, LimitTarget, Rate, SSID_MAX, VLAN_IDS, check_limits, check_ssid,
 };
 
+use crate::fetch::{self, Server};
 use crate::{configs, leases, macauth, mtls, presence, radius, rf, roaming, rollout, theme};
 
 /// The parsed, checked configuration.
@@ -553,13 +554,10 @@ impl Config {
         let leases = match file.leases {
             Some(l) => leases::Settings {
                 tls: tls(l.tls, "leases")?,
-                exporters: l.exporters,
+                exporters: servers(&l.exporters).map_err(ConfigError::BadExporter)?,
             },
             None => leases::Settings::default(),
         };
-        if let Some(bad) = leases.exporters.iter().find(|e| !is_host_port(e)) {
-            return Err(ConfigError::BadExporter(bad.clone()));
-        }
         let radius = file
             .radius
             .map(|r| {
@@ -620,7 +618,7 @@ fn monitoring_tls_settings(file: MonitoringTlsFile) -> Result<mtls::Settings, Co
         return Err(bad("metrics_clients: at most 16 are listed".into()));
     }
     for (i, c) in clients.iter().enumerate() {
-        let name = c.parse::<std::net::IpAddr>().is_err() && is_address(c) && !c.contains(':');
+        let name = c.parse::<IpAddr>().is_err() && fetch::is_name(c);
         if !name || clients[..i].contains(c) {
             return Err(bad(format!(
                 "metrics_clients: {c:?} is not a DNS name, or is listed twice"
@@ -642,7 +640,7 @@ fn monitoring_tls_settings(file: MonitoringTlsFile) -> Result<mtls::Settings, Co
 /// station's MAC and a name Home Assistant takes as it is, each once.
 fn presence_settings(file: PresenceFile) -> Result<presence::Settings, ConfigError> {
     let bad = |e: String| ConfigError::Presence(e);
-    let (host, port) = https_host_port(&file.url).map_err(bad)?;
+    let server = https_server(&file.url).map_err(bad)?;
     if !(60..=3600).contains(&file.leave_after_secs) {
         return Err(bad("leave_after_secs is not between 60 and 3600".into()));
     }
@@ -672,8 +670,7 @@ fn presence_settings(file: PresenceFile) -> Result<presence::Settings, ConfigErr
         devices.push((mac, d.name));
     }
     Ok(presence::Settings {
-        host,
-        port,
+        server,
         ca: file.ca,
         token: file.token,
         leave_after: std::time::Duration::from_secs(file.leave_after_secs),
@@ -681,23 +678,18 @@ fn presence_settings(file: PresenceFile) -> Result<presence::Settings, ConfigErr
     })
 }
 
-/// The host and port of an `https://host[:port]` with nothing after it.
-fn https_host_port(url: &str) -> Result<(String, u16), String> {
-    let bad = || format!("url: {url:?} is not https://host[:port]");
-    let hostport = url.strip_prefix("https://").ok_or_else(bad)?;
-    let (host, port) = if is_host_port(hostport) {
-        let (h, p) = hostport.rsplit_once(':').expect("host:port");
-        (h, p.parse().expect("a port"))
-    } else {
-        (hostport, 443)
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    let ok_host =
-        host.parse::<std::net::IpAddr>().is_ok() || (!host.contains(':') && is_address(host));
-    if !ok_host {
-        return Err(bad());
-    }
-    Ok((host.to_owned(), port))
+/// The server of an `https://host[:port]` with nothing after it.
+fn https_server(url: &str) -> Result<Server, String> {
+    url.strip_prefix("https://")
+        .and_then(|s| Server::parse(s, Some(443)))
+        .ok_or_else(|| format!("url: {url:?} is not https://host[:port]"))
+}
+
+/// The servers of a list of `host:port`; the first that is not one,
+/// otherwise.
+fn servers(list: &[String]) -> Result<Vec<Server>, String> {
+    let server = |s: &String| Server::parse(s, None).ok_or_else(|| s.clone());
+    list.iter().map(server).collect()
 }
 
 /// The MAC authentication mapping's section, checked: OpenBao's
@@ -706,7 +698,7 @@ fn https_host_port(url: &str) -> Result<(String, u16), String> {
 /// entry cap of 1 to 4096.
 fn mac_auth_settings(file: MacAuthFile) -> Result<macauth::Settings, ConfigError> {
     let bad = |e: String| ConfigError::MacAuth(e);
-    let (host, port) = https_host_port(&file.url).map_err(bad)?;
+    let server = https_server(&file.url).map_err(bad)?;
     let plain = |p: &str| {
         !p.is_empty()
             && p.split('/').all(|s| {
@@ -737,8 +729,7 @@ fn mac_auth_settings(file: MacAuthFile) -> Result<macauth::Settings, ConfigError
     vlans.sort_unstable();
     vlans.dedup();
     Ok(macauth::Settings {
-        host,
-        port,
+        server,
         ca: file.ca,
         token: file.token,
         mount: file.mount,
@@ -763,11 +754,10 @@ fn radius_settings(
     if loki.is_empty() || loki.len() > 8 {
         return Err(ConfigError::Radius("loki: 1 to 8 are listed".into()));
     }
-    for (i, a) in loki.iter().enumerate() {
-        if !is_host_port(a) || loki[..i].contains(a) {
-            let e = format!("loki: {a:?} is not host:port, or is listed twice");
-            return Err(ConfigError::Radius(e));
-        }
+    let bad = |e: String| ConfigError::Radius(format!("loki: {e}"));
+    let loki = servers(&loki).map_err(|a| bad(format!("{a:?} is not host:port")))?;
+    if let Some(twice) = (1..loki.len()).find(|&i| loki[..i].contains(&loki[i])) {
+        return Err(bad(format!("{} is listed twice", loki[twice])));
     }
     let s = &file.selector;
     if !(s.starts_with('{') && s.ends_with('}') && !s.chars().any(char::is_control)) {
@@ -836,19 +826,6 @@ fn guards(file: GuardsFile) -> Result<GuardConfig, ConfigError> {
     Ok(guards)
 }
 
-/// Whether `s` is `host:port`: a name or IPv4 address, or an IPv6 one in
-/// brackets, and a port.
-fn is_host_port(s: &str) -> bool {
-    let Some((host, port)) = s.rsplit_once(':') else {
-        return false;
-    };
-    let host = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        Some(v6) => v6.parse::<std::net::Ipv6Addr>().is_ok(),
-        None => !host.contains(':') && is_address(host),
-    };
-    host && port.parse::<u16>().is_ok_and(|p| p > 0)
-}
-
 /// Whether `s` is spelled as a browser sends `Origin`: an http(s) scheme and
 /// a host, with nothing after it but a port, so that comparing the header with
 /// it byte for byte is the whole check.
@@ -863,8 +840,7 @@ fn is_origin(s: &str) -> bool {
 /// Whether `s` may go into ssh's command line as the host it dials: an IP
 /// address or a DNS name, nothing an option could start with.
 fn is_address(s: &str) -> bool {
-    let ok = |c: char| c.is_ascii_alphanumeric() || ".:-".contains(c);
-    (1..=253).contains(&s.len()) && !s.starts_with('-') && s.chars().all(ok)
+    s.parse::<IpAddr>().is_ok() || fetch::is_name(s)
 }
 
 /// The 32 bytes of 64 lowercase hex digits: one spelling per key, so a key
@@ -1114,8 +1090,7 @@ mod tests {
         assert_eq!(
             p,
             presence::Settings {
-                host: "ha.example.org".into(),
-                port: 443,
+                server: Server::parse("ha.example.org:443", None).unwrap(),
                 ca: "/etc/ssl/certs/ca-certificates.crt".into(),
                 token: "/t".into(),
                 leave_after: Duration::from_secs(300),
@@ -1128,8 +1103,8 @@ mod tests {
         );
         let p = p.unwrap().presence.unwrap();
         assert_eq!(
-            (p.host.as_str(), p.port, p.leave_after.as_secs()),
-            ("2001:db8::8", 8123, 60)
+            (p.server.to_string(), p.leave_after.as_secs()),
+            ("[2001:db8::8]:8123".to_owned(), 60)
         );
         assert_eq!(p.ca, PathBuf::from("/c"));
         let refused =
@@ -1189,8 +1164,7 @@ mod tests {
         assert_eq!(
             m,
             macauth::Settings {
-                host: "bao.example.org".into(),
-                port: 443,
+                server: Server::parse("bao.example.org:443", None).unwrap(),
                 ca: "/etc/ssl/certs/ca-certificates.crt".into(),
                 token: "/t".into(),
                 mount: "secret".into(),
@@ -1250,7 +1224,7 @@ mod tests {
         assert_eq!(
             c.radius,
             Some(radius::Settings {
-                loki: vec!["logs.example.org:3100".into()],
+                loki: servers(&["logs.example.org:3100".into()]).unwrap(),
                 selector: r#"{job="radius-auth"}"#.into(),
                 tls: None,
             })
@@ -1260,7 +1234,13 @@ mod tests {
         let several = "[radius]\nloki = [\"logs1.example.org:3100\", \"[2001:db8::3]:3100\"]\n\
                        selector = '{job=\"x\"}'\n";
         let c = Config::parse(&format!("{ORIGIN}{several}")).unwrap();
-        let loki = c.radius.unwrap().loki;
+        let loki: Vec<String> = c
+            .radius
+            .unwrap()
+            .loki
+            .iter()
+            .map(Server::to_string)
+            .collect();
         assert_eq!(loki, ["logs1.example.org:3100", "[2001:db8::3]:3100"]);
         for list in ["[]", "[\"a:1\", \"a:1\"]", "[\"a:1\", \"b\"]"] {
             let text = format!("{ORIGIN}[radius]\nloki = {list}\nselector = '{{job=\"x\"}}'\n");

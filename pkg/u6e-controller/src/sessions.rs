@@ -1064,6 +1064,7 @@ pub async fn keep(state: Shared, path: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fetch::Server;
     use u6e_proto::msg::{Bss, ClientFlows, Guard, RateMode, Station, Violation};
     use u6e_proto::testing::TestDir;
 
@@ -1450,7 +1451,7 @@ mod tests {
     }
 
     fn leases_of(entries: &[([u8; 6], &str, u64)]) -> Leases {
-        let mut l = Leases::new(&["dhcp1:9100".into()]);
+        let mut l = Leases::new(&[Server::parse("dhcp1:9100", None).unwrap()]);
         let list = entries
             .iter()
             .map(|(mac, ip, expires)| crate::leases::Lease {
