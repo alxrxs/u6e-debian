@@ -51,7 +51,12 @@ impl ClientSocket {
 
     /// A new socket for the same purpose, in place of an unreachable one.
     pub fn rebind(&self) -> io::Result<Self> {
-        Self::bind(&self.dir, &self.what)
+        self.bind_beside(&self.what)
+    }
+
+    /// A socket for `what` in the same directory.
+    pub fn bind_beside(&self, what: &str) -> io::Result<Self> {
+        Self::bind(&self.dir, what)
     }
 }
 
@@ -84,8 +89,8 @@ fn sweep(dir: &Path) {
 }
 
 fn alive(pid: libc::pid_t) -> bool {
-    // Signal 0 checks for the process without signalling it; EPERM means it
-    // exists but is another user's.
+    // SAFETY: signal 0 checks for the process without signalling it; EPERM
+    // means it exists but is another user's.
     let found = unsafe { libc::kill(pid, 0) } == 0;
     found || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }

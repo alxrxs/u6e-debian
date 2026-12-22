@@ -19,7 +19,7 @@
 //! [`MESSAGES_MAX`] events are read for one measurement and at most
 //! `HEARD_MAX` BSSs kept, the rest counted.
 
-use std::io::{self, ErrorKind};
+use std::io;
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,8 +30,8 @@ use u6e_proto::msg::{
 };
 use u6e_proto::{mac, text};
 
-use crate::clientsock::ClientSocket;
 use crate::events::unprefixed;
+use crate::hostapd::Events;
 
 /// The measurements that may run on the AP at once.
 pub const RUNNING_MAX: usize = 4;
@@ -362,29 +362,19 @@ impl Collect {
         }
     }
 
-    /// Reads `sock`'s events into it until the answer is whole, `until`,
-    /// or `done` says so of it.
+    /// Takes in what `events` brings until the answer is whole, `until`, or
+    /// `done` says so of it.
     pub fn read(
         &mut self,
-        sock: &ClientSocket,
+        events: &mut Events,
         until: Instant,
         done: impl Fn(&Self) -> bool,
     ) -> io::Result<()> {
-        let mut buf = [0; 4096];
-        while !self.whole && !done(self) {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(());
-            }
-            sock.set_read_timeout(Some(left))?;
-            let n = match sock.recv(&mut buf) {
-                Ok(n) => n,
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    return Ok(());
-                }
-                Err(e) => return Err(e),
-            };
-            self.take(&String::from_utf8_lossy(&buf[..n]));
+        while !self.whole
+            && !done(self)
+            && let Some(msg) = events.next(until)?
+        {
+            self.take(&msg);
         }
         Ok(())
     }

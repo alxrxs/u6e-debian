@@ -45,8 +45,9 @@ use u6e_proto::mac;
 use u6e_proto::msg::{Band, ConfigApplied, Mechanism, RadioApplied, SignedConfig, Snapshot};
 
 use crate::helper::{self, Reply, Request};
+use crate::hostapd::Hostapd;
 use crate::link::ConfigApplier;
-use crate::neighbors::{Hostapd, Target};
+use crate::neighbors::Target;
 use crate::nl80211::{self, Nl80211};
 use crate::regdomain::{self, RadioState, Switch};
 use crate::steer;
@@ -111,7 +112,7 @@ impl NlPhy {
 fn switch(h: &mut Hostapd, band: Band, s: &Switch, wait: Duration) -> Result<String, String> {
     let iface = wificonf::iface(band);
     let status = h
-        .try_request(iface, "STATUS")
+        .request(iface, "STATUS")
         .map_err(|e| format!("{iface}: {e}"))?;
     let mut cmd = format!("CHAN_SWITCH {CS_COUNT} {}", s.freq_mhz);
     if s.width_mhz > 20 {
@@ -136,7 +137,8 @@ fn switch(h: &mut Hostapd, band: Band, s: &Switch, wait: Duration) -> Result<Str
     let want = format!("freq={}", s.freq_mhz);
     let end = Instant::now() + wait;
     loop {
-        if h.request(iface, "STATUS").lines().any(|l| l == want) {
+        let status = h.request(iface, "STATUS").unwrap_or_default();
+        if status.lines().any(|l| l == want) {
             return Ok(format!("{iface}: on {} MHz", s.freq_mhz));
         }
         if Instant::now() >= end {
@@ -149,14 +151,10 @@ fn switch(h: &mut Hostapd, band: Band, s: &Switch, wait: Duration) -> Result<Str
     }
 }
 
-/// hostapd's reply to `cmd` on `iface`, a success when it is "OK".
-fn ask(h: &mut Hostapd, iface: &str, cmd: &str) -> Result<String, String> {
-    match h.try_request(iface, cmd) {
-        Ok(r) if r.trim_end() == "OK" => Ok(format!("{iface}: OK")),
-        Ok(r) => Err(format!("{iface}: {cmd}: {}", r.trim_end())),
-        Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(format!("{iface}: no answer")),
-        Err(e) => Err(format!("{iface}: {e}")),
-    }
+/// Has hostapd do `cmd` on `iface`; the error names both.
+fn ask(h: &mut Hostapd, iface: &str, cmd: &str) -> Result<(), String> {
+    h.command(iface, cmd)
+        .map_err(|e| format!("{iface}: {cmd}: {e}"))
 }
 
 /// The controller's radio commands, as a radio runs: a channel switch,
@@ -515,7 +513,7 @@ impl Apply {
                     ask(&mut self.hostapd, &s.iface, &cmd)
                 }
                 Undo::Switch(band, back) => {
-                    switch(&mut self.hostapd, band, &back, self.switch_wait)
+                    switch(&mut self.hostapd, band, &back, self.switch_wait).map(drop)
                 }
             };
             failed.extend(r.err());
@@ -549,7 +547,10 @@ impl Apply {
             };
             let band = Band::of_class(own.nr.op_class);
             let sta_cmd = format!("STA {}", mac::format(sta.mac));
-            let answer = self.hostapd.request(&bss.ifname, &sta_cmd);
+            let answer = self
+                .hostapd
+                .request(&bss.ifname, &sta_cmd)
+                .unwrap_or_default();
             let Some(client) = steer::Client::read(&answer, sta.mac) else {
                 continue;
             };
@@ -649,7 +650,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::fs;
-    use std::os::unix::net::{UnixDatagram, UnixListener};
+    use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::sync::mpsc;
 
@@ -658,6 +659,7 @@ mod tests {
 
     use crate::helper::Server;
     use crate::helper::tests::{iw, logs, signed, signer, signer_public, stranger, with5};
+    use crate::hostapd::tests::fake;
     use crate::neighbors::Element;
     use crate::regdomain::tests::{radio5, radio6};
     use crate::regdomain::{BandCaps, Channel};
@@ -756,7 +758,7 @@ mod tests {
             let t = TestDir::new();
             let ctrl = t.path().join("hostapd");
             let (conf, state) = (t.path().join("wifi"), t.path().join("state"));
-            for d in [&ctrl, &conf, &state] {
+            for d in [&conf, &state] {
                 fs::create_dir_all(d).unwrap();
             }
             wificonf::stage(&conf, &fixture())
@@ -770,20 +772,10 @@ mod tests {
             hostapds.lock().unwrap().freq = [("wlan24", 2472), ("wlan5", 5745), ("wlan6", 6215)]
                 .map(|(i, f)| (i.to_owned(), f))
                 .into();
-            for iface in BSSS {
-                let server = UnixDatagram::bind(ctrl.join(iface)).unwrap();
-                let hostapds = Arc::clone(&hostapds);
-                thread::spawn(move || {
-                    let mut buf = [0; 4096];
-                    while let Ok((n, from)) = server.recv_from(&mut buf) {
-                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                        let r = hostapds.lock().unwrap().answer(iface, &req);
-                        if let Some(p) = from.as_pathname() {
-                            let _ = server.send_to(r.as_bytes(), p);
-                        }
-                    }
-                });
-            }
+            let answers = Arc::clone(&hostapds);
+            fake(&ctrl, &BSSS, move |iface, req| {
+                Some(answers.lock().unwrap().answer(iface, req))
+            });
             let helper_log = t.path().join("helper.log");
             let server = Server {
                 dir: conf.clone(),

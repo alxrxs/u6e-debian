@@ -37,7 +37,7 @@ use u6e_proto::config::{self, config_sha256};
 use u6e_proto::frame::{read_frame, write_frame, write_secret_frame};
 use u6e_proto::msg::{Band, RadioConfig, SignedConfig};
 
-use crate::neighbors::{self, Hostapd};
+use crate::hostapd::{self, Hostapd};
 use crate::wificonf::{self, Class};
 
 /// The helper's socket.
@@ -148,7 +148,7 @@ impl Server {
         Server {
             dir: wificonf::DIR.into(),
             state: wificonf::STATE.into(),
-            hostapd: neighbors::HOSTAPD.into(),
+            hostapd: hostapd::DIR.into(),
             render: vec!["/usr/local/sbin/u6e-wifi".into(), "render".into()],
             restart: ["systemctl", "restart", "u6e-wifi.service"]
                 .map(String::from)
@@ -352,9 +352,9 @@ impl Server {
         loop {
             let mut checking = false;
             down.retain(|i| {
-                let status = h.request(i, "STATUS");
+                let status = h.request(i, "STATUS").unwrap_or_default();
                 checking |= status.lines().any(|l| l == "state=DFS");
-                !neighbors::enabled(&status)
+                !hostapd::enabled(&status)
             });
             if down.is_empty() {
                 return Ok(());
@@ -419,12 +419,13 @@ pub mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::{UnixDatagram, UnixListener};
+    use std::os::unix::net::UnixListener;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 
+    use crate::hostapd::tests::fake;
     use crate::wificonf::tests::{WLAN5, edit, fixture};
     use u6e_proto::testing::TestDir;
 
@@ -458,28 +459,23 @@ pub mod tests {
     /// installed configuration holds `dtim_period=7`; one on channel 100
     /// checks for radar until `cac-done` is in `ctrl`.
     fn hostapds(ctrl: &Path, dir: &Path) {
-        fs::create_dir_all(ctrl).unwrap();
-        for band in wificonf::BANDS {
-            let server = UnixDatagram::bind(ctrl.join(wificonf::iface(band))).unwrap();
-            let conf = wificonf::path(dir, band);
-            let cac_done = ctrl.join("cac-done");
-            thread::spawn(move || {
-                let mut buf = [0; 256];
-                while let Ok((_, from)) = server.recv_from(&mut buf) {
-                    let text = fs::read_to_string(&conf).unwrap_or_default();
-                    let state = if text.contains("dtim_period=7") {
-                        "DISABLED"
-                    } else if text.contains("channel=100") && !cac_done.exists() {
-                        "DFS"
-                    } else {
-                        "ENABLED"
-                    };
-                    if let Some(p) = from.as_pathname() {
-                        let _ = server.send_to(format!("state={state}\n").as_bytes(), p);
-                    }
-                }
-            });
-        }
+        let (dir, cac_done) = (dir.to_owned(), ctrl.join("cac-done"));
+        fake(
+            ctrl,
+            &wificonf::BANDS.map(wificonf::iface),
+            move |iface, _| {
+                let text =
+                    fs::read_to_string(dir.join(format!("{iface}.conf"))).unwrap_or_default();
+                let state = if text.contains("dtim_period=7") {
+                    "DISABLED"
+                } else if text.contains("channel=100") && !cac_done.exists() {
+                    "DFS"
+                } else {
+                    "ENABLED"
+                };
+                Some(format!("state={state}\n"))
+            },
+        );
     }
 
     /// A shell command that appends `what` and its arguments to `log`.

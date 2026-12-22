@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -27,8 +27,8 @@ use u6e_proto::netdev::bridge_vlan;
 use u6e_proto::{capture, mac};
 
 use crate::ecm;
+use crate::hostapd::{self, Hostapd, bss_order};
 use crate::kmsg::{self, Kmsg};
-use crate::neighbors::{self, Hostapd};
 use crate::nl80211::{self, Iface, Nl80211, Survey, Watch};
 use crate::rates::RateHold;
 use crate::{regdomain, stainfo, wificonf};
@@ -55,7 +55,7 @@ impl Default for Paths {
     fn default() -> Self {
         Paths {
             root: "/".into(),
-            hostapd: crate::neighbors::HOSTAPD.into(),
+            hostapd: hostapd::DIR.into(),
             kmsg: "/dev/kmsg".into(),
             run: crate::clientsock::run_dir(),
             wifi: wificonf::STATE.into(),
@@ -96,21 +96,6 @@ impl Paths {
 const NSS_LOAD: &str = "sys/kernel/debug/qca-nss-drv/stats/cpu_load_ubi";
 /// The name of the NSS load file the service manager passes.
 pub const NSS_LOAD_NAME: &str = "nss-load";
-
-/// The BSSs, by interface name: the AP interfaces, one per hostapd control
-/// socket, sorted. `Snapshot::bsss` and the BSS index of every event follow
-/// this order, so the two need no shared state.
-pub fn bss_order(hostapd: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(hostapd)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_socket()))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
-}
 
 /// A source that may not be there yet, or may break: opened again at every
 /// snapshot until it opens, dropped when it fails so the next snapshot opens
@@ -362,7 +347,7 @@ impl Collector {
             |bss| {
                 let answer = hostapd.as_mut().map_or_else(
                     || Err(io::ErrorKind::NotFound.into()),
-                    |h| h.try_request(bss, "STATUS"),
+                    |h| h.request(bss, "STATUS"),
                 );
                 let up = radio_up(answer, self.up.get(bss).copied());
                 self.up.insert(bss.to_owned(), up);
@@ -378,7 +363,7 @@ impl Collector {
         let ask = |bss, mac| {
             let h = hostapd.as_mut().ok_or(io::ErrorKind::NotFound)?;
             let ifname = order.get(usize::from(bss)).ok_or(io::ErrorKind::NotFound)?;
-            h.try_request(ifname, &format!("STA {}", mac::format(mac)))
+            h.request(ifname, &format!("STA {}", mac::format(mac)))
         };
         let (auth, caps) =
             authentications(&mut self.auth, &stations, &mut self.ask_from, channel, ask);
@@ -542,7 +527,7 @@ fn vlans(known: &HashMap<[u8; 6], Known>, stations: &mut [Station]) {
 /// flapping it down for a tick.
 fn radio_up(status: io::Result<String>, last: Option<bool>) -> bool {
     match status {
-        Ok(s) => neighbors::enabled(&s),
+        Ok(s) => hostapd::enabled(&s),
         Err(e) if e.kind() == io::ErrorKind::TimedOut => last.unwrap_or(false),
         Err(_) => false,
     }
@@ -795,6 +780,8 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixDatagram;
+
+    use crate::hostapd::tests::fake;
     use u6e_proto::msg::{Band, RateMode};
     use u6e_proto::testing::TestDir;
 
@@ -845,18 +832,6 @@ mod tests {
             let band = i.name["wlan".len()..].split(['-', '.']).next().unwrap();
             symlink(format!("../../ieee80211/radio{band}"), dir.join("phy80211")).unwrap();
         }
-    }
-
-    #[test]
-    fn bss_order_is_the_sorted_hostapd_sockets() {
-        let t = TestDir::new();
-        let _socks: Vec<_> = ["wlan5-1", "wlan24", "wlan5"]
-            .iter()
-            .map(|n| UnixDatagram::bind(t.path().join(n)).unwrap())
-            .collect();
-        fs::write(t.path().join("not-a-socket"), "").unwrap();
-        assert_eq!(bss_order(t.path()), ["wlan24", "wlan5", "wlan5-1"]);
-        assert!(bss_order(&t.path().join("absent")).is_empty());
     }
 
     #[test]
@@ -1346,22 +1321,6 @@ mod tests {
         assert_eq!(with_gone(&mut seen, live(&["phy1"]))[1], radio("phy1"));
     }
 
-    /// hostapds that answer STATUS at each of `names` in `dir`, enabled.
-    fn answering_hostapds(dir: &Path, names: &[&str]) {
-        fs::create_dir_all(dir).unwrap();
-        for name in names {
-            let server = UnixDatagram::bind(dir.join(name)).unwrap();
-            std::thread::spawn(move || {
-                let mut buf = [0; 64];
-                while let Ok((_, from)) = server.recv_from(&mut buf) {
-                    if let Some(p) = from.as_pathname() {
-                        let _ = server.send_to(b"state=ENABLED\n", p);
-                    }
-                }
-            });
-        }
-    }
-
     /// The fixture's interfaces, stored as if nl80211 had just listed them
     /// for the hostapd sockets in `paths`. The test has no nl80211 of its
     /// own: the interfaces outlast hostapd, so the list stays whole while
@@ -1388,7 +1347,9 @@ mod tests {
             run,
             wifi: t.path().join("wifi"),
         };
-        answering_hostapds(&paths.hostapd, &ORDER);
+        fake(&paths.hostapd, &ORDER, |_, _| {
+            Some("state=ENABLED\n".into())
+        });
         link_radios(&paths.sys());
         let mut c = Collector::with_paths(paths.clone());
         store_ifaces(&mut c, &paths);

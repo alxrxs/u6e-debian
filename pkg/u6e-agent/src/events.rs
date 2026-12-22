@@ -20,6 +20,7 @@ use u6e_proto::msg::{Event, EventKind};
 
 use crate::clientsock::ClientSocket;
 use crate::collect::{self, Paths};
+use crate::hostapd;
 use crate::kmsg::{self, Kmsg};
 
 /// How often the set of hostapd sockets and the kernel log are looked at when
@@ -101,10 +102,10 @@ fn run(tx: &SyncSender<Event>, paths: &Paths) {
     let mut attached: BTreeMap<String, Attached> = BTreeMap::new();
     let mut retry: BTreeMap<String, Retry> = BTreeMap::new();
     let mut radios = HashMap::new();
-    let mut buf = vec![0; 4096];
+    let mut buf = vec![0; hostapd::EVENT_MAX];
     let mut last_probe = Instant::now();
     loop {
-        let order = collect::bss_order(&paths.hostapd);
+        let order = hostapd::bss_order(&paths.hostapd);
         let now = Instant::now();
         let probe = now.duration_since(last_probe) >= PROBE_EVERY;
         if probe {

@@ -39,7 +39,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use std::{fs, mem, thread};
 
@@ -299,14 +299,14 @@ impl Ring {
         thread::Builder::new()
             .name("link-events".into())
             .spawn(move || {
-                let rx = events.lock().unwrap_or_else(PoisonError::into_inner).take();
+                let rx = crate::lock(&events).take();
                 rx.into_iter().flatten().for_each(|ev| r.push(ev));
             })?;
         Ok(ring)
     }
 
     fn lock(&self) -> MutexGuard<'_, VecDeque<Event>> {
-        self.events.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::lock(&self.events)
     }
 
     fn push(&self, ev: Event) {

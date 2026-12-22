@@ -20,9 +20,8 @@
 //! checks it against the radio and the regulatory domain.
 
 use std::collections::BTreeSet;
-use std::io::{self, ErrorKind};
-use std::os::unix::net::UnixDatagram;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::Path;
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -32,12 +31,12 @@ use u6e_proto::mac;
 use u6e_proto::msg::{Band, Command, CommandKind, CommandResult, Event, Measure, Snapshot};
 
 use crate::apply::Radios;
-use crate::clientsock::ClientSocket;
+use crate::hostapd::{Events, Hostapd};
 use crate::measure::{self, Claim, Collect, Running};
-use crate::neighbors::{ANSWER_WAIT, Hostapd, Target};
+use crate::neighbors::Target;
 use crate::regdomain;
 use crate::stainfo::Answer;
-use crate::{collect, events, steer};
+use crate::{events, steer};
 
 /// How long a steer waits for the client's BSS Transition Management
 /// Response; the controller waits 5 s for the whole command.
@@ -53,10 +52,6 @@ pub type Blocks = Mutex<BTreeSet<[u8; 6]>>;
 
 pub struct Commands {
     hostapd: Hostapd,
-    /// Where the client sockets are bound.
-    run: PathBuf,
-    /// hostapd's control socket directory: one socket per BSS.
-    dir: PathBuf,
     targets: Arc<Mutex<Vec<Target>>>,
     blocks: Arc<Blocks>,
     radios: Radios,
@@ -82,8 +77,6 @@ impl Commands {
     ) -> io::Result<Self> {
         Ok(Commands {
             hostapd: Hostapd::bind(run, "command", dir)?,
-            run: run.to_owned(),
-            dir: dir.to_owned(),
             targets,
             blocks,
             radios,
@@ -196,24 +189,21 @@ impl Commands {
     /// same.
     fn steer(&mut self, iface: &str, mac: [u8; 6], request: &str, force: bool) -> Outcome {
         // Attached before the request, so its answer cannot come first.
-        let events = self.attach(iface, "btm");
+        let events = self.hostapd.attach(iface, "btm");
         let sent = self.ask(iface, request)?;
-        let Some(events) = events else {
-            return Ok(format!("{sent}, the client's answer not watched"));
-        };
-        let answer = btm_answer(&events, mac, BTM_WAIT);
-        let _ = events.send(b"DETACH");
+        let answer = events.and_then(|mut e| btm_answer(&mut e, mac, Instant::now() + BTM_WAIT));
         match answer {
-            Some(0) => Ok(format!("{iface}: accepted")),
-            Some(code) if force => Ok(format!(
+            Ok(Some(0)) => Ok(format!("{iface}: accepted")),
+            Ok(Some(code)) if force => Ok(format!(
                 "{iface}: {}; disassociated in ~10 s",
                 declined(code)
             )),
-            Some(code) => Err(format!("{iface}: {}", declined(code))),
-            None => Ok(format!(
+            Ok(Some(code)) => Err(format!("{iface}: {}", declined(code))),
+            Ok(None) => Ok(format!(
                 "{sent}, no answer from the client in {} s",
                 BTM_WAIT.as_secs()
             )),
+            Err(e) => Ok(format!("{sent}, the client's answer not watched: {e}")),
         }
     }
 
@@ -223,35 +213,30 @@ impl Commands {
         let claim = Claim::take(&self.running, mac, iface, m)?;
         let what = m.name();
         // Attached before the request, so its answer cannot come first.
-        let sock = self
+        let mut events = self
+            .hostapd
             .attach(iface, "rrm")
-            .ok_or_else(|| format!("{iface}: its events cannot be watched"))?;
-        let reply = self.request(iface, &measure::request(mac, m, band));
-        let token = match reply.as_deref().map(str::trim_end) {
-            Ok(r) => r.parse::<u8>().map_err(|_| {
-                format!(
-                    "{iface}: not sent ({r}): the client does not advertise {what} reports, or is not \
-                     authorized"
-                )
-            }),
-            Err(e) => Err(e.clone()),
-        };
-        let token = match token {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = sock.send(b"DETACH");
-                return Err(e);
-            }
-        };
+            .map_err(|e| format!("{iface}: its events cannot be watched: {e}"))?;
+        let reply = self.request(iface, &measure::request(mac, m, band))?;
+        let reply = reply.trim_end();
+        let token: u8 = reply.parse().map_err(|_| {
+            format!(
+                "{iface}: not sent ({reply}): the client does not advertise {what} reports, or is \
+                 not authorized"
+            )
+        })?;
         let sent = Instant::now();
         let mut answer = Collect::new(mac, token, m);
         let mut acked = "";
         if matches!(m, Measure::Beacon(_)) {
-            let _ = answer.read(&sock, sent + measure::ACK_WAIT, |c| c.acked.is_some());
+            answer
+                .read(&mut events, sent + measure::ACK_WAIT, |c| c.acked.is_some())
+                .map_err(|e| {
+                    format!("{iface}: {what} request {token} sent, its answer not watched: {e}")
+                })?;
             acked = match answer.acked {
                 Some(true) => ", acknowledged",
                 Some(false) => {
-                    let _ = sock.send(b"DETACH");
                     return Err(format!(
                         "{iface}: {what} request {token} sent, not acknowledged"
                     ));
@@ -259,34 +244,21 @@ impl Commands {
                 None => ", its acknowledgement not seen",
             };
         }
-        let order = collect::bss_order(&self.dir);
+        let order = self.hostapd.bsss();
         let bss = order.iter().position(|b| b == iface).unwrap_or(0) as u16;
-        let events = self.events.clone();
+        let reports = self.events.clone();
         let until = sent + measure::wait(m);
         thread::Builder::new()
             .name("measure".into())
             .spawn(move || {
-                let _claim = claim;
-                let _ = answer.read(&sock, until, |_| false);
-                let _ = sock.send(b"DETACH");
-                measure::report(&events, id, mac, bss, answer.report());
+                if let Err(e) = answer.read(&mut events, until, |_| false) {
+                    eprintln!("u6e-agent: measurement {id}: its answer cut short: {e}");
+                }
+                drop((events, claim));
+                measure::report(&reports, id, mac, bss, answer.report());
             })
             .map_err(|e| format!("{iface}: {what} request {token} sent, its report lost: {e}"))?;
         Ok(format!("{iface}: {what} request {token} sent{acked}"))
-    }
-
-    /// A socket attached to `iface`'s events, bound as `what`; `None` when
-    /// hostapd does not confirm in time.
-    fn attach(&self, iface: &str, what: &str) -> Option<ClientSocket> {
-        let sock = ClientSocket::bind(&self.run, what).ok()?;
-        sock.connect(self.dir.join(iface)).ok()?;
-        // A hostapd that stops reading would block a send for good.
-        sock.set_write_timeout(Some(ANSWER_WAIT)).ok()?;
-        sock.set_read_timeout(Some(ANSWER_WAIT)).ok()?;
-        sock.send(b"ATTACH").ok()?;
-        let mut buf = [0; 64];
-        let n = sock.recv(&mut buf).ok()?;
-        buf[..n].starts_with(b"OK").then_some(sock)
     }
 
     /// Makes the blocks exactly `macs`. Each BSS's deny ACL gets those it
@@ -309,7 +281,9 @@ impl Commands {
         let blocks = Arc::clone(&self.blocks);
         let mut held = crate::lock(&blocks);
         held.clone_from(&want);
-        let acl = collect::bss_order(&self.dir)
+        let acl = self
+            .hostapd
+            .bsss()
             .iter()
             .map(|iface| self.sync_bss(iface, &want))
             .reduce(both)
@@ -334,7 +308,7 @@ impl Commands {
         let cmd = format!("STA {}", mac::format(mac));
         let mut newest: Option<(u32, (String, String))> = None;
         let mut silent = Vec::new();
-        for iface in collect::bss_order(&self.dir) {
+        for iface in self.hostapd.bsss() {
             match self.request(&iface, &cmd) {
                 Ok(reply) => {
                     let Some(age) = associated_for(&reply, mac) else {
@@ -384,29 +358,26 @@ impl Commands {
 
     /// `cmd` on every BSS, each one tried whatever the others answered.
     fn on_every_bss(&mut self, cmd: &str) -> Outcome {
-        collect::bss_order(&self.dir)
+        self.hostapd
+            .bsss()
             .iter()
             .map(|iface| self.ask(iface, cmd))
             .reduce(both)
             .unwrap_or_else(|| Err("no BSS".into()))
     }
 
-    /// hostapd's reply to `cmd` on `iface`, a success when it is "OK".
+    /// Has hostapd do `cmd` on `iface`.
     fn ask(&mut self, iface: &str, cmd: &str) -> Outcome {
-        match self.request(iface, cmd)? {
-            r if r.trim_end() == "OK" => Ok(format!("{iface}: OK")),
-            r => Err(format!("{iface}: {}", r.trim_end())),
+        match self.hostapd.command(iface, cmd) {
+            Ok(()) => Ok(format!("{iface}: OK")),
+            Err(e) => Err(format!("{iface}: {e}")),
         }
     }
 
-    /// hostapd's reply to `cmd` on `iface`, whatever it says.
+    /// hostapd's answer to `cmd` on `iface`, whatever it says.
     fn request(&mut self, iface: &str, cmd: &str) -> Outcome {
-        self.hostapd
-            .try_request(iface, cmd)
-            .map_err(|e| match e.kind() {
-                ErrorKind::TimedOut => format!("{iface}: no answer"),
-                _ => format!("{iface}: {e}"),
-            })
+        let answer = self.hostapd.request(iface, cmd);
+        answer.map_err(|e| format!("{iface}: {e}"))
     }
 }
 
@@ -420,17 +391,17 @@ fn deny_list(reply: &str) -> BTreeSet<[u8; 6]> {
 
 /// Puts each held block back on a BSS whose deny ACL lacks it, as after a
 /// Wi-Fi restart; asks hostapd nothing while none is held.
-pub fn reassert(h: &mut Hostapd, blocks: &Blocks, dir: &Path) {
+pub fn reassert(h: &mut Hostapd, blocks: &Blocks) {
     let held = crate::lock(blocks);
     if held.is_empty() {
         return;
     }
-    for iface in collect::bss_order(dir) {
-        let Ok(list) = h.try_request(&iface, "DENY_ACL SHOW") else {
+    for iface in h.bsss() {
+        let Ok(list) = h.request(&iface, "DENY_ACL SHOW") else {
             continue;
         };
         for m in held.difference(&deny_list(&list)) {
-            h.request(&iface, &format!("DENY_ACL ADD_MAC {}", mac::format(*m)));
+            let _ = h.request(&iface, &format!("DENY_ACL ADD_MAC {}", mac::format(*m)));
         }
     }
 }
@@ -459,21 +430,14 @@ fn associated_for(reply: &str, mac: [u8; 6]) -> Option<u32> {
 }
 
 /// The status of `mac`'s BSS Transition Management Response, from the
-/// events `sock` gets within `wait`.
-fn btm_answer(sock: &UnixDatagram, mac: [u8; 6], wait: Duration) -> Option<u8> {
-    let end = Instant::now() + wait;
-    let mut buf = [0; 4096];
-    loop {
-        let left = end.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return None;
-        }
-        sock.set_read_timeout(Some(left)).ok()?;
-        let n = sock.recv(&mut buf).ok()?;
-        if let Some(code) = btm_status(&String::from_utf8_lossy(&buf[..n]), mac) {
-            return Some(code);
+/// `events` that come by `until`.
+fn btm_answer(events: &mut Events, mac: [u8; 6], until: Instant) -> io::Result<Option<u8>> {
+    while let Some(msg) = events.next(until)? {
+        if let Some(code) = btm_status(&msg, mac) {
+            return Ok(Some(code));
         }
     }
+    Ok(None)
 }
 
 /// The status code of hostapd's `BSS-TM-RESP <mac> status_code=<n> ...`
@@ -512,8 +476,6 @@ fn both(a: Outcome, b: Outcome) -> Outcome {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::fs;
-    use std::os::unix::net::UnixDatagram;
     use std::sync::mpsc::{Receiver, sync_channel};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -522,6 +484,7 @@ pub mod tests {
         BeaconMode, Bss, EventKind, LinkReport, MeasureReport, Measurement, Radio, Station,
     };
 
+    use crate::hostapd::tests::fake_with_events;
     use crate::neighbors::Element;
     use u6e_proto::testing::TestDir;
 
@@ -610,43 +573,21 @@ pub mod tests {
         fn with_events(reply: Reply, events: Events) -> Self {
             let t = TestDir::new();
             let dir = t.path().join("hostapd");
-            fs::create_dir_all(&dir).unwrap();
             let log = Arc::new(Mutex::new(Vec::new()));
             // `STA` on wlan5-1, as the snapshot has it.
             let on = Arc::new(Mutex::new(vec![("wlan5-1", STA, ASSOC, 60)]));
             let said = Arc::new(Mutex::new(PHONE));
-            for iface in BSSS {
-                let server = UnixDatagram::bind(dir.join(iface)).unwrap();
-                let (log, on, said) = (Arc::clone(&log), Arc::clone(&on), Arc::clone(&said));
-                thread::spawn(move || {
-                    let mut buf = [0; 4096];
-                    let mut attached = Vec::new();
-                    while let Ok((n, from)) = server.recv_from(&mut buf) {
-                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                        log.lock().unwrap().push(format!("{iface} {req}"));
-                        let r = reply(iface, &req).map(|r| match req.starts_with("STA ") {
-                            true => {
-                                sta_reply(&on.lock().unwrap(), &said.lock().unwrap(), iface, &req)
-                            }
-                            false => r,
-                        });
-                        let (Some(r), Some(from)) = (r, from.as_pathname()) else {
-                            continue;
-                        };
-                        match req.as_str() {
-                            "ATTACH" => attached.push(from.to_owned()),
-                            "DETACH" => attached.retain(|p| p != from),
-                            _ => {}
-                        }
-                        let _ = server.send_to(r.as_bytes(), from);
-                        for ev in events(&req) {
-                            for p in &attached {
-                                let _ = server.send_to(ev.as_bytes(), p);
-                            }
-                        }
-                    }
-                });
-            }
+            let (l, o, s) = (Arc::clone(&log), Arc::clone(&on), Arc::clone(&said));
+            let answer = move |iface: &str, req: &str| {
+                l.lock().unwrap().push(format!("{iface} {req}"));
+                let answer = reply(iface, req)?;
+                Some(if req.starts_with("STA ") {
+                    sta_reply(&o.lock().unwrap(), &s.lock().unwrap(), iface, req)
+                } else {
+                    answer
+                })
+            };
+            fake_with_events(&dir, &BSSS, answer, events);
             let targets = Arc::new(Mutex::new(vec![
                 target(SSID, NR),
                 // The station's own BSS, its 2.4 GHz one, and a BSS of
@@ -1248,7 +1189,7 @@ pub mod tests {
         });
         assert_eq!(
             (res.ok, res.detail.as_str()),
-            (true, "wlan5-1: OK, the client's answer not watched")
+            (true, "wlan5-1: OK, the client's answer not watched: FAIL")
         );
     }
 
@@ -1489,11 +1430,11 @@ pub mod tests {
         let r = Rig::new(acl);
         let dir = r.t.path().join("hostapd");
         let mut h = Hostapd::bind(&r.t.path().join("run"), "ctrl", &dir).unwrap();
-        reassert(&mut h, &r.blocks, &dir);
+        reassert(&mut h, &r.blocks);
         assert!(r.requests().is_empty());
 
         r.blocks.lock().unwrap().insert(STA);
-        reassert(&mut h, &r.blocks, &dir);
+        reassert(&mut h, &r.blocks);
         let mut want: Vec<String> = BSSS.iter().map(|b| format!("{b} DENY_ACL SHOW")).collect();
         want.insert(2, "wlan5 DENY_ACL ADD_MAC 02:00:00:00:00:01".into());
         assert_eq!(r.requests(), want);

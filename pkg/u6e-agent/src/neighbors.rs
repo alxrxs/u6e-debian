@@ -5,27 +5,20 @@
 //! stops answering drops out within a round. The BSSs of a round, this AP's
 //! serving ones and the other APs', are the targets a client may be steered to.
 
-pub const ROUND_SECS: u64 = 10;
-
 use std::collections::{HashMap, HashSet};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::FileTypeExt;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
-use std::{fs, thread};
 
-use u6e_proto::local::readable;
 use u6e_proto::mac;
 
-use crate::clientsock::{self, ClientSocket};
+use crate::hostapd::{Hostapd, enabled};
 
-pub const HOSTAPD: &str = "/run/hostapd";
-const ROUND: Duration = Duration::from_secs(ROUND_SECS);
+/// How often a round runs: how soon an AP that stops answering drops out.
+pub const ROUND: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(3);
-/// How long hostapd has to answer a control request.
-pub const ANSWER_WAIT: Duration = Duration::from_secs(1);
 
 /// A neighbor report entry: BSSID, and SSID and element in hex.
 struct Entry {
@@ -113,67 +106,6 @@ fn target(e: &Entry) -> Option<Target> {
     })
 }
 
-/// A client of hostapd's control interfaces, bound at its own socket path.
-pub struct Hostapd {
-    sock: ClientSocket,
-    dir: PathBuf,
-    buf: Vec<u8>,
-}
-
-impl Hostapd {
-    pub fn open() -> io::Result<Self> {
-        Self::bind(&clientsock::run_dir(), "ctrl", Path::new(HOSTAPD))
-    }
-
-    /// A client named after `what` in `run`, talking to the sockets in `dir`.
-    pub fn bind(run: &Path, what: &str, dir: &Path) -> io::Result<Self> {
-        Ok(Hostapd {
-            sock: Self::ready(ClientSocket::bind(run, what)?)?,
-            dir: dir.to_owned(),
-            buf: vec![0; 65536],
-        })
-    }
-
-    /// Never blocking: a hung hostapd stops reading, and once its queue is
-    /// full a blocking send would wait for as long as it hangs.
-    fn ready(sock: ClientSocket) -> io::Result<ClientSocket> {
-        sock.set_nonblocking(true)?;
-        Ok(sock)
-    }
-
-    /// One control interface request. `TimedOut` is a hostapd that does not
-    /// answer (busy or hung); any other error, one that is not there. A
-    /// reply left over from a request that timed out is discarded first.
-    pub fn try_request(&mut self, iface: &str, cmd: &str) -> io::Result<String> {
-        if !self.sock.reachable() {
-            self.sock = self.sock.rebind().and_then(Self::ready)?;
-        }
-        while self.sock.recv(&mut self.buf).is_ok() {}
-        let silent = |e: io::Error| match e.kind() {
-            ErrorKind::WouldBlock => ErrorKind::TimedOut.into(),
-            _ => e,
-        };
-        self.sock
-            .send_to(cmd.as_bytes(), self.dir.join(iface))
-            .map_err(silent)?;
-        if !readable(&*self.sock, ANSWER_WAIT) {
-            return Err(ErrorKind::TimedOut.into());
-        }
-        let n = self.sock.recv(&mut self.buf).map_err(silent)?;
-        Ok(String::from_utf8_lossy(&self.buf[..n]).into_owned())
-    }
-
-    /// [`Self::try_request`], "" when there is no answer.
-    pub fn request(&mut self, iface: &str, cmd: &str) -> String {
-        self.try_request(iface, cmd).unwrap_or_default()
-    }
-}
-
-/// Whether a radio's STATUS says it is serving.
-pub fn enabled(status: &str) -> bool {
-    status.lines().any(|l| l == "state=ENABLED")
-}
-
 fn fetch(peer: &SocketAddr) -> Vec<Entry> {
     let Ok(s) = TcpStream::connect_timeout(peer, TIMEOUT) else {
         return Vec::new();
@@ -192,18 +124,11 @@ pub fn round(
     targets: &Mutex<Vec<Target>>,
     peers: &[SocketAddr],
 ) -> Vec<(String, u32)> {
-    let ifaces: Vec<String> = fs::read_dir(HOSTAPD)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_socket()))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
     let (mut lists, mut mine, mut up) = (Vec::new(), HashSet::new(), String::new());
     let (mut stations, mut found) = (Vec::new(), Vec::new());
-    for iface in ifaces {
-        let list = h.request(&iface, "SHOW_NEIGHBOR");
-        let status = h.request(&iface, "STATUS");
+    for iface in h.bsss() {
+        let list = h.request(&iface, "SHOW_NEIGHBOR").unwrap_or_default();
+        let status = h.request(&iface, "STATUS").unwrap_or_default();
         let serving = enabled(&status);
         stations.push((iface.clone(), num_sta(&status, &iface)));
         let mut ssid = None;
@@ -217,15 +142,15 @@ pub fn round(
         }
         lists.push((iface, list, ssid));
     }
-    *own.lock().unwrap() = up;
+    *crate::lock(own) = up;
 
     let theirs: Vec<Entry> = peers.iter().flat_map(fetch).collect();
     found.extend(theirs.iter().filter_map(target));
-    *targets.lock().unwrap() = found;
+    *crate::lock(targets) = found;
     for (iface, list, ssid) in lists {
         if let Some(ssid) = ssid {
             for cmd in changes(&list, &ssid, &mine, &theirs) {
-                h.request(&iface, &cmd);
+                let _ = h.request(&iface, &cmd);
             }
         }
     }
@@ -279,7 +204,7 @@ pub fn serve(addr: SocketAddr, own: Arc<Mutex<String>>) {
         }
     };
     for conn in listener.incoming().flatten() {
-        let data = own.lock().unwrap().clone();
+        let data = crate::lock(&own).clone();
         let _ = conn.set_write_timeout(Some(TIMEOUT));
         let _ = (&conn).write_all(data.as_bytes());
     }
@@ -288,7 +213,6 @@ pub fn serve(addr: SocketAddr, own: Arc<Mutex<String>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixDatagram;
 
     const OWN: &str = "aa:aa:aa:aa:aa:01 ssid=4775657374 nr=aa01 stat";
 
@@ -383,84 +307,6 @@ mod tests {
         assert_eq!(num_sta(status, "wlan5-1"), 3);
         assert_eq!(num_sta(status, "wlan5"), 8);
         assert_eq!(num_sta(status, "wlan6"), 0);
-    }
-
-    /// A hostapd at `<dir>/wlan5` that answers every request.
-    fn answering_hostapd(dir: &Path) {
-        fs::create_dir_all(dir).unwrap();
-        let server = UnixDatagram::bind(dir.join("wlan5")).unwrap();
-        thread::spawn(move || {
-            let mut buf = [0; 64];
-            while let Ok((_, from)) = server.recv_from(&mut buf) {
-                if let Some(p) = from.as_pathname() {
-                    let _ = server.send_to(b"state=ENABLED", p);
-                }
-            }
-        });
-    }
-
-    /// `u6e-agent --print-snapshot` beside the resident agent.
-    #[test]
-    fn a_second_client_does_not_deafen_the_first() {
-        let t = u6e_proto::testing::TestDir::new();
-        let dir = t.path().join("hostapd");
-        answering_hostapd(&dir);
-        let mut resident = Hostapd::bind(t.path(), "collect", &dir).unwrap();
-        assert_eq!(resident.request("wlan5", "STATUS"), "state=ENABLED");
-        drop(Hostapd::bind(t.path(), "collect", &dir).unwrap());
-        assert_eq!(resident.request("wlan5", "STATUS"), "state=ENABLED");
-    }
-
-    /// A hung hostapd stops reading its socket; once its queue is full, a
-    /// blocking send would wait as long as it hangs.
-    #[test]
-    fn a_hostapd_that_reads_nothing_does_not_block_a_request() {
-        let t = u6e_proto::testing::TestDir::new();
-        let dir = t.path().join("hostapd");
-        fs::create_dir_all(&dir).unwrap();
-        let hung = UnixDatagram::bind(dir.join("wlan5")).unwrap();
-        // Senders until one cannot send at all: then the queue is full, not
-        // just a sender's buffer.
-        let mut fillers = Vec::new();
-        loop {
-            let f = UnixDatagram::unbound().unwrap();
-            f.set_nonblocking(true).unwrap();
-            if f.send_to(b"x", dir.join("wlan5")).is_err() {
-                break;
-            }
-            while f.send_to(b"x", dir.join("wlan5")).is_ok() {}
-            fillers.push(f);
-        }
-        let mut h = Hostapd::bind(t.path(), "ctrl", &dir).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        thread::spawn(move || tx.send(h.try_request("wlan5", "STATUS").is_err()));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
-        drop(hung);
-    }
-
-    #[test]
-    fn a_silent_answer_is_told_from_a_refusal() {
-        let t = u6e_proto::testing::TestDir::new();
-        let dir = t.path().join("hostapd");
-        fs::create_dir_all(&dir).unwrap();
-        let _silent = UnixDatagram::bind(dir.join("wlan5")).unwrap();
-        let mut h = Hostapd::bind(t.path(), "ctrl", &dir).unwrap();
-        let e = h.try_request("wlan5", "STATUS").unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
-        let e = h.try_request("wlan6", "STATUS").unwrap_err();
-        assert_ne!(e.kind(), std::io::ErrorKind::TimedOut);
-    }
-
-    /// hostapd answers to the client's path; with the path gone (the run
-    /// directory emptied by hand, say) the client binds a new one.
-    #[test]
-    fn a_client_whose_path_was_removed_binds_again() {
-        let t = u6e_proto::testing::TestDir::new();
-        let (run, dir) = (t.path().join("run"), t.path().join("hostapd"));
-        answering_hostapd(&dir);
-        let mut h = Hostapd::bind(&run, "ctrl", &dir).unwrap();
-        fs::remove_dir_all(&run).unwrap();
-        assert_eq!(h.request("wlan5", "STATUS"), "state=ENABLED");
     }
 
     #[test]

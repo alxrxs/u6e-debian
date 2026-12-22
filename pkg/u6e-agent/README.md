@@ -231,7 +231,8 @@ hostapd's own `RELOAD` and `RELOAD_CONFIG` are not used: `RELOAD` deauthenticate
 | `main.rs` | Command line, threads |
 | `neighbors.rs`, `netcheck.rs`, `stats.rs` | 802.11k exchange, network check, state line |
 | `collect.rs`, `nl80211.rs`, `stainfo.rs`, `rates.rs`, `regdomain.rs` | Snapshots |
-| `events.rs`, `kmsg.rs`, `clientsock.rs` | Events and hostapd sockets |
+| `hostapd.rs`, `clientsock.rs` | hostapd's control interface: requests, and the events of a BSS |
+| `events.rs`, `kmsg.rs` | Events |
 | `ecm.rs` | Flows from ECM |
 | `link.rs`, `deadline.rs`, `passed.rs` | The controller link |
 | `command.rs`, `steer.rs`, `measure.rs`, `spectrum.rs`, `capture.rs`, `limits.rs`, `guards.rs`, `speedtest.rs` | Commands, radio measurements and helpers' clients |

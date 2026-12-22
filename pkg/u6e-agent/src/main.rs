@@ -38,6 +38,7 @@ mod ecm;
 mod events;
 mod guards;
 mod helper;
+mod hostapd;
 mod kmsg;
 mod limits;
 mod link;
@@ -151,7 +152,7 @@ fn start_link(
             return;
         }
     };
-    let (run, ctrl) = (clientsock::run_dir(), Path::new(neighbors::HOSTAPD));
+    let (run, ctrl) = (clientsock::run_dir(), Path::new(hostapd::DIR));
     // The events and the measurements' reports, which go out as events.
     let (tx, rx) = sync_channel(256);
     let commands = apply::Radios::open(&run, ctrl).and_then(|radios| {
@@ -159,7 +160,7 @@ fn start_link(
         command::Commands::open(&run, ctrl, targets, blocks, radios, tx.clone())
     });
     let hello = link::local_hello();
-    let worker = neighbors::Hostapd::bind(&run, "apply", ctrl).and_then(|h| {
+    let worker = hostapd::Hostapd::bind(&run, "apply", ctrl).and_then(|h| {
         let mut a = apply::Apply::new(
             h,
             helper::Client::new(),
@@ -295,7 +296,8 @@ fn main() {
         );
         process::exit(2);
     };
-    let mut h = neighbors::Hostapd::open().unwrap_or_else(|e| {
+    let (run, dir) = (clientsock::run_dir(), Path::new(hostapd::DIR));
+    let mut h = hostapd::Hostapd::bind(&run, "ctrl", dir).unwrap_or_else(|e| {
         eprintln!("u6e-agent: hostapd control socket: {e}");
         process::exit(1);
     });
@@ -328,8 +330,8 @@ fn main() {
     loop {
         let counts = neighbors::round(&mut h, &own, &targets, &peers);
         *lock(&stations) = counts;
-        command::reassert(&mut h, &blocks, Path::new(neighbors::HOSTAPD));
-        thread::sleep(Duration::from_secs(neighbors::ROUND_SECS));
+        command::reassert(&mut h, &blocks);
+        thread::sleep(neighbors::ROUND);
     }
 }
 
