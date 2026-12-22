@@ -9,11 +9,11 @@
 # patch series). Then each step runs only when its inputs changed since it
 # last ran (stamps/ records them): the board files ($BLOBS), the kernel
 # (kernel/ and config-u6e.sh), the NSS drivers and wireless stack (backports/,
-# nss/ and the kernel), the hostapd and iproute2 packages (their versions) and
-# the rootfs (those packages and mkrootfs.sh); the packages and the rootfs on
-# the native builder if it answers (arm64 below), and u6e-agent
-# (pkg/u6e-agent, only by the toolchain rust-toolchain.toml and toolchain.env
-# pin). Then each AP whose running image was built from other
+# nss/ and the kernel), the Debian packages of pkg/*/build.sh (their versions)
+# and the rootfs (those packages and mkrootfs.sh); the packages and the rootfs
+# on the native builder if it answers (arm64 below), and the access point's
+# binaries (ap-image.sh's AP_CRATES, only by the toolchain rust-toolchain.toml
+# and toolchain.env pin). Then each AP whose running image was built from other
 # inputs (stamps/ap-<ap>) gets its image of the current inputs (ap-image.sh:
 # the one an earlier run kept under images/, else a new one from
 # prep-rootfs.sh), boots it (boot/stage.sh) and must bring its radios up by
@@ -147,10 +147,12 @@ if [ $# = 0 ]; then
 	read -ra aps <<<"$U6E_APS"
 	set -- "${aps[@]}"
 fi
-# Everything an AP's image is built from: what this repository puts into it
+# What an AP's image is built from: what this repository puts into it
 # (ap-image.sh's image_tree), the blobs, the site (site.conf and the root
 # logins it names, which site.conf holds only the path of) and the two source
-# trees.
+# trees. Not what site.conf's functions print (passphrases, keys,
+# certificates) nor the RadSec server's address: after a change of those,
+# remove stamps/built-<ap> and run with FORCE=1.
 tree=$(image_tree) || fail "image_tree: cannot read this checkout's image inputs"
 site=$(cat site.conf "$ROOT_AUTHORIZED_KEYS" | sha256sum | cut -c1-16) ||
 	fail "cannot read site.conf or ROOT_AUTHORIZED_KEYS ($ROOT_AUTHORIZED_KEYS)"

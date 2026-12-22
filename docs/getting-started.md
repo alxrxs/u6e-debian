@@ -126,6 +126,8 @@ Steps 5 to 8 need arm64 userland. They run on the native builder when `NATIVE_BU
 
 An image's inputs are: the parts of this repository that go into an image (the list `IMAGE_PATHS` in `ap-image.sh`, plus the `Cargo.lock` entries of the agent and its helpers alone), the `$BLOBS` commit, `site.conf` with the root logins it names (`ROOT_AUTHORIZED_KEYS`) and the two source trees.
 
+What `site.conf`'s functions print (passphrases, keys, certificates) and the RadSec server's address are not among them, so a change of only those boots nothing: delete `stamps/built-<ap>` and run `FORCE=1 ./deploy.sh <ap>`.
+
 For each access point, `deploy.sh` compares these inputs with those of the image it runs (`stamps/ap-<ap>`):
 
 - **Same inputs**: the access point is left alone, unless `FORCE=1`.

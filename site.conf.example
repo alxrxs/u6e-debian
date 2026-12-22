@@ -132,7 +132,7 @@ WIFI_6_MBSSID=1
 #WIFI_TIME_ZONE="EST5EDT,M3.2.0,M11.1.0"
 
 # Per AP: U6E_AP (default ap1) picks one for every script; U6E_APS lists them
-# all (wifi-up.sh gives each AP's neighbor reports the others' BSSs). AP_LED:
+# all (each one's u6e-agent asks the others for their neighbor reports). AP_LED:
 # the status LED, off, blue or white. WIFI_COLORS: each radio's HE BSS colour
 # (2.4, 5, 6 GHz), different from any AP in range on the same channel.
 U6E_APS="ap1"
