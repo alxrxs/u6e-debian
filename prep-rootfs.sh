@@ -1352,7 +1352,8 @@ find $RF -exec touch -h -d @1767225600 {} +
 	for d in $TAIL; do find ./$d -print0 | sort -z; done
 } | cpio --null -o -H newc --quiet --reproducible) | (umask 077; zstd -q -19 -T0 > $OUT/u6e.initrd)
 cp $K/arch/arm64/boot/Image $OUT/Image
-shim/build.sh && cp shim/shim.bin $OUT/shim.bin
+shim/build.sh
+cp shim/shim.bin $OUT/shim.bin
 cp $DTB $OUT/u6e.dtb
 S=$(stat -c %s $OUT/u6e.initrd)
 fdtput -t x $OUT/u6e.dtb /chosen linux,initrd-start $INITRD_ADDR
