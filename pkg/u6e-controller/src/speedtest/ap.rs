@@ -83,7 +83,7 @@ pub fn why_not(state: &State, ap: &str) -> Option<String> {
     if let Some(t) = state.speedtests.running_ap() {
         return Some(format!("a speed test of {} runs", t.ap));
     }
-    if let Some(r) = state.rollouts.iter().find(|r| r.is_open()) {
+    if let Some(r) = state.open_rollout() {
         return Some(format!("{} is being rolled out to", r.ap));
     }
     state.sendable(ap).err()

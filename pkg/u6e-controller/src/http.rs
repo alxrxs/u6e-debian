@@ -475,6 +475,10 @@ async fn api_flows_full(Ext(web): Ext<Web>, Query(q): Query<FullQuery>) -> Respo
             return error(StatusCode::NOT_FOUND, "not a connected AP");
         }
         Err(Full::Unsent(why)) => return unsent(why),
+        Err(Full::TooMany) => {
+            let why = "too many wait for it already";
+            return error(StatusCode::TOO_MANY_REQUESTS, why);
+        }
         Err(Full::TooSoon(left)) => {
             let wait = left.as_secs() + 1;
             let mut resp = error(

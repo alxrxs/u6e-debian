@@ -569,8 +569,12 @@ impl Roaming {
         self.steers.back_mut().expect("just pushed")
     }
 
-    /// Takes a roam the sessions decided.
-    pub fn roamed(&mut self, r: Roamed) {
+    /// Takes the roams the sessions decided.
+    pub fn roamed(&mut self, roams: Vec<Roamed>) {
+        roams.into_iter().for_each(|r| self.one_roamed(r));
+    }
+
+    fn one_roamed(&mut self, r: Roamed) {
         let c = self.client(r.mac);
         let before = c
             .reading(&r.from.ap, r.from.band)
@@ -1344,9 +1348,7 @@ mod tests {
         fn event(&mut self, ap: &str, at: u64, kind: EventKind) {
             let ev = Event { at_ms: at, kind };
             self.s.event(ap, &naming(), &ev);
-            for x in self.s.take_roams() {
-                self.r.roamed(x);
-            }
+            self.r.roamed(self.s.take_roams());
             self.r.event(ap, &naming(), &ev, &self.s);
         }
 
@@ -1386,9 +1388,7 @@ mod tests {
                 ..Snapshot::default()
             };
             self.s.snapshot(ap, &snap, &naming(), at, fresh);
-            for x in self.s.take_roams() {
-                self.r.roamed(x);
-            }
+            self.r.roamed(self.s.take_roams());
             let radios = &self.radios;
             let radio = |a: &str, b| radios.get(&(a.to_owned(), b)).copied();
             self.r.snapshot(ap, &snap, at, &self.s, &radio);

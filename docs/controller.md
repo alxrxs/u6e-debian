@@ -182,7 +182,7 @@ flowchart TD
 2. **An admin asks** for an access point's upgrade on the UI. One rollout runs at a time across all access points.
 3. **Both images are checked** against their `MANIFEST`s, the new one and the one the access point runs (its way back), so a rollout that could not be undone never starts.
 4. **The controller stages the image itself**, as its own unprivileged user, over SSH with the image's root key and the stock password, checking each host key as `boot/lib.sh` does. It does what `boot/stage.sh` does, with a fixed few commands, each bounded in time, and the whole staging within 48 minutes.
-5. **The health gate** passes once a new session of the access point runs the image with as many radios up as before and, if the site had clients, at least half as many on any access point. It fails at once if the agent speaks another protocol.
+5. **The health gate** passes once a new session of the access point runs the image with every radio up, at least as many as before, and, if the site had clients, at least half as many on any access point. It fails at once if the agent speaks another protocol.
 6. **On failure** (unhealthy, out of time, or a staging that failed part way), the image the access point ran before is staged again.
 
 Each step is saved before it is taken, so a restarted controller carries on. Use `u6e-controller hold <ap> <reason>` before anything else reboots an access point; a held access point gets no rollout, configuration or radio command for 30 minutes or until `release`.

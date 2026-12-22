@@ -520,7 +520,7 @@ With `[rollouts]` (without it, `address` is not needed):
 |---|---|
 | Check | Both images (the new one, and the one it runs as its way back, which must also be kept) are checked against their `MANIFEST`s |
 | Stage | Over SSH as the controller's own user: into stock, write only the changed 64 KiB chunks of each payload (checked), map their ext4 extents, arm one CRC-gated self-disarming boot, reboot. A fixed few commands, each bounded; 48 minutes in all. |
-| Gate | Healthy once a new session runs the image with as many radios up as before (at least one) and, if the site had clients, at least half as many on any access point. Fails at once on another protocol. `gate_secs` (7 minutes) to pass. |
+| Gate | Healthy once a new session runs the image with every radio up, at least as many as before (and one), and, if the site had clients, at least half as many on any access point. Fails at once on another protocol. `gate_secs` (7 minutes) to pass. |
 | Roll back | The image it ran before is staged again when the gate fails or times out, or the staging fails part way. If that fails too, the rollout ends failed. |
 
 - One rollout at a time across all access points, and none while root holds one.
@@ -690,7 +690,7 @@ All on `listen_http`, behind the sign-in proxy. POSTs marked admin need an admin
 | `GET /api/clients` | any | The clients, with identity and authentication |
 | `GET /api/events` | any | Recent events |
 | `GET /api/flows?ap=&client=` | any | The latest flows |
-| `GET /api/flows/full?ap=` | any | Every connection an access point forwards (at most every 10 s) |
+| `GET /api/flows/full?ap=` | any | Every connection an access point forwards (asked of it at most every 10 s; 429 when asked too soon, or when 32 requests wait for the answer) |
 | `GET /api/clients/{mac}/history` | any | Sessions and timeline |
 | `GET /api/clients/{mac}/traffic` | any (destinations: admin) | Traffic over 7 days |
 | `GET /api/auth-problems` | any | Clients that failed to get on in the last day |

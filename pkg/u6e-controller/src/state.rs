@@ -92,6 +92,9 @@ pub const FLOWS_IDLE: u16 = 60;
 /// The least time between two requests to an AP for its whole flow table:
 /// each costs the AP a dump of every connection.
 pub const FULL_INTERVAL: Duration = Duration::from_secs(10);
+/// The requests that may wait for one such table: many times the pages that
+/// have a use for it at once.
+const FULL_WAITERS: usize = 32;
 /// An AP's event time this far from the controller's clock is of a clock not
 /// set yet (an AP boots at its image's build time): the event happened when
 /// it came.
@@ -100,6 +103,8 @@ const SKEW_MS: u64 = 5 * 60 * 1000;
 /// takes it again while it needs it), so a lost caller holds nothing for
 /// good.
 pub const HOLD_TTL: Duration = Duration::from_secs(30 * 60);
+/// The longest reason of a hold: a line whoever is refused can read.
+const REASON_MAX: usize = 200;
 /// How long a client's addresses are remembered after its flows last showed
 /// them, so that a client quiet for a while keeps its name.
 const ADDRESSES_KEPT: Duration = Duration::from_secs(3600);
@@ -354,7 +359,7 @@ pub struct Ap {
     flow_watchers: usize,
     cadence: watch::Sender<u16>,
     /// Requests for the whole table, answered by the next flows that hold it.
-    full: Vec<oneshot::Sender<Flows>>,
+    full: Vec<oneshot::Sender<Arc<Flows>>>,
     /// When the agent was last asked for it.
     full_asked: Option<Instant>,
     /// Its radios' scans, by radio, once one was watched.
@@ -469,10 +474,7 @@ impl Ap {
 
     /// Makes `next` the current snapshot, the current one its predecessor.
     fn advance(&mut self, next: Snapshot, now: SystemTime) {
-        let naming = Naming::of(&next);
-        if naming != self.naming {
-            self.naming = naming;
-        }
+        self.naming = Naming::of(&next);
         let prev = self.snapshot.replace(next);
         self.previous = prev.zip(self.snapshot_at);
         self.snapshot_at = Some(now);
@@ -545,6 +547,8 @@ pub enum Full {
     Unsent(Unsent),
     /// The AP was asked less than [`FULL_INTERVAL`] ago: this much is left.
     TooSoon(Duration),
+    /// [`FULL_WAITERS`] wait for the answer already.
+    TooMany,
 }
 
 /// Whether `f` lists every connection it counts, as an answer to a request
@@ -935,6 +939,11 @@ impl State {
         self.aps.get(name)
     }
 
+    /// The AP, or that there is none, to whoever named it.
+    fn known(&self, name: &str) -> Result<&Ap, String> {
+        self.ap(name).ok_or_else(|| format!("no AP {name:.64}"))
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Change> {
         self.changes.subscribe()
     }
@@ -956,7 +965,7 @@ impl State {
     /// already serving it is told to stop. Outside a rollout of it, the
     /// image it names is the one it runs.
     pub fn connect(&mut self, ap: &str, hello: Hello) -> Option<Registration> {
-        let rolling = self.rollouts.iter().any(|r| r.ap == ap && r.is_open());
+        let rolling = self.open_rollout().is_some_and(|r| r.ap == ap);
         let image = hello.image();
         if !rolling && !image.is_empty() && self.aps.contains_key(ap) {
             let runs = ApImages {
@@ -1089,218 +1098,188 @@ impl State {
         };
         let now = SystemTime::now();
         entry.last_seen = Some(now);
-        // The first snapshot of a session of the AP's link.
-        let fresh = entry.snapshot.is_none();
-        let change = match msg {
-            AgentMsg::Hello(h) => {
-                entry.hello = Some(h);
-                None
-            }
+        match msg {
+            AgentMsg::Hello(h) => entry.hello = Some(h),
             AgentMsg::Key(s) => {
                 // Deltas must be able to build on it.
                 if !delta::valid(&s) {
                     return Err(Gap);
                 }
-                // An AP whose clock was not synchronized refused every
-                // configuration; now it can take the latest.
-                let clock_came =
-                    s.clock_synced && entry.snapshot.as_ref().is_some_and(|p| !p.clock_synced);
-                let uptime = Duration::from_secs(s.uptime_s.into());
-                entry.advance(s, now);
-                if fresh {
-                    self.answer_lost(ap, uptime);
-                }
-                self.gate(ap);
-                if clock_came {
-                    self.check_installed(ap, id);
-                }
-                Some(Change::Snapshot(ap.to_owned()))
+                self.took_snapshot(ap, id, s, now);
             }
             AgentMsg::Delta(d) => {
                 let next = delta::apply(entry.snapshot.as_ref().ok_or(Gap)?, &d)?;
-                entry.advance(next, now);
-                self.gate(ap);
-                Some(Change::Snapshot(ap.to_owned()))
+                self.took_snapshot(ap, id, next, now);
             }
             // A measurement's report is its own, not the AP's event.
             AgentMsg::Event(Event {
                 kind: EventKind::Measured(m),
                 ..
-            }) => {
-                measure::reported(self, ap, m);
-                None
-            }
-            AgentMsg::Event(mut ev) => {
-                let now_ms = unix_ms(now);
-                if ev.at_ms.abs_diff(now_ms) > SKEW_MS {
-                    ev.at_ms = now_ms;
-                }
-                let sleep_proxy_for = self.sleep_proxy(ap, &ev, now_ms);
-                let Some(entry) = self.live(ap, id) else {
-                    return Ok(());
-                };
-                match &ev.kind {
-                    EventKind::FwCrash { phy } => {
-                        // An event all the same.
-                        let known = entry.crashes.contains_key(phy);
-                        if known || entry.crashes.len() < CRASHED_MAX {
-                            *entry.crashes.entry(phy.clone()).or_default() += 1;
-                        }
-                    }
-                    EventKind::GuardViolation(v) if sleep_proxy_for.is_some() => {
-                        entry.sleep_proxied += 1 + u64::from(v.repeats);
-                    }
-                    EventKind::GuardViolation(v) => {
-                        let n = entry.violations.entry((v.guard, v.vlan)).or_default();
-                        *n += 1 + u64::from(v.repeats);
-                    }
-                    _ => {}
-                }
-                let logged = Logged {
-                    ev,
-                    sleep_proxy_for,
-                };
-                entry.push_event(logged.clone());
-                Some(Change::Event(ap.to_owned(), logged))
-            }
-            AgentMsg::Flows(f) => {
-                entry.full.retain(|w| !w.is_closed());
-                // The whole table goes to those who asked for it; the UI's
-                // view keeps to the summaries.
-                if !entry.full.is_empty() && lists_everything(&f) {
-                    for w in entry.full.drain(..) {
-                        let _ = w.send(f.clone());
-                    }
-                    None
-                } else {
-                    entry.flows = Some((f, now));
-                    self.learn_addresses(ap, now);
-                    Some(Change::Flows(ap.to_owned()))
-                }
-            }
-            AgentMsg::Result(r) => {
-                self.result(ap, r);
-                None
-            }
+            }) => measure::reported(self, ap, m),
+            AgentMsg::Event(ev) => self.took_event(ap, ev, unix_ms(now)),
+            AgentMsg::Flows(f) => self.took_flows(ap, f, now),
+            AgentMsg::Result(r) => self.result(ap, r),
             // Frames go to the watchers apart from the changes: they are
             // not part of the view.
             AgentMsg::Spectrum(f) => {
                 if msg::radio(&f.radio).is_some() {
                     let key = format!("{ap}/{}", f.radio);
-                    entry
-                        .scans
-                        .entry(f.radio.clone())
-                        .or_default()
-                        .frame(&key, &f);
+                    let scan = entry.scans.entry(f.radio.clone()).or_default();
+                    scan.frame(&key, &f);
                 }
-                None
             }
             AgentMsg::SpectrumState {
                 radio,
                 running,
                 reason,
             } => {
-                if msg::radio(&radio).is_none() {
-                    return Ok(());
+                if msg::radio(&radio).is_some() {
+                    let scan = entry.scans.entry(radio.clone()).or_default();
+                    scan.report(running, reason);
+                    self.notify(Change::Spectrum(ap.to_owned(), radio));
                 }
-                let scan = entry.scans.entry(radio.clone()).or_default();
-                scan.report(running, reason);
-                Some(Change::Spectrum(ap.to_owned(), radio))
             }
-            AgentMsg::ConfigApplied(c) => {
-                self.applied(ap, c);
-                None
-            }
+            AgentMsg::ConfigApplied(c) => self.applied(ap, c),
             AgentMsg::Bindings(b) => {
                 entry.bindings = b;
-                Some(Change::Bindings(ap.to_owned()))
+                self.notify(Change::Bindings(ap.to_owned()));
             }
-            AgentMsg::GuardDrops(d) => {
-                entry.guard_drops = d.into_iter().collect();
-                None
-            }
+            AgentMsg::GuardDrops(d) => entry.guard_drops = d.into_iter().collect(),
             AgentMsg::Limits(l) => {
                 entry.limit_states = l;
-                Some(Change::Limits)
+                self.notify(Change::Limits);
             }
             AgentMsg::Capture(s) => {
                 if let Some(c) = self.captures.report(ap, s) {
                     captures::record(self, &c, c.ended_well());
                 }
-                Some(Change::Captures)
+                self.captures_changed();
             }
             AgentMsg::Services(s) => {
                 let changed = self.services.apply(ap, s, unix_ms(now));
                 self.service_events(changed);
-                None
             }
             // A Pong only proves the agent is alive; the rest go to those
             // who asked for them (`agents`).
             AgentMsg::Pong(_)
             | AgentMsg::CaptureChunk(_)
             | AgentMsg::SpeedTestOpen { .. }
-            | AgentMsg::SpeedTestReport(_) => None,
-        };
-        if let Some(Change::Snapshot(_)) = &change
-            && let Some(a) = self.aps.get(ap)
-            && let (Some((prev, then)), Some(now), Some(at)) =
-                (&a.previous, &a.snapshot, a.snapshot_at)
-        {
-            self.history.observe(ap, prev, *then, now, at);
-            self.traffic.snapshot(prev, *then, now, at);
-        }
-        let now_ms = unix_ms(now);
-        if let Some(a) = self.aps.get(ap) {
-            match &change {
-                Some(Change::Event(
-                    _,
-                    Logged {
-                        ev,
-                        sleep_proxy_for,
-                    },
-                )) => {
-                    // A sleep proxy's report is on the timelines as the
-                    // change it made, if any.
-                    if sleep_proxy_for.is_none() {
-                        self.sessions.event(ap, &a.naming, ev);
-                    }
-                    for r in self.sessions.take_roams() {
-                        self.roaming.roamed(r);
-                    }
-                    self.roaming.event(ap, &a.naming, ev, &self.sessions);
-                }
-                Some(Change::Snapshot(_)) => {
-                    if let Some(snap) = &a.snapshot {
-                        self.sessions.snapshot(ap, snap, &a.naming, now_ms, fresh);
-                        for r in self.sessions.take_roams() {
-                            self.roaming.roamed(r);
-                        }
-                        let aps = &self.aps;
-                        let radio = |name: &str, band| {
-                            let s = aps.get(name)?.snapshot.as_ref()?;
-                            let r = s.radios.iter().find(|r| r.band == band)?;
-                            Some((r.up, r.txpower_mbm))
-                        };
-                        self.roaming
-                            .snapshot(ap, snap, now_ms, &self.sessions, &radio);
-                        self.roaming.settle(now_ms, &self.sessions);
-                    }
-                }
-                Some(Change::Flows(_)) => {
-                    if let Some((f, _)) = &a.flows {
-                        self.sessions.flows(ap, f, now_ms);
-                        let names = &self.names;
-                        self.traffic
-                            .flows(ap, f, now_ms, |ip| names.get(ip).map(|n| n.name.clone()));
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(c) = change {
-            self.notify(c);
+            | AgentMsg::SpeedTestReport(_) => {}
         }
         Ok(())
+    }
+
+    /// Takes `next`, a valid snapshot of `ap` from its session `id`, for all
+    /// that is made of one: the gate of a rollout, the radios' history, the
+    /// clients' traffic, sessions and roams.
+    fn took_snapshot(&mut self, ap: &str, id: u64, next: Snapshot, now: SystemTime) {
+        let Some(entry) = self.aps.get_mut(ap) else {
+            return;
+        };
+        // An AP whose clock was not synchronized refused every configuration;
+        // now it can take the latest.
+        let clock_was_off = entry.snapshot.as_ref().is_some_and(|p| !p.clock_synced);
+        let clock_came = clock_was_off && next.clock_synced;
+        // The first snapshot of a session of the AP's link.
+        let fresh = entry.snapshot.is_none();
+        let uptime = Duration::from_secs(next.uptime_s.into());
+        entry.advance(next, now);
+        if fresh {
+            self.answer_lost(ap, uptime);
+        }
+        self.gate(ap);
+        if clock_came {
+            self.check_installed(ap, id);
+        }
+        let Some((a, snap)) = self
+            .aps
+            .get(ap)
+            .and_then(|a| Some((a, a.snapshot.as_ref()?)))
+        else {
+            return;
+        };
+        if let Some((prev, then)) = &a.previous {
+            self.history.observe(ap, prev, *then, snap, now);
+            self.traffic.snapshot(prev, *then, snap, now);
+        }
+        let now_ms = unix_ms(now);
+        self.sessions.snapshot(ap, snap, &a.naming, now_ms, fresh);
+        self.roaming.roamed(self.sessions.take_roams());
+        let radio = |name: &str, band| {
+            let s = self.aps.get(name)?.snapshot.as_ref()?;
+            let r = s.radios.iter().find(|r| r.band == band)?;
+            Some((r.up, r.txpower_mbm))
+        };
+        self.roaming
+            .snapshot(ap, snap, now_ms, &self.sessions, &radio);
+        self.roaming.settle(now_ms, &self.sessions);
+        self.notify(Change::Snapshot(ap.to_owned()));
+    }
+
+    /// Takes an event of `ap` heard at `now_ms`: counted, listed, and told to
+    /// the clients' sessions and the roaming.
+    fn took_event(&mut self, ap: &str, mut ev: Event, now_ms: u64) {
+        if ev.at_ms.abs_diff(now_ms) > SKEW_MS {
+            ev.at_ms = now_ms;
+        }
+        let sleep_proxy_for = self.sleep_proxy(ap, &ev, now_ms);
+        let Some(entry) = self.aps.get_mut(ap) else {
+            return;
+        };
+        match &ev.kind {
+            EventKind::FwCrash { phy } => {
+                // An event all the same.
+                let known = entry.crashes.contains_key(phy);
+                if known || entry.crashes.len() < CRASHED_MAX {
+                    *entry.crashes.entry(phy.clone()).or_default() += 1;
+                }
+            }
+            EventKind::GuardViolation(v) if sleep_proxy_for.is_some() => {
+                entry.sleep_proxied += 1 + u64::from(v.repeats);
+            }
+            EventKind::GuardViolation(v) => {
+                let n = entry.violations.entry((v.guard, v.vlan)).or_default();
+                *n += 1 + u64::from(v.repeats);
+            }
+            _ => {}
+        }
+        // A sleep proxy's report is on the timelines as the change it made,
+        // if any.
+        if sleep_proxy_for.is_none() {
+            self.sessions.event(ap, &entry.naming, &ev);
+        }
+        self.roaming.roamed(self.sessions.take_roams());
+        self.roaming.event(ap, &entry.naming, &ev, &self.sessions);
+        let logged = Logged {
+            ev,
+            sleep_proxy_for,
+        };
+        entry.push_event(logged.clone());
+        self.notify(Change::Event(ap.to_owned(), logged));
+    }
+
+    /// Takes the flows of `ap`: a whole table goes to those who asked for it;
+    /// the UI's view, and all that is made of the flows, keeps to the
+    /// summaries.
+    fn took_flows(&mut self, ap: &str, f: Flows, now: SystemTime) {
+        let Some(entry) = self.aps.get_mut(ap) else {
+            return;
+        };
+        entry.full.retain(|w| !w.is_closed());
+        if !entry.full.is_empty() && lists_everything(&f) {
+            let f = Arc::new(f);
+            for w in entry.full.drain(..) {
+                let _ = w.send(Arc::clone(&f));
+            }
+            return;
+        }
+        let now_ms = unix_ms(now);
+        self.sessions.flows(ap, &f, now_ms);
+        let name = |ip: &IpAddr| self.names.get(ip).map(|n| n.name.clone());
+        self.traffic.flows(ap, &f, now_ms, name);
+        entry.flows = Some((f, now));
+        self.learn_addresses(ap, now);
+        self.notify(Change::Flows(ap.to_owned()));
     }
 
     /// Hands a command's result to whoever waits for it. A result of another
@@ -1312,14 +1291,8 @@ impl State {
         let Some(Pending { waiter, radio, .. }) = self.pending.remove(&r.id) else {
             return;
         };
-        // A repush it held off goes now.
-        let session = self
-            .aps
-            .get(ap)
-            .and_then(|a| a.session.as_ref())
-            .map(|s| s.id);
-        if let Some(id) = session.filter(|_| radio) {
-            self.check_installed(ap, id);
+        if radio {
+            self.held_off(ap);
         }
         match waiter {
             Waiter::Reply(tx) => {
@@ -1454,11 +1427,18 @@ impl State {
     /// next table that lists every connection. A request while one is out
     /// waits for the same answer; otherwise the agent is asked, at most once
     /// per [`FULL_INTERVAL`].
-    pub fn want_full(&mut self, ap: &str, now: Instant) -> Result<oneshot::Receiver<Flows>, Full> {
+    pub fn want_full(
+        &mut self,
+        ap: &str,
+        now: Instant,
+    ) -> Result<oneshot::Receiver<Arc<Flows>>, Full> {
         let not_connected = Full::Unsent(Unsent::NotConnected);
         let entry = self.aps.get_mut(ap).filter(|a| a.is_up());
         let entry = entry.ok_or(not_connected)?;
         entry.full.retain(|w| !w.is_closed());
+        if entry.full.len() >= FULL_WAITERS {
+            return Err(Full::TooMany);
+        }
         if entry.full.is_empty() {
             let since = entry.full_asked.map(|t| now.saturating_duration_since(t));
             let left = since.and_then(|s| FULL_INTERVAL.checked_sub(s));
@@ -1521,11 +1501,11 @@ impl State {
     /// must be connected, have no configuration on its way and not be under
     /// a rollout or a speed test.
     pub(crate) fn sendable(&self, ap: &str) -> Result<(), String> {
-        let entry = self.aps.get(ap).ok_or_else(|| format!("no AP {ap:.64}"))?;
+        let entry = self.known(ap)?;
         if let Some(h) = self.held(ap) {
             return Err(format!("{ap} is held: {}", h.reason));
         }
-        if self.rollouts.iter().any(|r| r.ap == ap && r.is_open()) {
+        if self.open_rollout().is_some_and(|r| r.ap == ap) {
             return Err(format!("{ap} is being rolled out to"));
         }
         if self.speedtests.ap_running(ap) {
@@ -1749,7 +1729,7 @@ impl State {
         if let Some((held, h)) = self.holds.iter().find(|(_, h)| h.until_ms > now) {
             return Err(format!("{held} is held: {}", h.reason));
         }
-        let entry = self.aps.get(ap).ok_or_else(|| format!("no AP {ap:.64}"))?;
+        let entry = self.known(ap)?;
         let mine = kept.get(ap).map(Vec::as_slice).unwrap_or_default();
         let Some(newest) = mine.last() else {
             return Err(format!("no image of {ap} is kept"));
@@ -1778,7 +1758,7 @@ impl State {
                 "{ap} runs {previous}, which is not kept, so it could not be rolled back"
             ));
         }
-        if let Some(r) = self.rollouts.iter().find(|r| r.is_open()) {
+        if let Some(r) = self.open_rollout() {
             return Err(format!(
                 "the rollout of {} to {} is not over",
                 r.image_id, r.ap
@@ -1815,6 +1795,11 @@ impl State {
         self.record_deploy("upgrade", Some(ap), Some(user.to_owned()), true, detail);
         self.notify(Change::Deploy);
         Ok(id)
+    }
+
+    /// The rollout under way: one at a time, whatever its AP.
+    pub fn open_rollout(&self) -> Option<&Rollout> {
+        self.rollouts.iter().find(|r| r.is_open())
     }
 
     /// Rollout `id`, as it is now.
@@ -1888,10 +1873,7 @@ impl State {
         let detail = format!("{image}: {}: {detail}", name.replace('_', " "));
         self.record_deploy("rollout", Some(&ap), Some(user), ok, detail);
         self.notify(Change::Deploy);
-        let session = self.aps.get(&ap).and_then(|a| a.session.as_ref());
-        if let Some(id) = session.map(|s| s.id) {
-            self.check_installed(&ap, id);
-        }
+        self.held_off(&ap);
     }
 
     /// The hold on `ap`, while it lasts.
@@ -1904,23 +1886,22 @@ impl State {
     /// before something else reboots it; refused while any rollout runs,
     /// which would take a second AP down.
     pub fn hold(&mut self, ap: &str, reason: &str) -> Result<String, String> {
-        if !self.aps.contains_key(ap) {
-            return Err(format!("no AP {ap:.64}"));
-        }
+        self.known(ap)?;
         let plain = |c: char| !c.is_control();
-        if reason.trim().is_empty() || reason.len() > 200 || !reason.chars().all(plain) {
-            return Err("a hold needs a reason of one line, at most 200 bytes".into());
+        if reason.trim().is_empty() || reason.len() > REASON_MAX || !reason.chars().all(plain) {
+            return Err(format!(
+                "a hold needs a reason of one line, at most {REASON_MAX} bytes"
+            ));
         }
-        if let Some(r) = self.rollouts.iter().find(|r| r.is_open()) {
+        if let Some(r) = self.open_rollout() {
             return Err(format!(
                 "a rollout of {} to {} is under way",
                 r.image_id, r.ap
             ));
         }
-        let ttl = u64::try_from(HOLD_TTL.as_millis()).unwrap_or(u64::MAX);
         let hold = Hold {
             reason: reason.to_owned(),
-            until_ms: now_ms().saturating_add(ttl),
+            until_ms: now_ms() + HOLD_TTL.as_millis() as u64,
         };
         self.holds.insert(ap.to_owned(), hold);
         self.policy_dirty = true;
@@ -1931,16 +1912,14 @@ impl State {
 
     /// Ends the hold on `ap`, if it has one.
     pub fn release(&mut self, ap: &str) -> Result<String, String> {
-        if !self.aps.contains_key(ap) {
-            return Err(format!("no AP {ap:.64}"));
-        }
+        self.known(ap)?;
         let detail = match self.holds.remove(ap) {
             Some(h) => format!("{ap} released ({})", h.reason),
             None => format!("{ap} was not held"),
         };
         self.policy_dirty = true;
         self.record_deploy("hold", Some(ap), Some("root".into()), true, detail.clone());
-        self.check_held_off(ap);
+        self.held_off(ap);
         Ok(detail)
     }
 
@@ -1955,13 +1934,14 @@ impl State {
             self.policy_dirty = true;
             let detail = format!("{ap}'s hold ended, its time up ({})", h.reason);
             self.record_deploy("hold", Some(&ap), None, true, detail);
-            self.check_held_off(&ap);
+            self.held_off(&ap);
         }
     }
 
-    /// What a hold kept from `ap` goes now: the latest configuration, if it
-    /// runs another (something rebooted it meanwhile, say).
-    fn check_held_off(&mut self, ap: &str) {
+    /// What a hold, a rollout or a radio command kept from `ap` goes now: the
+    /// latest configuration, if it runs another (something rebooted it
+    /// meanwhile, say).
+    fn held_off(&mut self, ap: &str) {
         let session = self.aps.get(ap).and_then(|a| a.session.as_ref());
         if let Some(id) = session.map(|s| s.id) {
             self.check_installed(ap, id);
@@ -1987,21 +1967,20 @@ impl State {
         self.notify(Change::Deploy);
     }
 
-    /// The open rollout of `ap` whose gate has not spoken yet, if any.
+    /// The rollout under way, while it is of `ap` and its gate has not spoken
+    /// yet.
     fn gating(&mut self, ap: &str) -> Option<&mut Rollout> {
-        let r = self
-            .rollouts
-            .iter_mut()
-            .rev()
-            .find(|r| r.ap == ap && r.is_open())?;
-        r.gate.is_none().then_some(r)
+        let open = self.rollouts.iter_mut().find(|r| r.is_open())?;
+        (open.ap == ap && open.gate.is_none()).then_some(open)
     }
 
-    /// The health gate of the open rollout of `ap`, after a snapshot: healthy
-    /// once a session newer than the request runs the image with as many
-    /// radios up as before (at least one) and, if the site had clients then,
-    /// at least half as many associated with any AP (clients roam to the
-    /// other AP while this one reboots, and need not come back to it).
+    /// The health gate of the rollout of `ap` under way, after a snapshot:
+    /// healthy once a session newer than the request runs the image with
+    /// every radio it has up, at least as many as were before (and one), and,
+    /// if the site had clients then, at least half as many associated with
+    /// any AP (clients roam to the other AP while this one reboots, and need
+    /// not come back to it). A radio that is down may be one the image broke,
+    /// whatever the older image did about it.
     fn gate(&mut self, ap: &str) {
         let Some(entry) = self.aps.get(ap) else {
             return;
@@ -2012,7 +1991,7 @@ impl State {
         };
         let (session, image) = (live.id, hello.image().to_owned());
         let up = snap.radios.iter().filter(|r| r.up).count();
-        let all_up = snap.radios.iter().all(|r| r.up);
+        let all_up = up == snap.radios.len();
         let clients = self.site_clients();
         let Some(r) = self.gating(ap) else {
             return;
@@ -2848,7 +2827,7 @@ mod tests {
             Some(Full::TooSoon(Duration::from_secs(6)))
         );
         assert!(reg.outbox.try_recv().is_err());
-        let _third = s.want_full("ap1", at(10)).unwrap();
+        let third = s.want_full("ap1", at(10)).unwrap();
         assert_eq!(
             reg.outbox.try_recv().unwrap(),
             CtlMsg::WantFlows { full: true }
@@ -2857,6 +2836,14 @@ mod tests {
             s.want_full("ap9", at(60)).err(),
             Some(Full::Unsent(Unsent::NotConnected))
         );
+        // Only so many wait for one answer; whoever gives up makes room.
+        let waiting: Vec<_> = (1..FULL_WAITERS)
+            .map(|_| s.want_full("ap1", at(11)).unwrap())
+            .collect();
+        assert_eq!(s.want_full("ap1", at(11)).err(), Some(Full::TooMany));
+        drop(third);
+        assert!(s.want_full("ap1", at(11)).is_ok());
+        drop(waiting);
     }
 
     #[test]
