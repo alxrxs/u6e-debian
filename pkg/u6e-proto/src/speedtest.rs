@@ -14,13 +14,15 @@
 use std::fmt;
 use std::time::Duration;
 
-/// The longest each direction runs, whatever the command asks.
+/// The longest each direction runs, whatever the command asks: long enough
+/// for the rate to settle, short for the clients it takes the air from.
 pub const SECS_MAX: u8 = 10;
 /// The most each direction carries, whatever the command asks: a 2.5 GbE
 /// port's line rate would need more in 10 s, so a direction may end on it
 /// before its time, which its rate takes into account.
 pub const BYTES_MAX: u64 = 2 << 30;
-/// The largest chunk.
+/// The largest chunk: four TLS records, so a direction's end is seen soon
+/// after its time is up on the slowest link.
 pub const CHUNK: usize = 64 << 10;
 
 /// The time and the bytes each direction of a test asked for `secs` and

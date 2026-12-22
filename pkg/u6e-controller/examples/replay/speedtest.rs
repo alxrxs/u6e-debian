@@ -33,8 +33,15 @@ async fn pace(t0: Instant, bytes: u64, bps: f64) {
 }
 
 /// The test `id` of AP `ap`, its key `pem`, to the controller's agent
-/// listener at `addr`.
-pub async fn run(addr: SocketAddr, pem: &str, ap: usize, id: u64, secs: u8) -> io::Result<()> {
+/// listener at `addr`, each direction held to `time` and `bytes`.
+pub async fn run(
+    addr: SocketAddr,
+    pem: &str,
+    ap: usize,
+    id: u64,
+    time: Duration,
+    bytes: u64,
+) -> io::Result<()> {
     let me = Identity::from_pem(pem).map_err(io::Error::other)?;
     let controller = Identity::from_pem(KEY_CONTROLLER).map_err(io::Error::other)?;
     let connector = TlsConnector::from(tls::client_config(&me, controller.public_key()));
@@ -70,7 +77,7 @@ pub async fn run(addr: SocketAddr, pem: &str, ap: usize, id: u64, secs: u8) -> i
     buf.fill(0);
     let t1 = Instant::now();
     let mut sent = 0u64;
-    while t1.elapsed() < Duration::from_secs(u64::from(secs)) {
+    while t1.elapsed() < time && sent < bytes {
         tls.write_all(&speedtest::header(CHUNK)).await?;
         tls.write_all(&buf).await?;
         sent += CHUNK as u64;

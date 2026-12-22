@@ -246,18 +246,12 @@ pub fn look_up(state: &Shared, lookups: &Lookups, due: Vec<IpAddr>) {
     }
 }
 
-/// The far end of a flow: the end that is not the client's.
-pub fn remote(f: &Flow) -> IpAddr {
-    if f.client_is_src { f.dst } else { f.src }
-}
-
 /// A client's own addresses as its flows show them (the end each flow says
 /// is the client's), the one in most flows first.
 pub fn addresses(flows: &[Flow]) -> Vec<IpAddr> {
     let mut seen: BTreeMap<IpAddr, usize> = BTreeMap::new();
     for f in flows {
-        let own = if f.client_is_src { f.src } else { f.dst };
-        *seen.entry(own).or_default() += 1;
+        *seen.entry(f.client().0).or_default() += 1;
     }
     let mut by_use: Vec<_> = seen.into_iter().collect();
     // Stable: equal counts keep the lowest address first.

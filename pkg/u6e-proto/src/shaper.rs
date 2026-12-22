@@ -5,12 +5,17 @@
 //! on the same connection, and is undone without it. Both ends ship in one
 //! image, so this is no part of [`crate::PROTOCOL`].
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::msg::{LimitTarget, Rate};
 
 /// Where the helper listens.
 pub const SOCKET: &str = "/run/u6e-shaper/sock";
+/// What is in place, as the helper keeps it beside its socket: there once a
+/// sync was made, until a reboot.
+pub const STATE: &str = "state";
 
 /// A network interface, by its name and its index: a netdev made again (a
 /// radio's restart) has a new index, and so needs its tree again.
@@ -92,5 +97,8 @@ pub enum Reply {
 }
 
 /// How long a sync that built the uplink's tree waits for its
-/// [`Request::Confirm`].
+/// [`Request::Confirm`]: twice what the agent gives the controller to
+/// acknowledge what came after it ([`ACKED_WITHIN`]), so the agent always
+/// gives up first.
 pub const CONFIRM_SECS: u64 = 20;
+pub const ACKED_WITHIN: Duration = Duration::from_secs(CONFIRM_SECS / 2);

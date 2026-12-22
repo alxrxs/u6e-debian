@@ -44,8 +44,8 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 use tokio::time::{interval, sleep};
-use u6e_proto::mac;
 use u6e_proto::msg::{CommandKind, VLAN_IDS};
+use u6e_proto::{mac, text};
 
 use crate::actions::{self, Ctx, Via, Web};
 use crate::fetch;
@@ -63,33 +63,21 @@ const WRITE_TRIES: usize = 3;
 /// The longest description an admin may give.
 pub const DESCRIPTION_MAX: usize = 64;
 
-/// Whether `c` is a format character (Unicode's Cf): invisible, it can
-/// reorder or hide what a description says.
-fn is_format(c: char) -> bool {
-    matches!(c as u32,
-        0xad | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2 | 0x180e
-        | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x2064 | 0x2066..=0x206f | 0xfeff
-        | 0xfff9..=0xfffb | 0x110bd | 0x110cd | 0x13430..=0x1343f | 0x1bca0..=0x1bca3
-        | 0x1d173..=0x1d17a | 0xe0001 | 0xe0020..=0xe007f)
-}
-
 /// An admin's description without its format characters; why it is
 /// refused.
 pub fn description(d: &str) -> Result<String, &'static str> {
-    let d: String = d.trim().chars().filter(|c| !is_format(*c)).collect();
+    let d: String = d.chars().filter(|c| !text::is_format(*c)).collect();
+    let d = d.trim();
     if d.chars().count() > DESCRIPTION_MAX || d.chars().any(char::is_control) {
         return Err("the description is over 64 characters or holds a control character");
     }
-    Ok(d)
+    Ok(d.to_owned())
 }
 
 /// A client's name as a description: without control or format characters,
 /// 64 at most.
 pub fn name_description(name: &str) -> String {
-    let d: String = name
-        .chars()
-        .filter(|c| !is_format(*c) && !c.is_control())
-        .collect();
+    let d = text::clean(name);
     d.trim().chars().take(DESCRIPTION_MAX).collect()
 }
 
@@ -1080,6 +1068,7 @@ mod tests {
         assert!(description("a\u{85}b").is_err());
         assert!(description(&"x".repeat(65)).is_err());
         // A client's name: cleaned and cut alike, never refused.
+        assert_eq!(description("\u{200b} a "), Ok("a".into()));
         assert_eq!(name_description("Ana\u{202e}'s\tphone\n"), "Ana'sphone");
         assert_eq!(name_description(&"é".repeat(80)).chars().count(), 64);
     }

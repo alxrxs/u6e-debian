@@ -122,7 +122,9 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use u6e_proto::mac;
-use u6e_proto::msg::{Binding, GuardConfig, Limit, LimitTarget, Rate, VLAN_IDS, check_limits};
+use u6e_proto::msg::{
+    Binding, GuardConfig, Limit, LimitTarget, Rate, SSID_MAX, VLAN_IDS, check_limits, check_ssid,
+};
 
 use crate::{configs, leases, macauth, mtls, presence, radius, rf, roaming, rollout, theme};
 
@@ -724,8 +726,9 @@ fn mac_auth_settings(file: MacAuthFile) -> Result<macauth::Settings, ConfigError
     if file.vlans.iter().any(|v| !VLAN_IDS.contains(v)) {
         return Err(bad("vlans: each is 1 to 4094".into()));
     }
-    if file.ssids.is_empty() || file.ssids.iter().any(|s| s.is_empty() || s.len() > 32) {
-        return Err(bad("ssids: at least one, each 1 to 32 bytes".into()));
+    if file.ssids.is_empty() || file.ssids.iter().any(|s| check_ssid(s).is_err()) {
+        let why = format!("ssids: at least one, each 1 to {SSID_MAX} bytes");
+        return Err(bad(why));
     }
     if !(1..=4096).contains(&file.entries_max) {
         return Err(bad("entries_max is not between 1 and 4096".into()));

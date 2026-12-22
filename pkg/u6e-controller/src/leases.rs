@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::interval;
-use u6e_proto::mac;
+use u6e_proto::{mac, text};
 
 use crate::mtls::{self, Endpoint};
 use crate::names;
@@ -108,18 +108,12 @@ fn labels(mut s: &str) -> Option<(HashMap<&str, String>, &str)> {
     }
 }
 
-/// `s` on one line, without control characters, at most [`DEVICE_MAX`] long.
+/// `s` on one line, without control or format characters, at most
+/// [`DEVICE_MAX`] bytes long.
 fn tidy(s: &str) -> String {
     let words = s.split(|c: char| c.is_whitespace() || c.is_control());
-    let mut out = words
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if out.len() > DEVICE_MAX {
-        let cut = (0..=DEVICE_MAX).rev().find(|&i| out.is_char_boundary(i));
-        out.truncate(cut.unwrap_or(0));
-    }
-    out
+    let line: Vec<&str> = words.filter(|w| !w.is_empty()).collect();
+    text::clean_to(&line.join(" "), DEVICE_MAX)
 }
 
 /// What the leases say of one client.
@@ -362,6 +356,7 @@ kea_subnet_addresses{family="ipv4",kind="assigned",subnet="192.0.2.0/24",subnet_
     #[test]
     fn devices_are_one_short_line() {
         assert_eq!(tidy(" a\tb \n c "), "a b c");
+        assert_eq!(tidy("a\u{202e}b"), "ab");
         assert_eq!(tidy(&"é".repeat(100)).len(), 128);
     }
 

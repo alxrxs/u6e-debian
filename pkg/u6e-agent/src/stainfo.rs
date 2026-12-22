@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 
 use u6e_proto::msg::{Band, IDENTITY_MAX, RateMode, StationAuth, StationCaps};
-use u6e_proto::text;
+use u6e_proto::{mac, text};
 
 /// The line hostapd prints the identity on.
 const USER_NAME: &str = "dot1xAuthSessionUserName";
@@ -192,11 +192,7 @@ fn streams(map: u16) -> Option<(u8, u8)> {
 
 /// `s` as hex bytes, at most [`HEX_MAX`] digits.
 fn hex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) || s.len() > HEX_MAX {
-        return None;
-    }
-    let digit = |d| u8::from_str_radix(std::str::from_utf8(d).ok()?, 16).ok();
-    s.as_bytes().chunks(2).map(digit).collect()
+    mac::unhex_all(s).filter(|_| s.len() <= HEX_MAX)
 }
 
 /// An AKM suite as hostapd prints it, `00-0f-ac-3`: the OUI in hex, then the
@@ -218,12 +214,7 @@ fn clean(s: &str) -> String {
     if s == "N/A" {
         return String::new();
     }
-    let mut out = text::clean(s);
-    if out.len() > IDENTITY_MAX {
-        let cut = (0..=IDENTITY_MAX).rev().find(|&i| out.is_char_boundary(i));
-        out.truncate(cut.unwrap_or(0));
-    }
-    out
+    text::clean_to(s, IDENTITY_MAX)
 }
 
 #[cfg(test)]

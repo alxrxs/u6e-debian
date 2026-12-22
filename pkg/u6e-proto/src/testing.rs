@@ -1,6 +1,7 @@
 //! What the crates' tests share (feature `testing`, a dev-dependency's
-//! alone): a scratch directory, and a network namespace of the test's own
-//! with raw sockets on its interfaces.
+//! alone): a scratch directory, a network namespace of the test's own with
+//! raw sockets on its interfaces, and the opening of an agent too old to
+//! state its protocol.
 
 use std::ffi::CString;
 use std::io;
@@ -10,6 +11,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs, mem, process, thread};
+
+/// The first frame of an agent from before the version frame (protocol 0):
+/// its Hello, as that agent wrote it, in hex.
+pub const HELLO_V0: &str =
+    "2100000000036170310b696d6167653a207465737404362e313204322e313105312e302e30";
 
 /// A new directory, removed when dropped. It is under the system's temporary
 /// directory, as a socket's path (108 bytes) may not fit a deep target

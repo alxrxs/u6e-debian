@@ -5,10 +5,20 @@
 //! other's messages, so every enum here is exhaustive: a new variant is a
 //! compile error wherever it must be handled.
 
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::ops::RangeInclusive;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+/// How often the controller pings an agent.
+pub const PING_EVERY: Duration = Duration::from_secs(15);
+/// How long either end goes without a word from the other before it takes
+/// the session for dead: four pings.
+pub const SILENCE: Duration = Duration::from_secs(60);
+/// The longest the agent waits between two dials.
+pub const REDIAL_MAX: Duration = Duration::from_secs(30);
 
 /// Everything the agent sends.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -305,6 +315,19 @@ pub enum Band {
     B24,
     B5,
     B6,
+}
+
+impl Band {
+    /// The band of a global operating class (IEEE Std 802.11-2024, table
+    /// E-4); `None` for one of another band.
+    pub fn of_class(op_class: u8) -> Option<Band> {
+        match op_class {
+            81..=84 => Some(Band::B24),
+            115..=130 => Some(Band::B5),
+            131..=137 => Some(Band::B6),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -640,6 +663,24 @@ pub struct Flow {
     pub client_is_src: bool,
 }
 
+impl Flow {
+    /// The client's address and port.
+    pub fn client(&self) -> (IpAddr, u16) {
+        match self.client_is_src {
+            true => (self.src, self.sport),
+            false => (self.dst, self.dport),
+        }
+    }
+
+    /// The address and port of the other end.
+    pub fn remote(&self) -> (IpAddr, u16) {
+        match self.client_is_src {
+            true => (self.dst, self.dport),
+            false => (self.src, self.sport),
+        }
+    }
+}
+
 /// An operator action for the agent to carry out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Command {
@@ -757,6 +798,8 @@ pub enum BeaconMode {
 }
 
 /// The most BSSs a beacon report carries; the client's others are counted.
+/// A whole table of them is one frame of some 3 kB, and more than an
+/// operator reads.
 pub const HEARD_MAX: usize = 64;
 
 /// A client's answer to a [`CommandKind::Measure`].
@@ -866,14 +909,40 @@ pub struct CommandResult {
     pub detail: String,
 }
 
-/// The slowest and the fastest a limit may be, in kbit/s.
+impl CommandResult {
+    /// The longest detail, in bytes: a line of the UI's.
+    pub const DETAIL_MAX: usize = 200;
+
+    /// `detail` as a person may read it, cut to [`Self::DETAIL_MAX`].
+    pub fn new(id: u64, ok: bool, detail: &str) -> Self {
+        CommandResult {
+            id,
+            ok,
+            detail: crate::text::clean_to(detail, Self::DETAIL_MAX),
+        }
+    }
+}
+
+/// The slowest a limit may be, in kbit/s: five full packets a second.
 pub const RATE_MIN_KBIT: u32 = 64;
+/// The fastest, in kbit/s: below the 2.4 Gbit/s of the shaper's line-rate
+/// class, past which a limit would limit nothing.
 pub const RATE_MAX_KBIT: u32 = 2_000_000;
-/// The most client limits, and SSID limits, an AP is given.
+/// The most client limits an AP is given: each takes shaper nodes of the
+/// NSS firmware on every BSS of its SSID and on the uplink.
 pub const CLIENT_LIMITS_MAX: usize = 64;
+/// The most SSID limits: as many SSIDs as two radios' BSSs hold.
 pub const SSID_LIMITS_MAX: usize = 16;
-/// The longest SSID.
+/// The longest SSID, in bytes (IEEE 802.11).
 pub const SSID_MAX: usize = 32;
+
+/// Why `ssid` can be no network's, if it cannot.
+pub fn check_ssid(ssid: &str) -> Result<(), String> {
+    if ssid.is_empty() || ssid.len() > SSID_MAX {
+        return Err(format!("an SSID is 1 to {SSID_MAX} bytes"));
+    }
+    Ok(())
+}
 
 /// What a limit applies to: one client, or the clients of an SSID together
 /// (on each radio of it apart: the AP shapes each radio's netdev on its own).
@@ -892,13 +961,15 @@ pub struct Rate {
 }
 
 impl Rate {
-    /// At least one direction, each within [`RATE_MIN_KBIT`] and
-    /// [`RATE_MAX_KBIT`].
-    pub fn valid(&self) -> bool {
+    /// Why it limits nothing or cannot be held, if so.
+    pub fn check(&self) -> Result<(), String> {
         let ok = |r: Option<u32>| r.is_none_or(|k| (RATE_MIN_KBIT..=RATE_MAX_KBIT).contains(&k));
-        (self.down_kbit.is_some() || self.up_kbit.is_some())
-            && ok(self.down_kbit)
-            && ok(self.up_kbit)
+        if *self == Rate::default() || !ok(self.down_kbit) || !ok(self.up_kbit) {
+            return Err(format!(
+                "a limit is at least one direction of {RATE_MIN_KBIT} to {RATE_MAX_KBIT} kbit/s"
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -923,16 +994,12 @@ pub fn check_limits(limits: &[Limit]) -> Result<(), String> {
                 ));
             }
             LimitTarget::Client(_) => clients += 1,
-            LimitTarget::Ssid(s) if s.is_empty() || s.len() > SSID_MAX => {
-                return Err("an SSID is 1 to 32 bytes".into());
+            LimitTarget::Ssid(s) => {
+                check_ssid(s)?;
+                ssids += 1;
             }
-            LimitTarget::Ssid(_) => ssids += 1,
         }
-        if !l.rate.valid() {
-            return Err(format!(
-                "a limit is at least one direction of {RATE_MIN_KBIT} to {RATE_MAX_KBIT} kbit/s"
-            ));
-        }
+        l.rate.check()?;
         if !seen.insert(&l.target) {
             return Err("a target is limited twice".into());
         }
@@ -972,8 +1039,12 @@ pub struct LimitState {
     pub up_bytes: u64,
 }
 
-/// The longest capture, in seconds, and its size bounds, in bytes of pcapng.
+/// The longest capture, in seconds: off the offload its client's traffic
+/// costs the AP's CPU, so a forgotten one ends.
 pub const CAPTURE_SECS_MAX: u16 = 600;
+/// The smallest and the largest file a capture may be asked for, in bytes of
+/// pcapng: room for a few of the longest packets, and a fifth of what the
+/// controller keeps of all captures.
 pub const CAPTURE_BYTES_MIN: u32 = 1_000_000;
 pub const CAPTURE_BYTES_MAX: u32 = 50_000_000;
 /// The shortest snaplen: an Ethernet, IPv6 and TCP header with options.
@@ -1001,6 +1072,28 @@ pub struct CaptureFilter {
     pub host: Option<IpAddr>,
 }
 
+/// `tcp port 443 host 192.0.2.1`, or `none`.
+impl fmt::Display for CaptureFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts = Vec::new();
+        parts.extend(self.proto.map(|p| {
+            let name = match p {
+                FilterProto::Tcp => "tcp",
+                FilterProto::Udp => "udp",
+                FilterProto::Icmp => "icmp",
+                FilterProto::Arp => "arp",
+            };
+            name.to_owned()
+        }));
+        parts.extend(self.port.map(|p| format!("port {p}")));
+        parts.extend(self.host.map(|h| format!("host {h}")));
+        if parts.is_empty() {
+            parts.push("none".into());
+        }
+        f.write_str(&parts.join(" "))
+    }
+}
+
 /// A capture of the client `mac`'s traffic: at most `secs` seconds and
 /// `max_bytes` of pcapng, each packet cut at `snaplen` bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1016,29 +1109,34 @@ pub struct CaptureRequest {
 
 impl CaptureRequest {
     /// Why the request cannot be carried out as it is, if it cannot.
-    pub fn check(&self) -> Result<(), &'static str> {
+    pub fn check(&self) -> Result<(), String> {
+        const MB: u32 = 1_000_000;
         let f = &self.filter;
         if !crate::mac::is_station(self.mac) {
-            return Err("not a station's address");
+            return Err("not a station's address".into());
         }
         if !(1..=CAPTURE_SECS_MAX).contains(&self.secs) {
-            return Err("a capture lasts 1 to 600 s");
+            return Err(format!("a capture lasts 1 to {CAPTURE_SECS_MAX} s"));
         }
         if !(CAPTURE_BYTES_MIN..=CAPTURE_BYTES_MAX).contains(&self.max_bytes) {
-            return Err("a capture is 1 to 50 MB");
+            let (min, max) = (CAPTURE_BYTES_MIN / MB, CAPTURE_BYTES_MAX / MB);
+            return Err(format!("a capture is {min} to {max} MB"));
         }
         if self.snaplen < SNAPLEN_MIN {
-            return Err("the snaplen is 64 to 65535 bytes");
+            return Err(format!(
+                "the snaplen is {SNAPLEN_MIN} to {} bytes",
+                u16::MAX
+            ));
         }
         if f.port == Some(0) {
-            return Err("port 0 is no port");
+            return Err("port 0 is no port".into());
         }
         match f.proto {
             Some(FilterProto::Arp | FilterProto::Icmp) if f.port.is_some() => {
-                Err("a port goes with TCP or UDP")
+                Err("a port goes with TCP or UDP".into())
             }
             Some(FilterProto::Arp) if matches!(f.host, Some(IpAddr::V6(_))) => {
-                Err("ARP carries IPv4 addresses only")
+                Err("ARP carries IPv4 addresses only".into())
             }
             _ => Ok(()),
         }
@@ -1081,7 +1179,8 @@ pub struct CaptureState {
 }
 
 /// The most devices, offers and queries an AP's mDNS table holds
-/// (`u6e-guard`), which the controller holds of each AP too.
+/// (`u6e-guard`), which the controller holds of each AP too: a busy home's
+/// several times over, and half a frame when every name is at its longest.
 pub const MDNS_DEVICES: usize = 96;
 pub const MDNS_OFFERS: usize = 256;
 pub const MDNS_QUERIES: usize = 256;
@@ -1240,6 +1339,10 @@ pub fn radio(name: &str) -> Option<&'static str> {
     RADIOS.iter().copied().find(|r| *r == name)
 }
 
+/// The most bytes a [`SpectrumFrame`] takes on the link, its length prefix
+/// included: 256 bins, a byte each, and the rest twice over.
+pub const SPECTRUM_FRAME_MAX: usize = 600;
+
 /// One spectrum of a radio's own channel: the power in each FFT bin, the
 /// highest over the samples since the frame before.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1272,8 +1375,8 @@ pub struct RadioConfig {
     pub txpower_dbm: i8,
 }
 
-impl std::fmt::Debug for RadioConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for RadioConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RadioConfig")
             .field("radio", &self.radio)
             .field("text", &format_args!("<{} bytes>", self.text.len()))
@@ -1467,6 +1570,11 @@ mod tests {
         ] {
             assert_eq!(request(f).check(), Ok(()), "{f:?}");
         }
+        assert_eq!(ok(None, None, None).to_string(), "none");
+        assert_eq!(
+            ok(Some(FilterProto::Tcp), Some(443), v4).to_string(),
+            "tcp port 443 host 192.0.2.1"
+        );
         for f in [
             ok(Some(FilterProto::Arp), Some(53), None),
             ok(Some(FilterProto::Icmp), Some(53), None),

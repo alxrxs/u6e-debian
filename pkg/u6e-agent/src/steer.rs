@@ -4,6 +4,7 @@
 //! operator's (`command`) and the one before a Wi-Fi restart (`apply`).
 
 use u6e_proto::mac;
+use u6e_proto::msg::Band;
 
 use crate::neighbors::Element;
 use crate::stainfo::Answer;
@@ -125,19 +126,9 @@ fn covers(class: u8, channel: u8, to: &Element) -> bool {
         129 | 134 => 14,
         _ => 0,
     };
-    let comparable = class == to.op_class || only_20_mhz && band(class) == band(to.op_class);
+    let comparable =
+        class == to.op_class || only_20_mhz && Band::of_class(class) == Band::of_class(to.op_class);
     comparable && channel.abs_diff(to.channel) <= reach
-}
-
-/// The band of a global operating class (802.11-2024 Table E-4): 2.4, 5 or
-/// 6 GHz, or another.
-pub fn band(op_class: u8) -> u8 {
-    match op_class {
-        81..=84 => 0,
-        115..=130 => 1,
-        131..=137 => 2,
-        _ => 3,
-    }
 }
 
 #[cfg(test)]

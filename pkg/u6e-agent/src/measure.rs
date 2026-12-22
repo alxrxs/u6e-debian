@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use u6e_proto::msg::{
     Band, BeaconMode, BeaconReport, Event, EventKind, HEARD_MAX, HeardBss, LinkReport, Measure,
-    MeasureReport, Measurement,
+    MeasureReport, Measurement, SSID_MAX,
 };
 use u6e_proto::{mac, text};
 
@@ -78,7 +78,6 @@ const DECLINED: u8 = 0x07;
 /// a reported frame body holds before its elements.
 const FIXED: usize = 26;
 const BODY_FIXED: usize = 12;
-const SSID_MAX: usize = 32;
 const EID_SSID: u8 = 0;
 const EID_TPC_REPORT: u8 = 35;
 
@@ -186,13 +185,7 @@ fn heard(msg: &str) -> Option<Heard> {
 
 /// The bytes of `s`, hex of at most [`ELEMENT_MAX`] bytes.
 fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) || s.len() > 2 * ELEMENT_MAX {
-        return None;
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
-        .collect()
+    mac::unhex_all(s).filter(|b| b.len() <= ELEMENT_MAX)
 }
 
 /// The subelements of `b`, id and body each; an error for one that runs

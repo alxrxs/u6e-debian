@@ -42,7 +42,9 @@ pub fn decode(body: &[u8]) -> u16 {
 mod tests {
     use super::*;
     use crate::frame::{decode_frame, frame_body};
+    use crate::mac::unhex_all;
     use crate::msg::{AgentMsg, CtlMsg};
+    use crate::testing::HELLO_V0;
 
     #[test]
     fn the_frame_is_frozen() {
@@ -59,21 +61,9 @@ mod tests {
         }
     }
 
-    /// The first frame of an agent from before the version frame: its Hello,
-    /// as the 58e88f8 agent wrote it.
-    const HELLO_V0: &str =
-        "2100000000036170310b696d6167653a207465737404362e313204322e313105312e302e30";
-
-    fn unhex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
-
     #[test]
     fn anything_else_is_unversioned() {
-        let hello = unhex(HELLO_V0);
+        let hello = unhex_all(HELLO_V0).unwrap();
         let (body, _) = frame_body(&hello).unwrap().unwrap();
         assert_eq!(decode(body), UNVERSIONED);
         for body in [

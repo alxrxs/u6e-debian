@@ -39,7 +39,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use u6e_proto::delta::{self, Gap};
 use u6e_proto::msg::{
-    AgentMsg, Band, Binding, Bss, Command, CommandKind, CommandResult, ConfigApplied, CtlMsg,
+    self, AgentMsg, Band, Binding, Bss, Command, CommandKind, CommandResult, ConfigApplied, CtlMsg,
     Event, EventKind, Flows, Guard, GuardConfig, Hello, LimitState, Mechanism, RadioConfig, Rate,
     Snapshot, Station,
 };
@@ -64,7 +64,7 @@ use crate::roaming::Roaming;
 use crate::services::{self, Services};
 use crate::sessions::{self, Sessions};
 use crate::sleep_proxy;
-use crate::spectrum::{self, Limits, Scan, Stopped};
+use crate::spectrum::{Limits, Scan, Stopped};
 use crate::speedtest::SpeedTests;
 use crate::traffic::{self, Traffic};
 
@@ -1200,7 +1200,7 @@ impl State {
             // Frames go to the watchers apart from the changes: they are
             // not part of the view.
             AgentMsg::Spectrum(f) => {
-                if spectrum::RADIOS.contains(&f.radio.as_str()) {
+                if msg::radio(&f.radio).is_some() {
                     let key = format!("{ap}/{}", f.radio);
                     entry
                         .scans
@@ -1215,7 +1215,7 @@ impl State {
                 running,
                 reason,
             } => {
-                if !spectrum::RADIOS.contains(&radio.as_str()) {
+                if msg::radio(&radio).is_none() {
                     return Ok(());
                 }
                 let scan = entry.scans.entry(radio.clone()).or_default();
@@ -2063,7 +2063,7 @@ impl State {
         let flows = watched
             .filter_map(|a| a.flows.as_ref())
             .flat_map(|(f, _)| &f.clients);
-        let remote = flows.flat_map(|c| c.top.iter().map(names::remote));
+        let remote = flows.flat_map(|c| c.top.iter().map(|f| f.remote().0));
         self.names.due(own.chain(remote).collect::<Vec<_>>(), now)
     }
 

@@ -38,19 +38,17 @@ use u6e_proto::msg::{
     check_limits,
 };
 use u6e_proto::netdev::{self, port_of, vlan, wifi_port};
-use u6e_proto::shaper::{ClientSpec, Netdev, Outcome, Reply, Request, SOCKET, Spec, SsidSpec};
+use u6e_proto::shaper::{
+    ACKED_WITHIN, ClientSpec, Netdev, Outcome, Reply, Request, SOCKET, STATE, Spec, SsidSpec,
+};
 use u6e_proto::text;
 
 /// The longest a sync may take: a tree is about 2 ms a firmware node.
 const WAIT: Duration = Duration::from_secs(10);
-/// How long a sync that built the uplink's tree waits for the controller's
-/// acknowledgement; the helper waits 20 s for the confirmation.
-const CONFIRM_WAIT: Duration = Duration::from_secs(10);
 const COUNT_EVERY: Duration = Duration::from_secs(60);
 /// What a client moves in a direction while its class counts nothing
 /// before that direction is said not to be enforced.
 const UNCOUNTED: u64 = 1 << 20;
-const DETAIL_MAX: usize = 200;
 
 /// A sync that built the uplink's tree, waiting for its confirmation.
 struct Pending {
@@ -192,8 +190,8 @@ fn resolve(
     )
 }
 
-fn cut(s: String) -> String {
-    text::clean(&s).chars().take(DETAIL_MAX).collect()
+fn cut(s: &str) -> String {
+    text::clean_to(s, CommandResult::DETAIL_MAX)
 }
 
 impl Limits {
@@ -222,11 +220,7 @@ impl Limits {
         last: Option<&Snapshot>,
     ) -> CommandResult {
         if let Err(why) = check_limits(&limits) {
-            return CommandResult {
-                id,
-                ok: false,
-                detail: cut(format!("refused: {why}")),
-            };
+            return CommandResult::new(id, false, &format!("refused: {why}"));
         }
         // The same set again (each session's first) does not try again a
         // shaping that failed: only a changed set, or a changed AP, does.
@@ -256,11 +250,7 @@ impl Limits {
             count(LimitStatus::Refused),
             refused.map_or(String::new(), |r| format!(": {}", r.detail))
         );
-        CommandResult {
-            id,
-            ok: refused.is_none(),
-            detail: cut(detail),
-        }
+        CommandResult::new(id, refused.is_none(), &detail)
     }
 
     /// Whether the controller has given a set, which is kept.
@@ -286,7 +276,7 @@ impl Limits {
         if self
             .pending
             .as_ref()
-            .is_some_and(|p| p.since.elapsed() >= CONFIRM_WAIT)
+            .is_some_and(|p| p.since.elapsed() >= ACKED_WITHIN)
         {
             self.undone();
         }
@@ -327,9 +317,7 @@ impl Limits {
         let given = self.given.clone().unwrap_or_default();
         let (spec, waiting) = resolve(&given, snap, &netdevs(&self.net));
         // Nothing to make and nothing a helper left to undo: none is started.
-        if given.is_empty()
-            && self.synced.is_none()
-            && !self.socket.with_file_name("state").exists()
+        if given.is_empty() && self.synced.is_none() && !self.socket.with_file_name(STATE).exists()
         {
             self.synced = Some(spec);
             self.states.clear();
@@ -385,7 +373,7 @@ impl Limits {
                         LimitStatus::Refused,
                         "the shaper did not answer for it",
                     ),
-                    Err(e) => state(l.target.clone(), LimitStatus::Refused, cut(e.clone())),
+                    Err(e) => state(l.target.clone(), LimitStatus::Refused, cut(e)),
                 }
             })
             .collect();
@@ -486,7 +474,7 @@ impl Limits {
     /// When a waiting confirmation is to be looked at again.
     pub fn deadline(&self) -> Option<Instant> {
         let p = self.pending.as_ref()?;
-        Some((Instant::now() + Duration::from_millis(100)).min(p.since + CONFIRM_WAIT))
+        Some((Instant::now() + Duration::from_millis(100)).min(p.since + ACKED_WITHIN))
     }
 
     /// Confirms a sync once `unacked` (the link's bytes the controller has
@@ -506,7 +494,7 @@ impl Limits {
                     .failure
                     .note(Some(format!("the shaper's confirmation: {other:?}"))),
             }
-        } else if p.since.elapsed() >= CONFIRM_WAIT {
+        } else if p.since.elapsed() >= ACKED_WITHIN {
             self.undone();
         }
     }
@@ -539,7 +527,7 @@ fn from_outcome(o: &Outcome) -> LimitState {
     LimitState {
         target: o.target.clone(),
         status,
-        detail: cut(o.detail.clone()),
+        detail: cut(&o.detail),
         down_bytes: o.down_bytes,
         up_bytes: o.up_bytes,
     }
@@ -879,7 +867,7 @@ mod tests {
         assert!(rx.try_recv().is_err(), "no helper for nothing");
         assert!(matches!(l.update(), Some(AgentMsg::Limits(s)) if s.is_empty()));
         // A helper's state from before the agent restarted: it is undone.
-        fs::write(sock.with_file_name("state"), "").unwrap();
+        fs::write(sock.with_file_name(STATE), "").unwrap();
         let mut again = Limits::new(sock, sysfs(&t, &DEVS));
         again.command(2, Vec::new(), Some(&snap()));
         assert!(matches!(rx.recv().unwrap(), Request::Sync(s) if s.clients.is_empty()));
@@ -972,7 +960,7 @@ mod tests {
         let set = vec![limit(LimitTarget::Client(C1), None, Some(1_000))];
         l.command(1, set.clone(), Some(&snap()));
         let _ = rx.recv();
-        l.pending.as_mut().unwrap().since -= CONFIRM_WAIT;
+        l.pending.as_mut().unwrap().since -= ACKED_WITHIN;
         l.wrote();
         l.confirm(Ok(77));
         assert!(l.pending.is_none());
@@ -1014,7 +1002,7 @@ mod tests {
         // The session ends before the controller acknowledged anything.
         l.tick_away(&snap());
         assert!(l.pending.is_some(), "it waits its time");
-        l.pending.as_mut().unwrap().since -= CONFIRM_WAIT;
+        l.pending.as_mut().unwrap().since -= ACKED_WITHIN;
         l.tick_away(&snap());
         assert!(l.pending.is_none());
         assert!(l.states[0].detail.starts_with("undone"));

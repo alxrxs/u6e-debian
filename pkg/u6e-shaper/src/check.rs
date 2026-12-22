@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use u6e_proto::mac;
-use u6e_proto::msg::{CLIENT_LIMITS_MAX, Rate, SSID_LIMITS_MAX, SSID_MAX};
+use u6e_proto::msg::{CLIENT_LIMITS_MAX, Rate, SSID_LIMITS_MAX, check_ssid};
 use u6e_proto::netdev::{port_of, vap, vlan};
 use u6e_proto::shaper::Spec;
 
@@ -16,7 +16,7 @@ const PORTS_MAX: usize = 128;
 
 /// An SSID's own limit may be none at all (only its clients are limited).
 fn rate_ok(r: &Rate) -> bool {
-    *r == Rate::default() || r.valid()
+    *r == Rate::default() || r.check().is_ok()
 }
 
 /// Why `spec` is refused, if it is.
@@ -29,8 +29,9 @@ pub fn check(spec: &Spec) -> Result<(), String> {
     }
     let (mut names, mut vaps) = (BTreeSet::new(), BTreeSet::new());
     for s in &spec.ssids {
-        if s.ssid.is_empty() || s.ssid.len() > SSID_MAX || !names.insert(&s.ssid) {
-            return Err("an SSID is 1 to 32 bytes, each listed once".into());
+        check_ssid(&s.ssid)?;
+        if !names.insert(&s.ssid) {
+            return Err(format!("{:?}: listed twice", s.ssid));
         }
         if !rate_ok(&s.rate) {
             return Err(format!("{:?}: a rate out of range", s.ssid));
@@ -59,7 +60,7 @@ pub fn check(spec: &Spec) -> Result<(), String> {
                 mac::format(c.mac)
             ));
         }
-        if !c.rate.valid() || c.ssid >= spec.ssids.len() {
+        if c.rate.check().is_err() || c.ssid >= spec.ssids.len() {
             return Err(format!(
                 "{}: a rate out of range, or no such SSID",
                 mac::format(c.mac)

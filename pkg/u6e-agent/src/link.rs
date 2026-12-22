@@ -50,7 +50,7 @@ use u6e_proto::local::{poll, pollfd};
 use u6e_proto::log::Failures;
 use u6e_proto::msg::{
     AgentMsg, Command, CommandKind, CommandResult, ConfigApplied, CtlMsg, Event, Flows, Hello,
-    SignedConfig, Snapshot, manifest_line,
+    REDIAL_MAX, SILENCE, SignedConfig, Snapshot, manifest_line,
 };
 use u6e_proto::tls::{self, Identity};
 use u6e_proto::{PROTOCOL, delta, version};
@@ -68,7 +68,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// (`deadline`), so a controller that trickles cannot hold the link.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
-const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// The tick until the controller sets one: the estate's scrape interval.
 const TICK_DEFAULT: Duration = Duration::from_secs(15);
 const KEY_EVERY: Duration = Duration::from_secs(60);
@@ -83,8 +82,6 @@ const FLOWS_MIN: Duration = Duration::from_secs(10);
 const FLOWS_CONNS_PER_S: u64 = 30;
 /// An event this close to the next tick waits and rides in its record.
 const COALESCE: Duration = Duration::from_millis(50);
-/// The controller pings every 15 s; this long without a word is a dead session.
-const SILENCE: Duration = Duration::from_secs(60);
 const RING_CAP: usize = 256;
 
 /// What the link needs to reach and recognise the controller.
@@ -131,7 +128,7 @@ impl Config {
             hello,
             silence: SILENCE,
             io: IO_TIMEOUT,
-            backoff: BACKOFF_MIN..=BACKOFF_MAX,
+            backoff: BACKOFF_MIN..=REDIAL_MAX,
             spectrum: spectrum::SOCKET.into(),
             spectrum_limit: spectrum::LIMIT,
             guards: u6e_proto::guard::SOCKET.into(),

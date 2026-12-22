@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use u6e_proto::mac;
 use u6e_proto::msg::{
-    CommandKind, Limit, LimitState, LimitStatus, LimitTarget, Rate, SSID_MAX, check_limits,
+    CommandKind, Limit, LimitState, LimitStatus, LimitTarget, Rate, check_limits, check_ssid,
 };
 
 use crate::actions::{Ctx, Via, Web, refusal, user};
@@ -146,7 +146,7 @@ struct SsidBody {
 }
 
 /// The rate of a request; `None` for none at all (a limit cleared).
-fn parsed(down: Option<u32>, up: Option<u32>) -> Result<Option<Rate>, &'static str> {
+fn parsed(down: Option<u32>, up: Option<u32>) -> Result<Option<Rate>, String> {
     let r = Rate {
         down_kbit: down,
         up_kbit: up,
@@ -154,9 +154,7 @@ fn parsed(down: Option<u32>, up: Option<u32>) -> Result<Option<Rate>, &'static s
     if r == Rate::default() {
         return Ok(None);
     }
-    if !r.valid() {
-        return Err("a rate is 64 to 2000000 kbit/s");
-    }
+    r.check()?;
     Ok(Some(r))
 }
 
@@ -198,7 +196,7 @@ pub async fn set_client(
     };
     let r = match parsed(b.down_kbit, b.up_kbit) {
         Ok(r) => r,
-        Err(why) => return error(StatusCode::BAD_REQUEST, why),
+        Err(why) => return error(StatusCode::BAD_REQUEST, &why),
     };
     let ctx = Ctx {
         state: &web.state,
@@ -229,12 +227,12 @@ pub async fn set_ssid(Ext(web): Ext<Web>, req: HeaderMap, body: Bytes) -> Respon
             "not {\"ssid\", \"down_kbit\", \"up_kbit\"}",
         );
     };
-    if b.ssid.is_empty() || b.ssid.len() > SSID_MAX {
-        return error(StatusCode::BAD_REQUEST, "an SSID is 1 to 32 bytes");
+    if let Err(why) = check_ssid(&b.ssid) {
+        return error(StatusCode::BAD_REQUEST, &why);
     }
     let r = match parsed(b.down_kbit, b.up_kbit) {
         Ok(r) => r,
-        Err(why) => return error(StatusCode::BAD_REQUEST, why),
+        Err(why) => return error(StatusCode::BAD_REQUEST, &why),
     };
     let ssid = b.ssid;
     let ctx = Ctx {

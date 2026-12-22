@@ -336,7 +336,7 @@ mod tests {
     use std::thread;
 
     use u6e_proto::frame::{decode_frame, read_frame};
-    use u6e_proto::msg::SpectrumFrame;
+    use u6e_proto::msg::{SPECTRUM_FRAME_MAX, SpectrumFrame};
 
     use crate::radio::tests::{tree, writes};
     use crate::sample::tests::RECORDED;
@@ -491,9 +491,9 @@ mod tests {
     }
 
     /// A sample every 5 ms for 2 s: folded into at most 8 frames a second,
-    /// each within 600 B.
+    /// each within what the agent forwards.
     #[test]
-    fn frames_come_at_most_eight_a_second_each_within_600_bytes() {
+    fn frames_come_at_most_eight_a_second_each_within_its_bound() {
         let h = Helper::new();
         let mut c = h.connect();
         ask(&mut c, "start radio6");
@@ -511,7 +511,7 @@ mod tests {
                 buf.extend_from_slice(&chunk[..n]);
             }
             while let Some((msg, n)) = decode_frame::<AgentMsg>(&buf).unwrap() {
-                assert!(n <= 600, "{n} B");
+                assert!(n <= SPECTRUM_FRAME_MAX, "{n} B");
                 frames += usize::from(matches!(msg, AgentMsg::Spectrum(_)));
                 buf.drain(..n);
             }

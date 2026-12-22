@@ -39,7 +39,7 @@ use tokio::time::{Instant, interval_at, sleep, sleep_until, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use u6e_proto::frame::{decode_frame, frame_body, write_frame, zeroize};
-use u6e_proto::msg::{AgentMsg, CtlMsg, Hello};
+use u6e_proto::msg::{AgentMsg, CtlMsg, Hello, PING_EVERY, SILENCE};
 use u6e_proto::tls::{self, AllowedKeys};
 use u6e_proto::{PROTOCOL, version};
 
@@ -53,7 +53,7 @@ use crate::{captures, clean, macauth, speedtest};
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often a session pings, how long it waits for any word from the peer
-/// before dropping it (the agent keeps the same 60 s on its side), how long
+/// before dropping it (as long as the agent waits on its side), how long
 /// an operator waits for a command's result and an apply for an AP's answer
 /// to a configuration, when scans stop, how long a rollout's gate a
 /// restarted controller goes on with waits at least for the AP, how often
@@ -68,7 +68,8 @@ pub struct Timing {
     /// and its undo as long again.
     pub apply: Duration,
     pub spectrum: Limits,
-    /// Past the agent's longest redial (30 s) and a boot's tail.
+    /// Past the agent's longest redial (`msg::REDIAL_MAX`) and a boot's
+    /// tail.
     pub resume: Duration,
     pub reconcile: Duration,
     /// The longest a UI WebSocket is served: the page then connects again,
@@ -87,8 +88,8 @@ pub struct Timing {
 impl Default for Timing {
     fn default() -> Self {
         Timing {
-            ping: Duration::from_secs(15),
-            silence: Duration::from_secs(60),
+            ping: PING_EVERY,
+            silence: SILENCE,
             command: Duration::from_secs(5),
             apply: Duration::from_secs(300),
             spectrum: Limits::default(),

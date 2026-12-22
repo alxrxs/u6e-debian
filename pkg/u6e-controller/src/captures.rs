@@ -89,34 +89,6 @@ pub struct Captures {
     pub list: VecDeque<Capture>,
 }
 
-/// The filter as the events and the UI say it.
-pub fn describe(f: &CaptureFilter) -> String {
-    let mut parts = Vec::new();
-    if let Some(p) = f.proto {
-        parts.push(proto_name(p).to_owned());
-    }
-    if let Some(p) = f.port {
-        parts.push(format!("port {p}"));
-    }
-    if let Some(h) = f.host {
-        parts.push(format!("host {h}"));
-    }
-    if parts.is_empty() {
-        "none".into()
-    } else {
-        parts.join(" ")
-    }
-}
-
-fn proto_name(p: FilterProto) -> &'static str {
-    match p {
-        FilterProto::Tcp => "tcp",
-        FilterProto::Udp => "udp",
-        FilterProto::Icmp => "icmp",
-        FilterProto::Arp => "arp",
-    }
-}
-
 pub fn mechanism_name(m: CaptureMechanism) -> &'static str {
     match m {
         CaptureMechanism::Mirror => "mirror",
@@ -314,7 +286,7 @@ pub fn summary(c: &Capture) -> String {
             r.secs,
             r.max_bytes / 1_000_000,
             r.snaplen,
-            describe(&r.filter)
+            r.filter
         );
     }
     let how = c.mechanism.map_or("", |m| match m {
@@ -356,7 +328,7 @@ pub fn view(state: &State) -> Value {
             "secs": r.secs,
             "max_bytes": r.max_bytes,
             "snaplen": r.snaplen,
-            "filter": describe(&r.filter),
+            "filter": r.filter.to_string(),
             "running": c.running,
             "mechanism": c.mechanism.map(mechanism_name),
             "bytes": c.written,
@@ -388,14 +360,14 @@ struct StartBody {
 }
 
 /// The request a body asks for, checked as the AP checks it.
-fn request(m: [u8; 6], b: StartBody) -> Result<CaptureRequest, &'static str> {
+fn request(m: [u8; 6], b: StartBody) -> Result<CaptureRequest, String> {
     let proto = match b.filter.proto.as_deref() {
         None => None,
         Some("tcp") => Some(FilterProto::Tcp),
         Some("udp") => Some(FilterProto::Udp),
         Some("icmp") => Some(FilterProto::Icmp),
         Some("arp") => Some(FilterProto::Arp),
-        Some(_) => return Err("the protocol is tcp, udp, icmp or arp"),
+        Some(_) => return Err("the protocol is tcp, udp, icmp or arp".into()),
     };
     let r = CaptureRequest {
         id: 0,
@@ -434,7 +406,7 @@ pub async fn start(
     };
     let r = match request(m, b) {
         Ok(r) => r,
-        Err(why) => return error(StatusCode::BAD_REQUEST, why),
+        Err(why) => return error(StatusCode::BAD_REQUEST, &why),
     };
     let who = user(&req);
     let mut state = web.state.write();

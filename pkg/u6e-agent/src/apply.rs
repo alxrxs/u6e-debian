@@ -300,13 +300,8 @@ impl Apply {
             }
             Err(why) => done.detail = format!("refused: {why}"),
         }
-        if done.detail.len() > DETAIL_MAX {
-            let mut cut = DETAIL_MAX;
-            while !done.detail.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            done.detail.truncate(cut);
-        }
+        let cut = done.detail.floor_char_boundary(DETAIL_MAX);
+        done.detail.truncate(cut);
         done
     }
 
@@ -552,7 +547,7 @@ impl Apply {
             let Some(own) = targets.iter().find(|t| t.nr.bssid == bss.bssid) else {
                 continue;
             };
-            let band = steer::band(own.nr.op_class);
+            let band = Band::of_class(own.nr.op_class);
             let sta_cmd = format!("STA {}", mac::format(sta.mac));
             let answer = self.hostapd.request(&bss.ifname, &sta_cmd);
             let Some(client) = steer::Client::read(&answer, sta.mac) else {
@@ -562,7 +557,7 @@ impl Apply {
                 .iter()
                 .filter(|t| t.ssid == own.ssid && !ours.contains(&t.nr.bssid))
                 .filter_map(|t| Some((t.nr.op_class, client.request(&t.nr, true).ok()?)))
-                .max_by_key(|&(class, _)| steer::band(class) == band);
+                .max_by_key(|&(class, _)| Band::of_class(class) == band);
             if let Some((_, req)) = req {
                 asked += usize::from(ask(&mut self.hostapd, &bss.ifname, &req).is_ok());
             }

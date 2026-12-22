@@ -40,7 +40,7 @@ use tokio::time::interval;
 use u6e_proto::msg::{Flows, Snapshot};
 use u6e_proto::{file, mac};
 
-use crate::names::{self, Name};
+use crate::names::Name;
 use crate::sessions::unix_ms;
 use crate::state::Shared;
 use crate::store;
@@ -273,8 +273,7 @@ impl Traffic {
                 if new.total() == 0 {
                     continue;
                 }
-                let ip = names::remote(fl);
-                let port = if fl.client_is_src { fl.dport } else { fl.sport };
+                let (ip, port) = fl.remote();
                 let end = End {
                     ip,
                     proto: fl.proto,

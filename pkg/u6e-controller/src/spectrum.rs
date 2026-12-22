@@ -26,13 +26,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Bytes;
 use tokio::sync::broadcast;
-use u6e_proto::msg::{CtlMsg, SpectrumFrame};
+use u6e_proto::msg::{self, CtlMsg, SpectrumFrame};
 
 use crate::state::{Change, Shared, State};
 
-/// The radios that scan, by the names the image gives them; nothing else is
-/// ever asked of an AP.
-pub const RADIOS: [&str; 3] = ["radio24", "radio5", "radio6"];
 /// The version of the binary layout above.
 pub const LAYOUT: u8 = 1;
 /// Frames queued per watcher; one further behind skips to the newest.
@@ -171,12 +168,12 @@ impl Default for Scan {
 /// `<ap>/<radio>` as the UI names a radio, when the radio is one that scans.
 pub fn parse(key: &str) -> Option<(&str, &str)> {
     let (ap, radio) = key.split_once('/')?;
-    RADIOS.contains(&radio).then_some((ap, radio))
+    msg::radio(radio).map(|r| (ap, r))
 }
 
 /// One frame of `key` in the layout of the module's table. A key or a frame
 /// too long for its length field is cut short: neither ever is, the key being
-/// a configured AP and a radio, a frame at most 600 B.
+/// a configured AP and a radio, a frame within `SPECTRUM_FRAME_MAX`.
 pub fn encode(key: &str, f: &SpectrumFrame) -> Vec<u8> {
     let key = &key.as_bytes()[..key.len().min(usize::from(u8::MAX))];
     let bins = &f.bins[..f.bins.len().min(usize::from(u16::MAX))];
@@ -204,7 +201,7 @@ impl State {
         radio: &str,
         now: Instant,
     ) -> Result<broadcast::Receiver<Bytes>, &'static str> {
-        if !RADIOS.contains(&radio) {
+        if msg::radio(radio).is_none() {
             return Err("not a radio that scans");
         }
         let entry = self.aps.get_mut(ap).ok_or("not a configured AP")?;

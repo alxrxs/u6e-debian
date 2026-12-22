@@ -55,7 +55,7 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use u6e_proto::PROTOCOL;
 use u6e_proto::mac;
-use u6e_proto::msg::{LimitStatus, Radio, Snapshot, Station};
+use u6e_proto::msg::{LimitStatus, Radio, Snapshot, Station, radio};
 
 use crate::experience::{self, PARTS};
 use crate::limits::status_name;
@@ -64,7 +64,7 @@ use crate::roaming::{Answer, Kind};
 use crate::services::Table;
 use crate::sessions::Totals;
 use crate::sessions::unix_ms;
-use crate::spectrum::{RADIOS, Scan};
+use crate::spectrum::Scan;
 use crate::speedtest;
 use crate::state::{Ap, OUTCOMES, Shared, State, is_failure};
 use crate::view::{band, guard_name};
@@ -409,7 +409,7 @@ pub fn render(state: &State) -> String {
             let radios = a.snapshot.iter().flat_map(|s| &s.radios);
             let radios: BTreeSet<&str> = radios
                 .map(|r| r.phy.as_str())
-                .filter(|r| RADIOS.contains(r))
+                .filter(|r| radio(r).is_some())
                 .chain(a.scans.keys().map(String::as_str))
                 .collect();
             for radio in radios {

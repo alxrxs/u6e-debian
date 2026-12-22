@@ -53,7 +53,7 @@ mod bao;
 #[path = "common/keys.rs"]
 mod keys;
 
-use u6e_proto::testing::TestDir;
+use u6e_proto::testing::{HELLO_V0, TestDir};
 
 use keys::{KEY_AP1, KEY_AP2, KEY_CONTROLLER, KEY_SIGNING};
 
@@ -1583,18 +1583,8 @@ fn ws_refuses_another_sites_page() {
     assert!(ok.recv()["key"].is_object());
 }
 
-fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-        .collect()
-}
-
-/// The first two frames of the agent deployed before the version frame
-/// (58e88f8, protocol 0): its Hello and a key frame whose Station lacks the
-/// rate modes of 828aeae, as that agent's own u6e-proto (`write_frame`)
-/// encodes them.
-const HELLO_V0: &str = "2100000000036170310b696d6167653a207465737404362e313204322e313105312e302e30";
+/// The second frame of the agent whose first is [`HELLO_V0`]: a key frame
+/// whose stations have no rate modes, as that agent wrote it.
 const KEY_V0: &str = "640000000101901cfa01c09a0c25010363707598e605010470687930012450f823a1904ec413e807f403010105776c616e3002000000100105477565737404706879302a0102000000000100cacac0c407f1f72764c801030188b404aca5050708e807d00f003c2a";
 
 /// What the log says of `ap` until it has been quiet for a while.
@@ -1609,7 +1599,9 @@ fn lines_of(log: &Receiver<String>, ap: &str) -> Vec<String> {
 fn an_unversioned_agent_is_turned_away_once() {
     let dir = TestDir::new();
     let b = spawn_binary(&dir);
-    let opening = [unhex(HELLO_V0), unhex(KEY_V0)].concat();
+    let opening = [HELLO_V0, KEY_V0]
+        .map(|h| mac::unhex_all(h).unwrap())
+        .concat();
     // An old agent redials after each session; every one is turned away.
     for _ in 0..5 {
         let mut a = Agent::dial(b.agents, KEY_AP1).unwrap();

@@ -43,6 +43,13 @@ pub fn clean(s: &str) -> String {
         .collect()
 }
 
+/// `s` cleaned and cut to at most `max` bytes, at a character.
+pub fn clean_to(s: &str, max: usize) -> String {
+    let mut out = clean(s);
+    out.truncate(out.floor_char_boundary(max));
+    out
+}
+
 /// `s` cleaned in place, its line breaks kept (an image's manifest).
 pub fn clean_lines(s: &mut String) {
     if s.chars()
@@ -100,6 +107,9 @@ mod tests {
         let mut m = "image: x\u{2066}\nkernel: y\u{1b}".to_owned();
         clean_lines(&mut m);
         assert_eq!(m, "image: x\nkernel: y");
+        // Cut once clean, at a character.
+        assert_eq!(clean_to("\u{200B}aéé", 4), "aé");
+        assert_eq!(clean_to("aé", 4), "aé");
         // Letters of every script stay.
         assert_eq!(clean("Ștefan-ﺭ-日本-é"), "Ștefan-ﺭ-日本-é");
     }

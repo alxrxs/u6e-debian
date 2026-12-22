@@ -197,9 +197,12 @@ mod tests {
         assert!(median(&f) >= median(&quiet) + 10, "{}", median(&f));
         let top = *f.bins.iter().max().unwrap();
         assert!((-100..=-80).contains(&top), "{top}");
-        // Postcard: the frame fits the 600 B a frame may take on the wire.
         let mut wire = Vec::new();
         u6e_proto::frame::write_frame(&mut wire, &u6e_proto::msg::AgentMsg::Spectrum(f)).unwrap();
-        assert!(wire.len() <= 600, "{}", wire.len());
+        assert!(
+            wire.len() <= u6e_proto::msg::SPECTRUM_FRAME_MAX - 4,
+            "{}",
+            wire.len()
+        );
     }
 }

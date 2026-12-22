@@ -115,16 +115,14 @@ use u6e_controller::stage::Stage;
 use u6e_proto::frame::{decode_frame, frame_body, write_frame};
 use u6e_proto::msg::{
     AgentMsg, Band, Bss, CaptureState, CommandKind, CommandResult, ConfigApplied, CtlMsg, Event,
-    EventKind, Flows, Guard, Hello, Limit, Measure, Measurement, Mechanism, PowerLimit, Radio,
-    RadioApplied, RateMode, Snapshot, SpectrumFrame, Station, Temp, Violation,
+    EventKind, Flows, Guard, Hello, Limit, Measure, Measurement, Mechanism, PowerLimit, RADIOS,
+    Radio, RadioApplied, RateMode, Snapshot, SpectrumFrame, Station, Temp, Violation,
 };
 use u6e_proto::tls::{self, Identity};
 use u6e_proto::{PROTOCOL, delta, mac, version};
 
 /// The script's length; it starts over after.
 const CYCLE: f64 = 120.0;
-/// The radios by index, named after their band as the image names them.
-const RADIOS: [&str; 3] = ["radio24", "radio5", "radio6"];
 const NOISE: [i8; 3] = [-92, -95, -96];
 /// Airtime other networks and interference take on each band, in percent.
 const FOREIGN_BUSY: [f64; 3] = [24.0, 5.0, 0.8];
@@ -1423,9 +1421,13 @@ async fn agent(
                 }
                 CtlMsg::WantFlows { full } => send(&mut wr, &flows(&mut flows_seq, full)).await?,
                 CtlMsg::Command(cmd) => {
-                    if let CommandKind::SpeedTest { secs, .. } = cmd.kind {
-                        let secs = secs.min(speedtest_bounds());
-                        let detail = format!("started: {secs} s and 2048 MiB each way at most");
+                    if let CommandKind::SpeedTest { secs, max_bytes } = cmd.kind {
+                        let (time, bytes) = u6e_proto::speedtest::bounds(secs, max_bytes);
+                        let detail = format!(
+                            "started: {} s and {} MiB each way at most",
+                            time.as_secs(),
+                            bytes >> 20
+                        );
                         let r = CommandResult {
                             id: cmd.id,
                             ok: true,
@@ -1433,7 +1435,8 @@ async fn agent(
                         };
                         send(&mut wr, &AgentMsg::Result(r)).await?;
                         tokio::spawn(async move {
-                            if let Err(e) = speedtest::run(addr, pem, ap, cmd.id, secs).await {
+                            if let Err(e) = speedtest::run(addr, pem, ap, cmd.id, time, bytes).await
+                            {
                                 eprintln!("replay: ap{}: speed test: {e}", ap + 1);
                             }
                         });
@@ -1613,11 +1616,6 @@ async fn agent(
             n = read(&mut rd, &mut chunk) => buf.extend_from_slice(&chunk[..n?]),
         }
     }
-}
-
-/// The longest a speed test's direction runs, as the agent holds it.
-fn speedtest_bounds() -> u8 {
-    u6e_proto::speedtest::SECS_MAX
 }
 
 async fn read<R: AsyncRead + Unpin>(r: &mut R, chunk: &mut [u8]) -> io::Result<usize> {

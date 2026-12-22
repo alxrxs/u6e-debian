@@ -51,7 +51,6 @@ use u6e_proto::msg::{
 };
 
 use crate::experience;
-use crate::names;
 use crate::policy::{ConfigId, Phase};
 use crate::services;
 use crate::sessions::Session;
@@ -147,11 +146,7 @@ fn opener(f: &Flow) -> Option<&'static str> {
     if !matches!(f.proto, 6 | 17 | 132) {
         return None;
     }
-    let (client, remote) = if f.client_is_src {
-        (f.sport, f.dport)
-    } else {
-        (f.dport, f.sport)
-    };
+    let ((_, client), (_, remote)) = (f.client(), f.remote());
     match (client >= EPHEMERAL, remote >= EPHEMERAL) {
         (true, false) => Some("client"),
         (false, true) => Some("remote"),
@@ -177,7 +172,7 @@ fn flow(state: &State, f: &Flow) -> Value {
         "client_is_src": f.client_is_src,
         "opened": opener(f),
     });
-    if let Some(n) = state.dns_name(&names::remote(f)) {
+    if let Some(n) = state.dns_name(&f.remote().0) {
         o["remote_name"] = n.name.clone().into();
         o["remote_confirmed"] = n.confirmed.into();
     }

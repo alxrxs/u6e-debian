@@ -44,6 +44,12 @@ pub fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
+/// The bytes of `s`, an even number of hex digits, in either case.
+pub fn unhex_all(s: &str) -> Option<Vec<u8>> {
+    // An odd one leaves a last chunk that is no pair.
+    s.as_bytes().chunks(2).map(byte).collect()
+}
+
 /// The byte of two hex digits; `u8::from_str_radix` would also take a sign.
 fn byte(pair: &[u8]) -> Option<u8> {
     let digit = |c: u8| char::from(c).to_digit(16);
@@ -110,5 +116,10 @@ mod tests {
         assert_eq!(unhex::<32>(&format!("+f{}", &hex[2..])), None);
         assert_eq!(unhex::<32>(&format!("-f{}", &hex[2..])), None);
         assert_eq!(unhex::<0>(""), Some([]));
+        assert_eq!(unhex_all("00fF"), Some(vec![0, 0xff]));
+        assert_eq!(unhex_all(""), Some(vec![]));
+        for bad in ["0", "00f", "+f", "0é"] {
+            assert_eq!(unhex_all(bad), None, "{bad}");
+        }
     }
 }

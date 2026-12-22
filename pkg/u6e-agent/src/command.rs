@@ -44,7 +44,6 @@ use crate::{collect, events, steer};
 const BTM_WAIT: Duration = Duration::from_secs(3);
 /// "Deauthenticated because sending STA is leaving": the client may come back.
 const KICK_REASON: u16 = 3;
-const DETAIL_MAX: usize = 200;
 const NOT_HERE: &str = "not associated here";
 /// The most blocks a sync may set: each one is a request to every BSS.
 pub const SYNC_MAX: usize = 1024;
@@ -101,11 +100,7 @@ impl Commands {
             Ok(d) => (true, d),
             Err(d) => (false, d),
         };
-        CommandResult {
-            id: c.id,
-            ok,
-            detail: detail.chars().take(DETAIL_MAX).collect(),
-        }
+        CommandResult::new(c.id, ok, &detail)
     }
 
     fn carry_out(&mut self, id: u64, kind: &CommandKind, last: Option<&Snapshot>) -> Outcome {
@@ -1414,7 +1409,7 @@ pub mod tests {
         let mut r = Rig::new(|_, _| Some("x".repeat(500)));
         let res = r.run(CommandKind::Kick { mac: STA });
         assert!(!res.ok);
-        assert_eq!(res.detail.chars().count(), DETAIL_MAX);
+        assert_eq!(res.detail.len(), CommandResult::DETAIL_MAX);
         assert!(res.detail.starts_with("wlan5-1: xxx"));
     }
 

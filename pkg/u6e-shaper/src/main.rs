@@ -27,7 +27,7 @@ use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 use std::{env, process};
 
@@ -36,19 +36,19 @@ use serde::de::DeserializeOwned;
 use u6e_proto::file;
 use u6e_proto::frame::{read_frame, write_frame};
 use u6e_proto::local;
-use u6e_proto::shaper::{CONFIRM_SECS, Reply, Request};
+use u6e_proto::shaper::{CONFIRM_SECS, Reply, Request, SOCKET, STATE};
 
 use apply::State;
 use host::{Host, System};
 
-/// The helper's directory: its lock, its state and a sync's pending state.
-const DIR: &str = "/run/u6e-shaper";
 /// How long the agent may take to send its request.
 const REQUEST_WAIT: Duration = Duration::from_secs(10);
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let dir = PathBuf::from(DIR);
+    // The helper's directory: its socket, its lock, its state and a sync's
+    // pending state.
+    let dir = Path::new(SOCKET).with_file_name("");
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["serve"] => serve(&dir),
         ["revert"] => {
@@ -77,7 +77,7 @@ fn serve(dir: &Path) -> io::Result<()> {
 /// Answers `req` on `conn`, with the helper's lock held.
 fn handle<H: Host>(h: &mut H, dir: &Path, conn: &mut UnixStream, req: Request) -> io::Result<()> {
     revert_pending(h, dir)?;
-    let cur: State = load(&dir.join("state"))?.unwrap_or_default();
+    let cur: State = load(&dir.join(STATE))?.unwrap_or_default();
     let away = matches!(req, Request::SyncAway(_));
     match req {
         Request::Sync(spec) | Request::SyncAway(spec) => {
@@ -89,7 +89,7 @@ fn handle<H: Host>(h: &mut H, dir: &Path, conn: &mut UnixStream, req: Request) -
                     return write_frame(conn, &Reply::Refused(why));
                 }
             };
-            store(&dir.join("state"), &synced.state)?;
+            store(&dir.join(STATE), &synced.state)?;
             if !synced.built {
                 remove(&dir.join("pending"))?;
             }
@@ -128,7 +128,7 @@ fn revert_pending<H: Host>(h: &mut H, dir: &Path) -> io::Result<()> {
         return Ok(());
     };
     let back = apply::revert(h, &prev);
-    store(&dir.join("state"), &back)?;
+    store(&dir.join(STATE), &back)?;
     remove(&dir.join("pending"))?;
     eprintln!("u6e-shaper: the shaping before the last sync is back");
     Ok(())
@@ -219,7 +219,7 @@ mod tests {
         assert_eq!(got[1], Reply::Done);
         assert!(h.roots.contains("lan"));
         assert!(!d.path().join("pending").exists());
-        let state: State = load(&d.path().join("state")).unwrap().unwrap();
+        let state: State = load(&d.path().join(STATE)).unwrap().unwrap();
         assert_eq!(state.trees.len(), 3);
     }
 
@@ -234,7 +234,7 @@ mod tests {
         assert!(matches!(&got[0], Reply::Synced { confirm: true, .. }));
         assert!(h.roots.is_empty() && h.classes.is_empty() && h.table.is_none());
         assert!(!d.path().join("pending").exists());
-        let state: State = load(&d.path().join("state")).unwrap().unwrap();
+        let state: State = load(&d.path().join(STATE)).unwrap().unwrap();
         assert_eq!(state, apply::revert(&mut Fake::new(), &State::default()));
     }
 
@@ -258,7 +258,7 @@ mod tests {
         store(&d.path().join("pending"), &before).unwrap();
         // What the dead sync built.
         let dead = apply::sync(&mut h, &before, &spec(), false).unwrap().state;
-        store(&d.path().join("state"), &dead).unwrap();
+        store(&d.path().join(STATE), &dead).unwrap();
         assert!(!h.roots.is_empty());
         revert_pending(&mut h, d.path()).unwrap();
         assert!(h.roots.is_empty() && h.table.is_none());
@@ -276,7 +276,7 @@ mod tests {
         let state = apply::sync(&mut h, &State::default(), &spec(), false)
             .unwrap()
             .state;
-        store(&d.path().join("state"), &state).unwrap();
+        store(&d.path().join(STATE), &state).unwrap();
         let got = exchange(&mut h, d.path(), Request::Counters, replies);
         let [Reply::Counters(c)] = &got[..] else {
             panic!("{got:?}")

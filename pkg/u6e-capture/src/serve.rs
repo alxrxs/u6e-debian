@@ -27,8 +27,7 @@ use u6e_proto::frame::{read_frame, write_frame};
 use u6e_proto::local::{poll, pollfd};
 use u6e_proto::mac;
 use u6e_proto::msg::{
-    AgentMsg, CHUNK_MAX, CaptureChunk, CaptureFilter, CaptureMechanism, CaptureRequest,
-    CaptureState, FilterProto,
+    AgentMsg, CHUNK_MAX, CaptureChunk, CaptureMechanism, CaptureRequest, CaptureState,
 };
 use u6e_proto::netdev::wifi_port;
 use u6e_proto::packet::PacketSocket;
@@ -123,30 +122,6 @@ fn state(
     })
 }
 
-/// The filter as the file's header names it.
-fn describe(f: &CaptureFilter) -> String {
-    let mut parts = Vec::new();
-    if let Some(p) = f.proto {
-        parts.push(match p {
-            FilterProto::Tcp => "tcp".to_owned(),
-            FilterProto::Udp => "udp".into(),
-            FilterProto::Icmp => "icmp".into(),
-            FilterProto::Arp => "arp".into(),
-        });
-    }
-    if let Some(p) = f.port {
-        parts.push(format!("port {p}"));
-    }
-    if let Some(h) = f.host {
-        parts.push(format!("host {h}"));
-    }
-    if parts.is_empty() {
-        "none".into()
-    } else {
-        parts.join(" ")
-    }
-}
-
 /// Serves the capture `conn` asks for; `stop` (a signalfd) ends it early.
 pub fn run(cfg: &Config, mut conn: UnixStream, stop: RawFd) -> io::Result<()> {
     conn.set_read_timeout(Some(AGENT_WAIT))?;
@@ -156,7 +131,7 @@ pub fn run(cfg: &Config, mut conn: UnixStream, stop: RawFd) -> io::Result<()> {
         write_frame(conn, &state(req.id, false, None, format!("refused: {why}")))
     };
     if let Err(why) = req.check() {
-        return refuse(&mut conn, why.into());
+        return refuse(&mut conn, why);
     }
     let Some(_lock) = try_lock(&cfg.paths)? else {
         return refuse(&mut conn, "another capture runs on this AP".into());
@@ -185,7 +160,7 @@ pub fn run(cfg: &Config, mut conn: UnixStream, stop: RawFd) -> io::Result<()> {
         req.secs,
         req.max_bytes,
         req.snaplen,
-        describe(&req.filter),
+        req.filter,
         c.held >> 10,
         how_said(how)
     );
@@ -300,7 +275,7 @@ impl Capture {
             cfg.host,
             mac::format(req.mac),
             req.secs,
-            describe(&req.filter),
+            req.filter,
             how_said(how)
         );
         c.chunk = pcapng::section(&comment);

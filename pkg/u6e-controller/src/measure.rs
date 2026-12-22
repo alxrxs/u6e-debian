@@ -320,21 +320,11 @@ pub fn end(state: &mut State, ap: Option<&str>, now: Instant) {
     }
 }
 
-/// The band of a global operating class (IEEE 802.11-2020, table E-4).
-fn band_of(op_class: u8) -> Option<Band> {
-    match op_class {
-        81..=84 => Some(Band::B24),
-        115..=130 => Some(Band::B5),
-        131..=137 => Some(Band::B6),
-        _ => None,
-    }
-}
-
 /// One BSS a client heard, named by the AP and BSS of the site's it is.
 fn heard_json(state: &State, h: &HeardBss) -> Value {
     let mut o = json!({
         "bssid": mac::format(h.bssid),
-        "band": band_of(h.op_class).map(crate::view::band),
+        "band": Band::of_class(h.op_class).map(crate::view::band),
         "op_class": h.op_class,
         "channel": h.channel,
         "rcpi_dbm": rcpi_dbm(h.rcpi),

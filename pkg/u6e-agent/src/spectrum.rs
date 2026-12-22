@@ -7,7 +7,7 @@
 //! limit (10 minutes).
 //!
 //! Whatever the helper sends, the agent forwards at most [`FRAMES_PER_S`]
-//! frames a second per radio, each within [`FRAME_MAX`], and holds at most
+//! frames a second per radio, each within [`SPECTRUM_FRAME_MAX`], and holds at most
 //! [`INBUF_MAX`] of a frame not yet whole.
 
 use std::io::{ErrorKind, Read, Write};
@@ -17,15 +17,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use u6e_proto::frame::{decode_frame, write_frame};
-use u6e_proto::msg::{AgentMsg, radio};
+use u6e_proto::msg::{AgentMsg, SPECTRUM_FRAME_MAX, radio};
 
 /// The helper's socket.
 pub const SOCKET: &str = "/run/u6e-spectral/sock";
 /// A scan's longest run; the controller may start another.
 pub const LIMIT: Duration = Duration::from_secs(600);
 pub const FRAMES_PER_S: u32 = 10;
-/// The largest frame forwarded, its length prefix included.
-pub const FRAME_MAX: usize = 600;
 const INBUF_MAX: usize = 4 << 10;
 /// Reads of one connection per call: a helper that sends without pause
 /// cannot hold the link.
@@ -193,7 +191,7 @@ impl Scan {
             used += n;
             match msg {
                 AgentMsg::Spectrum(f) if f.radio == self.radio => {
-                    if n <= FRAME_MAX && self.budget(now) {
+                    if n <= SPECTRUM_FRAME_MAX && self.budget(now) {
                         msgs.push(AgentMsg::Spectrum(f));
                     }
                 }

@@ -184,12 +184,7 @@ fn unescape(s: &str) -> String {
 /// A field as kept: one line, without control or format characters, within
 /// [`FIELD_MAX`] bytes.
 fn field(s: &str) -> String {
-    let mut out = text::clean(s);
-    if out.len() > FIELD_MAX {
-        let cut = (0..=FIELD_MAX).rev().find(|&i| out.is_char_boundary(i));
-        out.truncate(cut.unwrap_or(0));
-    }
-    out
+    text::clean_to(s, FIELD_MAX)
 }
 
 /// An X.509 time, `YYMMDDHHMMSSZ` (UTCTime, years 1950 to 2049) or
