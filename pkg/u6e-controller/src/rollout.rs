@@ -110,13 +110,10 @@ fn default_user() -> String {
 impl File {
     pub fn check(self) -> Result<Settings, String> {
         if !(1..=GATE_MAX.as_secs()).contains(&self.gate_secs) {
-            return Err(format!(
-                "rollouts: gate_secs is not from 1 to {}",
-                GATE_MAX.as_secs()
-            ));
+            return Err(format!("gate_secs is not from 1 to {}", GATE_MAX.as_secs()));
         }
         if self.keep == 0 {
-            return Err("rollouts: keep must be at least 1".into());
+            return Err("keep must be at least 1".into());
         }
         let paths = [
             &self.images,
@@ -126,14 +123,14 @@ impl File {
         ];
         // They go into ssh's command line.
         for p in paths {
-            u6e_git::check_path(p).map_err(|e| format!("rollouts: {e}"))?;
+            u6e_git::check_path(p)?;
         }
         let user = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
         if self.stock_user.is_empty()
             || self.stock_user.starts_with('-')
             || !self.stock_user.chars().all(user)
         {
-            return Err("rollouts: stock_user is not a plain user name".into());
+            return Err("stock_user is not a plain user name".into());
         }
         Ok(Settings {
             images: self.images,

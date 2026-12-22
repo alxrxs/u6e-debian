@@ -46,11 +46,11 @@ impl File {
                 || b.chars().any(char::is_control))
         {
             return Err(format!(
-                "ui.brand is not 1 to {BRAND_MAX} characters without control characters"
+                "brand is not 1 to {BRAND_MAX} characters without control characters"
             ));
         }
         if self.theme.as_ref().is_some_and(|t| !t.is_absolute()) {
-            return Err("ui.theme is not an absolute path".into());
+            return Err("theme is not an absolute path".into());
         }
         Ok(Settings {
             brand: self.brand,

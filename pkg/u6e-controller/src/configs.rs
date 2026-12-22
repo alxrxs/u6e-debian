@@ -64,7 +64,7 @@ fn default_state() -> PathBuf {
 impl File {
     pub fn check(self) -> Result<Settings, String> {
         if !self.signing_key.is_absolute() || !self.state.is_absolute() {
-            return Err("configs: signing_key and state must be absolute paths".into());
+            return Err("signing_key and state must be absolute paths".into());
         }
         Ok(Settings {
             signing_key: self.signing_key,

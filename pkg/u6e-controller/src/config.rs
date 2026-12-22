@@ -1,123 +1,16 @@
-//! The controller's configuration file: where it listens, its key, the APs it
-//! admits, each by the Ed25519 public key it pins, the host name its agent
-//! must name itself by (the AP's name unless set) and the address its SSH
-//! answers on (which rollouts stage it through), and what the operator
-//! actions need: the origin the UI is served at (required), the group allowed
-//! to act, and where the decisions are kept; the local socket root's commands
-//! reach it on (`local`); in `[configs]`, the signing of live Wi-Fi
-//! configurations (`configs`), and in `[rollouts]`, the kept images and their
-//! rollouts (`rollout`), each off without its section; in `[rf]`, the RF
-//! planner's (`rf::config`), without which it is off; in `[leases]`, the
-//! DHCP nodes' node exporters the clients' leases are read from (`leases`),
-//! over mutual TLS with `tls = true`, none without it; in `[radius]`, the
-//! Lokis the RADIUS servers' log is read from (`radius`, one, or several
-//! taken in turn when one fails), over mutual TLS with `tls = true`,
-//! RADIUS's side of the clients' timelines missing without it; in
-//! `[monitoring_tls]`, the host's monitoring certificate those two present
-//! (`mtls`): the chain (leaf first), its key and the CA bundle every peer
-//! is verified against, and the DNS names of the scrapers `/metrics` is
-//! then served to over mutual TLS alone (`metrics_clients`, plain HTTP
-//! while none is listed); where the clients' sessions and timelines are
-//! kept (`history_path`, `sessions`), and their traffic (`traffic_path`,
-//! `traffic`); the signal below which a client another AP heard better is
-//! sticky (`sticky_dbm`,
-//! `roaming`, −72 dBm unless set); where the client captures' files are kept
-//! (`captures_path`, `captures`); in `[limits]`, the site's per-SSID rate
-//! limits, which an
-//! admin's limit of the same SSID overrides (`limits`); and, in `[guards]`,
-//! the VLANs the APs' client guards
-//! enforce on (only with `[leases]`: without the seed of the leases a client
-//! that roamed in is unknown to its new AP), the clients with a static
-//! address, and the site's DHCP servers and relays, whose acknowledgements
-//! alone bind addresses; the guards only report without it; and, in
-//! `[presence]`, the devices whose joining and leaving the Wi-Fi go to Home
-//! Assistant as events (`presence`): its `https://` address, the CA bundle
-//! its certificate chains to (the system's unless set), the file of its
-//! long-lived token, the minutes unseen that make a leave
-//! (`leave_after_secs`, 300 unless set, 60 to 3600) and the devices, each
-//! by MAC and a name of lower case letters, digits and `_`; none without it;
-//! and, in `[mac_auth]`, RADIUS's MAC authentication mapping admins edit
-//! (`macauth`): OpenBao's `https://` address, its CA bundle (the system's
-//! unless set), the file of the token it is read and written with, the
-//! KV-v2 mount (`secret` unless set) and path, the VLANs an admin may put a
-//! device in, the SSIDs whose clients MAC authentication places, the most
-//! entries the mapping may hold (`entries_max`, 512 unless set); the
-//! mapping is not shown or edited without it; and, in `[ui]`, the web UI's
-//! branding (`theme`): the name shown before "Wi-Fi" (`brand`) and the
-//! directory of the operator's theme served at `/theme/` (`theme`), the
-//! built-in look without it.
+//! The controller's configuration file, read and checked whole before
+//! anything starts: a key it does not know, a value out of its range or two
+//! that contradict each other stop the controller with what is wrong and
+//! where. The README has every key with its default and its meaning.
 //!
-//! ```toml
-//! listen_agents = "[::]:8443"
-//! listen_http = "[::]:8080"
-//! listen_metrics = "[::]:9810"
-//! key = "/etc/wifi-controller/key.pem"
-//! public_origin = "https://wifi.example.org"
-//! admin_group = "wifi-admins"
-//! policy_path = "/var/lib/wifi-controller/policy.json"
-//! history_path = "/var/lib/wifi-controller/history"
-//! traffic_path = "/var/lib/wifi-controller/traffic"
-//! sticky_dbm = -72
-//! captures_path = "/var/lib/wifi-controller/captures"
-//! socket = "/run/wifi-controller/sock"
-//!
-//! [aps.ap1]
-//! public_key = "<64 lowercase hex digits>"
-//! hostname = "u6e-ap1"
-//! address = "192.0.2.16"
-//!
-//! [configs]
-//! signing_key = "/etc/wifi-controller/signing-key.pem"
-//!
-//! [rollouts]
-//! root_key = "/etc/wifi-controller/ap-root-key"
-//! stock_password = "/etc/wifi-controller/ap-stock-password"
-//! known_hosts = "/etc/wifi-controller/ap-known-hosts"
-//!
-//! [leases]
-//! exporters = ["dhcp1.example.org:9100", "[2001:db8::53]:9100"]
-//! tls = true
-//!
-//! [radius]
-//! loki = ["logs1.example.org:3100", "logs2.example.org:3100"]
-//! selector = '{job="radius-auth"}'
-//! tls = true
-//!
-//! [monitoring_tls]
-//! cert = "/etc/ssl/monitoring/fullchain.pem"
-//! key = "/etc/ssl/monitoring/key.pem"
-//! ca = "/etc/ssl/monitoring/chain.pem"
-//! metrics_clients = ["prometheus1.example.org", "prometheus2.example.org"]
-//!
-//! [limits]
-//! ssids = [{ ssid = "guest", down_kbit = 50000, up_kbit = 10000 }]
-//!
-//! [guards]
-//! enforce = [42]
-//! static = [{ mac = "02:00:00:00:00:01", ip = "192.0.2.5" }]
-//! dhcp_servers = ["192.0.2.53"]
-//! dhcp_relays = ["192.0.2.2", "198.51.100.2"]
-//!
-//! [presence]
-//! url = "https://ha.example.org"
-//! token = "/etc/wifi-controller/ha-token"
-//! devices = [{ mac = "02:00:00:00:00:01", name = "phone_alice" }]
-//!
-//! [mac_auth]
-//! url = "https://bao.example.org"
-//! token = "/run/bao-approle/wifi-controller/token"
-//! path = "mac-auth"
-//! vlans = [42, 43]
-//! ssids = ["iot"]
-//!
-//! [ui]
-//! brand = "Example Org"
-//! theme = "/etc/wifi-controller/theme"
-//! ```
+//! The sections a module alone reads (`[configs]`, `[rollouts]`, `[rf]`,
+//! `[ui]`) are checked by it; the others, which share servers, MACs or the
+//! monitoring certificate, here.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -420,6 +313,26 @@ fn default_entries_max() -> usize {
     macauth::ENTRIES_MAX
 }
 
+/// The longest host name an agent may give: Linux's own bound.
+const HOSTNAME_MAX: usize = 64;
+/// Above, a client well served would be called sticky; below, one hardly has
+/// a link left.
+const STICKY_DBM: RangeInclusive<i8> = -90..=-50;
+/// The scrapers admitted: each name is tried at every handshake.
+const SCRAPERS_MAX: usize = 16;
+/// The Lokis tried in turn, each for 10 s at most, by a read due every minute.
+const LOKIS_MAX: usize = 8;
+/// A device away for less than a minute may be roaming; for more than an
+/// hour, its session has ended anyway.
+const LEAVE_SECS: RangeInclusive<u64> = 60..=3600;
+/// The longest name of a device, which Home Assistant puts in an entity's id.
+const DEVICE_NAME_MAX: usize = 64;
+/// The VLANs an admin is offered, a page's list of them.
+const VLANS_MAX: usize = 64;
+/// What `entries_max` may be: more entries would not fit the largest answer
+/// read of OpenBao.
+const ENTRIES: RangeInclusive<usize> = 1..=4096;
+
 /// Why a configuration was refused.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfigError {
@@ -428,7 +341,7 @@ pub enum ConfigError {
     BadKey(String),
     /// Two APs share a key, so a connection could not be told apart.
     SharedKey(String, String),
-    /// An AP's `hostname` is empty or longer than 64 bytes.
+    /// An AP's `hostname` is empty or longer than [`HOSTNAME_MAX`].
     BadHostname(String),
     /// Two APs share a host name, so a configuration could not be routed.
     SharedHostname(String, String),
@@ -441,29 +354,10 @@ pub enum ConfigError {
     BadOrigin,
     /// `admin_group` is empty, which no group header could match.
     NoAdminGroup,
-    /// `[configs]` or `[rollouts]` is not one: why.
-    Section(String),
-    /// `[rf]` is not a planner's configuration: why.
-    Rf(String),
-    /// A `[leases]` exporter is not `host:port`.
-    BadExporter(String),
-    /// `[radius]`'s Loki is not `host:port`, or its selector no LogQL
-    /// stream selector: which.
-    Radius(String),
-    /// `[guards]` names no VLAN, or no client's MAC: which.
-    Guards(String),
-    /// A `[limits]` SSID is named twice, or its rate is out of range.
-    Limits(String),
-    /// `sticky_dbm` is outside −90 to −50 dBm.
+    /// `sticky_dbm` is outside [`STICKY_DBM`].
     BadSticky,
-    /// `[presence]` is not one: why.
-    Presence(String),
-    /// `[mac_auth]` is not one: why.
-    MacAuth(String),
-    /// `[monitoring_tls]` is not one, or a `tls = true` has none: why.
-    MonitoringTls(String),
-    /// `[ui]` is not one: why.
-    Ui(String),
+    /// What this section says cannot be: why.
+    Section(&'static str, String),
 }
 
 impl fmt::Display for ConfigError {
@@ -480,15 +374,11 @@ impl fmt::Display for ConfigError {
                 "public_origin is not scheme://host[:port] (no path, no trailing slash)",
             ),
             Self::NoAdminGroup => f.write_str("admin_group is empty"),
-            Self::Section(e) | Self::Rf(e) | Self::Ui(e) => f.write_str(e),
-            Self::BadExporter(e) => write!(f, "leases.exporters: {e:?} is not host:port"),
-            Self::Radius(e) => write!(f, "radius: {e}"),
-            Self::Guards(e) => write!(f, "guards: {e}"),
-            Self::Limits(e) => write!(f, "limits: {e}"),
-            Self::BadSticky => f.write_str("sticky_dbm is not between -90 and -50"),
-            Self::Presence(e) => write!(f, "presence: {e}"),
-            Self::MacAuth(e) => write!(f, "mac_auth: {e}"),
-            Self::MonitoringTls(e) => write!(f, "monitoring_tls: {e}"),
+            Self::BadSticky => {
+                let (lo, hi) = (STICKY_DBM.start(), STICKY_DBM.end());
+                write!(f, "sticky_dbm is not between {lo} and {hi}")
+            }
+            Self::Section(name, e) => write!(f, "{name}: {e}"),
         }
     }
 }
@@ -509,7 +399,7 @@ impl Config {
                 return Err(ConfigError::SharedKey(first, name));
             }
             let hostname = ap.hostname.unwrap_or_else(|| name.clone());
-            if hostname.is_empty() || hostname.len() > 64 {
+            if hostname.is_empty() || hostname.len() > HOSTNAME_MAX {
                 return Err(ConfigError::BadHostname(name));
             }
             if let Some(first) = host_owner.insert(hostname.clone(), name.clone()) {
@@ -532,52 +422,38 @@ impl Config {
         if file.admin_group.trim().is_empty() {
             return Err(ConfigError::NoAdminGroup);
         }
-        let configs = file.configs.map(configs::File::check).transpose();
-        let rollouts = file.rollouts.map(rollout::File::check).transpose();
-        let rf = file
-            .rf
-            .map(rf::config::File::check)
-            .transpose()
-            .map_err(ConfigError::Rf)?;
-        let monitoring_tls = file
-            .monitoring_tls
-            .map(monitoring_tls_settings)
-            .transpose()?;
+        let configs = section("configs", file.configs, configs::File::check)?;
+        let rollouts = section("rollouts", file.rollouts, rollout::File::check)?;
+        let rf = section("rf", file.rf, rf::config::File::check)?;
+        let monitoring_tls = section(
+            "monitoring_tls",
+            file.monitoring_tls,
+            monitoring_tls_settings,
+        )?;
         // A path switched to mutual TLS presents the host's certificate.
-        let tls = |on: bool, what: &str| match (on, &monitoring_tls) {
+        let tls = |on: bool| match (on, &monitoring_tls) {
             (false, _) => Ok(None),
             (true, Some(t)) => Ok(Some(t.files.clone())),
-            (true, None) => Err(ConfigError::MonitoringTls(format!(
-                "{what}.tls needs [monitoring_tls]"
-            ))),
+            (true, None) => Err("tls needs [monitoring_tls]".to_owned()),
         };
-        let leases = match file.leases {
-            Some(l) => leases::Settings {
-                tls: tls(l.tls, "leases")?,
-                exporters: servers(&l.exporters).map_err(ConfigError::BadExporter)?,
-            },
-            None => leases::Settings::default(),
-        };
-        let radius = file
-            .radius
-            .map(|r| {
-                let files = tls(r.tls, "radius")?;
-                radius_settings(r, files)
+        let leases = section("leases", file.leases, |l| {
+            Ok(leases::Settings {
+                tls: tls(l.tls)?,
+                exporters: servers("exporters", &l.exporters)?,
             })
-            .transpose()?;
-        let guards = file
-            .guards
-            .map_or_else(|| Ok(GuardConfig::default()), guards)?;
-        let limits = file.limits.map_or_else(|| Ok(BTreeMap::new()), limits)?;
-        if !(-90..=-50).contains(&file.sticky_dbm) {
+        })?;
+        let radius = section("radius", file.radius, |r| {
+            let files = tls(r.tls)?;
+            radius_settings(r, files)
+        })?;
+        let guards = section("guards", file.guards, guards)?;
+        let limits = section("limits", file.limits, limits)?;
+        if !STICKY_DBM.contains(&file.sticky_dbm) {
             return Err(ConfigError::BadSticky);
         }
-        let presence = file.presence.map(presence_settings).transpose()?;
-        let mac_auth = file.mac_auth.map(mac_auth_settings).transpose()?;
-        let ui = file
-            .ui
-            .map_or_else(|| Ok(theme::Settings::default()), theme::File::check)
-            .map_err(ConfigError::Ui)?;
+        let presence = section("presence", file.presence, presence_settings)?;
+        let mac_auth = section("mac_auth", file.mac_auth, mac_auth_settings)?;
+        let ui = section("ui", file.ui, theme::File::check)?;
         Ok(Config {
             listen_agents: file.listen_agents,
             listen_http: file.listen_http,
@@ -593,36 +469,47 @@ impl Config {
             traffic_path: file.traffic_path,
             sticky_dbm: file.sticky_dbm,
             captures_path: file.captures_path,
-            limits,
+            limits: limits.unwrap_or_default(),
             socket: file.socket,
-            configs: configs.map_err(ConfigError::Section)?,
-            rollouts: rollouts.map_err(ConfigError::Section)?,
+            configs,
+            rollouts,
             rf,
-            leases,
+            leases: leases.unwrap_or_default(),
             radius,
-            guards,
+            guards: guards.unwrap_or_default(),
             presence,
             mac_auth,
             monitoring_tls,
-            ui,
+            ui: ui.unwrap_or_default(),
         })
     }
 }
 
-/// The monitoring certificate's section, checked: 0 to 16 scrapers, each
-/// a DNS name (what their certificates carry), each once.
-fn monitoring_tls_settings(file: MonitoringTlsFile) -> Result<mtls::Settings, ConfigError> {
-    let bad = |e: String| ConfigError::MonitoringTls(e);
+/// The section `name`, if it is there, as `check` finds it.
+fn section<F, T>(
+    name: &'static str,
+    file: Option<F>,
+    check: impl FnOnce(F) -> Result<T, String>,
+) -> Result<Option<T>, ConfigError> {
+    let checked = file.map(check).transpose();
+    checked.map_err(|e| ConfigError::Section(name, e))
+}
+
+/// The monitoring certificate's section, checked: at most [`SCRAPERS_MAX`]
+/// scrapers, each a DNS name (what their certificates carry), each once.
+fn monitoring_tls_settings(file: MonitoringTlsFile) -> Result<mtls::Settings, String> {
     let clients = file.metrics_clients;
-    if clients.len() > 16 {
-        return Err(bad("metrics_clients: at most 16 are listed".into()));
+    if clients.len() > SCRAPERS_MAX {
+        return Err(format!(
+            "metrics_clients: at most {SCRAPERS_MAX} are listed"
+        ));
     }
     for (i, c) in clients.iter().enumerate() {
         let name = c.parse::<IpAddr>().is_err() && fetch::is_name(c);
         if !name || clients[..i].contains(c) {
-            return Err(bad(format!(
+            return Err(format!(
                 "metrics_clients: {c:?} is not a DNS name, or is listed twice"
-            )));
+            ));
         }
     }
     Ok(mtls::Settings {
@@ -636,36 +523,37 @@ fn monitoring_tls_settings(file: MonitoringTlsFile) -> Result<mtls::Settings, Co
 }
 
 /// The presence section, checked: an `https://host[:port]` with nothing
-/// after it, a leave of 1 to 60 minutes, and 1 to 64 devices, each a
-/// station's MAC and a name Home Assistant takes as it is, each once.
-fn presence_settings(file: PresenceFile) -> Result<presence::Settings, ConfigError> {
-    let bad = |e: String| ConfigError::Presence(e);
-    let server = https_server(&file.url).map_err(bad)?;
-    if !(60..=3600).contains(&file.leave_after_secs) {
-        return Err(bad("leave_after_secs is not between 60 and 3600".into()));
+/// after it, a leave within [`LEAVE_SECS`], and 1 to
+/// [`presence::DEVICES_MAX`] devices, each a station's MAC and a name Home
+/// Assistant takes as it is, each once.
+fn presence_settings(file: PresenceFile) -> Result<presence::Settings, String> {
+    let server = https_server(&file.url)?;
+    if !LEAVE_SECS.contains(&file.leave_after_secs) {
+        let (lo, hi) = (LEAVE_SECS.start(), LEAVE_SECS.end());
+        return Err(format!("leave_after_secs is not between {lo} and {hi}"));
     }
     if file.devices.is_empty() || file.devices.len() > presence::DEVICES_MAX {
-        return Err(bad(format!(
+        return Err(format!(
             "devices: 1 to {} are listed",
             presence::DEVICES_MAX
-        )));
+        ));
     }
     let mut devices: Vec<([u8; 6], String)> = Vec::new();
     for d in file.devices {
         let mac = mac::parse_station(&d.mac);
-        let mac = mac.ok_or_else(|| bad(format!("devices: {:?} is no station's MAC", d.mac)))?;
+        let mac = mac.ok_or_else(|| format!("devices: {:?} is no station's MAC", d.mac))?;
         let named = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
-        if d.name.is_empty() || d.name.len() > 64 || !d.name.chars().all(named) {
-            return Err(bad(format!(
+        if !(1..=DEVICE_NAME_MAX).contains(&d.name.len()) || !d.name.chars().all(named) {
+            return Err(format!(
                 "devices: {:?} is not a name of a-z, 0-9 and _",
                 d.name
-            )));
+            ));
         }
         if devices.iter().any(|(m, n)| *m == mac || *n == d.name) {
-            return Err(bad(format!(
+            return Err(format!(
                 "devices: {} or {:?} is listed twice",
                 d.mac, d.name
-            )));
+            ));
         }
         devices.push((mac, d.name));
     }
@@ -685,20 +573,19 @@ fn https_server(url: &str) -> Result<Server, String> {
         .ok_or_else(|| format!("url: {url:?} is not https://host[:port]"))
 }
 
-/// The servers of a list of `host:port`; the first that is not one,
-/// otherwise.
-fn servers(list: &[String]) -> Result<Vec<Server>, String> {
-    let server = |s: &String| Server::parse(s, None).ok_or_else(|| s.clone());
+/// The servers `key` lists, each `host:port`.
+fn servers(key: &str, list: &[String]) -> Result<Vec<Server>, String> {
+    let server =
+        |s: &String| Server::parse(s, None).ok_or_else(|| format!("{key}: {s:?} is not host:port"));
     list.iter().map(server).collect()
 }
 
 /// The MAC authentication mapping's section, checked: OpenBao's
-/// `https://host[:port]`, a KV-v2 mount and path of plain segments, 1 to 64
-/// VLANs (1-4094) an admin may choose, the MAC-authenticated SSIDs, and an
-/// entry cap of 1 to 4096.
-fn mac_auth_settings(file: MacAuthFile) -> Result<macauth::Settings, ConfigError> {
-    let bad = |e: String| ConfigError::MacAuth(e);
-    let server = https_server(&file.url).map_err(bad)?;
+/// `https://host[:port]`, a KV-v2 mount and path of plain segments, 1 to
+/// [`VLANS_MAX`] VLANs an admin may choose, the MAC-authenticated SSIDs, and
+/// an entry cap within [`ENTRIES`].
+fn mac_auth_settings(file: MacAuthFile) -> Result<macauth::Settings, String> {
+    let server = https_server(&file.url)?;
     let plain = |p: &str| {
         !p.is_empty()
             && p.split('/').all(|s| {
@@ -710,20 +597,24 @@ fn mac_auth_settings(file: MacAuthFile) -> Result<macauth::Settings, ConfigError
             })
     };
     if !plain(&file.mount) || !plain(&file.path) {
-        return Err(bad("mount and path are not plain path segments".into()));
+        return Err("mount and path are not plain path segments".into());
     }
-    if file.vlans.is_empty() || file.vlans.len() > 64 {
-        return Err(bad("vlans: 1 to 64 are listed".into()));
+    if file.vlans.is_empty() || file.vlans.len() > VLANS_MAX {
+        return Err(format!("vlans: 1 to {VLANS_MAX} are listed"));
     }
     if file.vlans.iter().any(|v| !VLAN_IDS.contains(v)) {
-        return Err(bad("vlans: each is 1 to 4094".into()));
+        return Err(format!(
+            "vlans: each is {} to {}",
+            VLAN_IDS.start(),
+            VLAN_IDS.end()
+        ));
     }
     if file.ssids.is_empty() || file.ssids.iter().any(|s| check_ssid(s).is_err()) {
-        let why = format!("ssids: at least one, each 1 to {SSID_MAX} bytes");
-        return Err(bad(why));
+        return Err(format!("ssids: at least one, each 1 to {SSID_MAX} bytes"));
     }
-    if !(1..=4096).contains(&file.entries_max) {
-        return Err(bad("entries_max is not between 1 and 4096".into()));
+    if !ENTRIES.contains(&file.entries_max) {
+        let (lo, hi) = (ENTRIES.start(), ENTRIES.end());
+        return Err(format!("entries_max is not between {lo} and {hi}"));
     }
     let mut vlans = file.vlans;
     vlans.sort_unstable();
@@ -740,30 +631,24 @@ fn mac_auth_settings(file: MacAuthFile) -> Result<macauth::Settings, ConfigError
     })
 }
 
-/// The RADIUS log's section, checked: 1 to 8 `host:port`, each once, and a
-/// stream selector (in braces, on one line: it goes into the query as it
-/// is); read over mutual TLS with `tls`.
-fn radius_settings(
-    file: RadiusFile,
-    tls: Option<mtls::Files>,
-) -> Result<radius::Settings, ConfigError> {
+/// The RADIUS log's section, checked: 1 to [`LOKIS_MAX`] servers, each once,
+/// and a stream selector (in braces, on one line: it goes into the query as
+/// it is); read over mutual TLS with `tls`.
+fn radius_settings(file: RadiusFile, tls: Option<mtls::Files>) -> Result<radius::Settings, String> {
     let loki = match file.loki {
         Addresses::One(a) => vec![a],
         Addresses::Many(a) => a,
     };
-    if loki.is_empty() || loki.len() > 8 {
-        return Err(ConfigError::Radius("loki: 1 to 8 are listed".into()));
+    if loki.is_empty() || loki.len() > LOKIS_MAX {
+        return Err(format!("loki: 1 to {LOKIS_MAX} are listed"));
     }
-    let bad = |e: String| ConfigError::Radius(format!("loki: {e}"));
-    let loki = servers(&loki).map_err(|a| bad(format!("{a:?} is not host:port")))?;
+    let loki = servers("loki", &loki)?;
     if let Some(twice) = (1..loki.len()).find(|&i| loki[..i].contains(&loki[i])) {
-        return Err(bad(format!("{} is listed twice", loki[twice])));
+        return Err(format!("loki: {} is listed twice", loki[twice]));
     }
     let s = &file.selector;
     if !(s.starts_with('{') && s.ends_with('}') && !s.chars().any(char::is_control)) {
-        return Err(ConfigError::Radius(format!(
-            "selector: {s:?} is no stream selector"
-        )));
+        return Err(format!("selector: {s:?} is no stream selector"));
     }
     Ok(radius::Settings {
         loki,
@@ -774,7 +659,7 @@ fn radius_settings(
 
 /// The limits' section, checked: each SSID once, each rate as an AP takes
 /// it.
-fn limits(file: LimitsFile) -> Result<BTreeMap<String, Rate>, ConfigError> {
+fn limits(file: LimitsFile) -> Result<BTreeMap<String, Rate>, String> {
     let mut out = BTreeMap::new();
     for s in file.ssids {
         let rate = Rate {
@@ -785,9 +670,9 @@ fn limits(file: LimitsFile) -> Result<BTreeMap<String, Rate>, ConfigError> {
             target: LimitTarget::Ssid(s.ssid.clone()),
             rate,
         }];
-        check_limits(&set).map_err(|e| ConfigError::Limits(format!("{:?}: {e}", s.ssid)))?;
+        check_limits(&set).map_err(|e| format!("{:?}: {e}", s.ssid))?;
         if out.insert(s.ssid.clone(), rate).is_some() {
-            return Err(ConfigError::Limits(format!("{:?} is named twice", s.ssid)));
+            return Err(format!("{:?} is named twice", s.ssid));
         }
     }
     let all: Vec<Limit> = out
@@ -797,19 +682,18 @@ fn limits(file: LimitsFile) -> Result<BTreeMap<String, Rate>, ConfigError> {
             rate: *r,
         })
         .collect();
-    check_limits(&all).map_err(ConfigError::Limits)?;
+    check_limits(&all)?;
     Ok(out)
 }
 
 /// The guards' section, checked as the guards check it, each VLAN once.
-fn guards(file: GuardsFile) -> Result<GuardConfig, ConfigError> {
+fn guards(file: GuardsFile) -> Result<GuardConfig, String> {
     let mut enforce = file.enforce;
     enforce.sort_unstable();
     enforce.dedup();
     let statics = file.statics.into_iter().map(|s| {
-        let mac = mac::parse(&s.mac).ok_or_else(|| {
-            ConfigError::Guards(format!("static: {:?} is no client's MAC", s.mac))
-        })?;
+        let mac =
+            mac::parse(&s.mac).ok_or_else(|| format!("static: {:?} is no client's MAC", s.mac))?;
         Ok(Binding {
             mac,
             ip: s.ip,
@@ -818,11 +702,11 @@ fn guards(file: GuardsFile) -> Result<GuardConfig, ConfigError> {
     });
     let guards = GuardConfig {
         enforce,
-        statics: statics.collect::<Result<_, _>>()?,
+        statics: statics.collect::<Result<_, String>>()?,
         dhcp_servers: file.dhcp_servers,
         dhcp_relays: file.dhcp_relays,
     };
-    guards.check().map_err(ConfigError::Guards)?;
+    guards.check()?;
     Ok(guards)
 }
 
@@ -855,6 +739,7 @@ fn parse_key(hex: &str) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use std::time::Duration;
 
     const KEY1: &str = "0101010101010101010101010101010101010101010101010101010101010101";
@@ -879,20 +764,22 @@ mod tests {
         assert_eq!((&c.configs, &c.rollouts, &c.rf), (&None, &None, &None));
         assert_eq!(c.public_origin, "https://wifi.example.org");
         assert_eq!(c.admin_group, "wifi-admins");
-        assert_eq!(
-            c.policy_path,
-            PathBuf::from("/var/lib/wifi-controller/policy.json")
-        );
+        let kept = |name: &str| Path::new("/var/lib/wifi-controller").join(name);
+        assert_eq!(c.policy_path, kept("policy.json"));
+        assert_eq!(c.history_path, kept("history"));
+        assert_eq!(c.traffic_path, kept("traffic"));
+        assert_eq!(c.captures_path, kept("captures"));
         assert_eq!(c.socket, PathBuf::from("/run/wifi-controller/sock"));
     }
 
     #[test]
-    fn listeners_and_key_are_set() {
+    fn listeners_and_paths_are_set() {
         let c = Config::parse(
             "listen_agents = \"192.0.2.1:1\"\nlisten_http = \"192.0.2.1:2\"\n\
              listen_metrics = \"[2001:db8::1]:3\"\nkey = \"/k.pem\"\n\
              public_origin = \"http://[2001:db8::1]:8080\"\nadmin_group = \"ops\"\n\
-             policy_path = \"/p.json\"\nsocket = \"/s.sock\"\n",
+             policy_path = \"/p.json\"\nhistory_path = \"/h\"\ntraffic_path = \"/t\"\n\
+             captures_path = \"/c\"\nsocket = \"/s.sock\"\n",
         )
         .unwrap();
         assert_eq!(c.listen_agents, "192.0.2.1:1".parse().unwrap());
@@ -903,6 +790,9 @@ mod tests {
         assert_eq!(c.public_origin, "http://[2001:db8::1]:8080");
         assert_eq!(c.admin_group, "ops");
         assert_eq!(c.policy_path, PathBuf::from("/p.json"));
+        assert_eq!(c.history_path, PathBuf::from("/h"));
+        assert_eq!(c.traffic_path, PathBuf::from("/t"));
+        assert_eq!(c.captures_path, PathBuf::from("/c"));
         assert_eq!(c.socket, PathBuf::from("/s.sock"));
     }
 
@@ -1018,7 +908,10 @@ mod tests {
             ap("address = \"ap1.example.net\"\n"),
             rollouts.replace("60", "0")
         );
-        assert!(matches!(Config::parse(&bad), Err(ConfigError::Section(_))));
+        assert!(matches!(
+            Config::parse(&bad),
+            Err(ConfigError::Section("rollouts", _))
+        ));
     }
 
     /// `[rf]` turns the planner on, and its errors are the configuration's.
@@ -1034,7 +927,10 @@ mod tests {
         );
         assert_eq!(s.rules.countries["KR"][2][0].hi, 93);
         let bad = format!("{ORIGIN}{}", rf.replace("1-93", "1-0"));
-        assert!(matches!(Config::parse(&bad), Err(ConfigError::Rf(_))));
+        assert!(matches!(
+            Config::parse(&bad),
+            Err(ConfigError::Section("rf", _))
+        ));
     }
 
     #[test]
@@ -1057,21 +953,13 @@ mod tests {
         ] {
             assert_eq!(
                 leases(&format!("\"{bad}\"")),
-                Err(ConfigError::BadExporter(bad.into())),
+                Err(ConfigError::Section(
+                    "leases",
+                    format!("exporters: {bad:?} is not host:port")
+                )),
                 "{bad}"
             );
         }
-    }
-
-    #[test]
-    fn the_traffic_is_kept_where_it_says() {
-        let c = Config::parse(ORIGIN).unwrap();
-        assert_eq!(
-            c.traffic_path,
-            PathBuf::from("/var/lib/wifi-controller/traffic")
-        );
-        let c = Config::parse(&format!("{ORIGIN}traffic_path = \"/t\"\n")).unwrap();
-        assert_eq!(c.traffic_path, PathBuf::from("/t"));
     }
 
     #[test]
@@ -1107,8 +995,9 @@ mod tests {
             ("[2001:db8::8]:8123".to_owned(), 60)
         );
         assert_eq!(p.ca, PathBuf::from("/c"));
-        let refused =
-            |url: &str, rest: &str| matches!(with(url, rest), Err(ConfigError::Presence(_)));
+        let refused = |url: &str, rest: &str| {
+            matches!(with(url, rest), Err(ConfigError::Section("presence", _)))
+        };
         for url in [
             "http://ha.example.org",
             "https://ha.example.org/api",
@@ -1174,7 +1063,7 @@ mod tests {
                 entries_max: 512,
             }
         );
-        let refused = |rest: &str| matches!(with(rest), Err(ConfigError::MacAuth(_)));
+        let refused = |rest: &str| matches!(with(rest), Err(ConfigError::Section("mac_auth", _)));
         for bad in [
             "path = \"../x\"\nvlans = [42]\nssids = [\"iot\"]",
             "path = \"a//b\"\nvlans = [42]\nssids = [\"iot\"]",
@@ -1192,7 +1081,7 @@ mod tests {
         let plain = Config::parse(&format!(
             "{ORIGIN}[mac_auth]\nurl = \"http://bao.example.org\"\ntoken = \"/t\"\n{base}\n"
         ));
-        assert!(matches!(plain, Err(ConfigError::MacAuth(_))));
+        assert!(matches!(plain, Err(ConfigError::Section("mac_auth", _))));
         assert!(matches!(with("path = \"m\""), Err(ConfigError::Syntax(_))));
     }
 
@@ -1212,24 +1101,19 @@ mod tests {
     fn the_radius_log_is_read_from_a_loki_by_its_selector() {
         let c = Config::parse(ORIGIN).unwrap();
         assert_eq!(c.radius, None);
-        assert_eq!(
-            c.history_path,
-            PathBuf::from("/var/lib/wifi-controller/history")
-        );
         let radius = |loki: &str, selector: &str| {
             let section = format!("[radius]\nloki = \"{loki}\"\nselector = '{selector}'\n");
-            Config::parse(&format!("{ORIGIN}history_path = \"/h\"\n{section}"))
+            Config::parse(&format!("{ORIGIN}{section}"))
         };
         let c = radius("logs.example.org:3100", r#"{job="radius-auth"}"#).unwrap();
         assert_eq!(
             c.radius,
             Some(radius::Settings {
-                loki: servers(&["logs.example.org:3100".into()]).unwrap(),
+                loki: servers("loki", &["logs.example.org:3100".into()]).unwrap(),
                 selector: r#"{job="radius-auth"}"#.into(),
                 tls: None,
             })
         );
-        assert_eq!(c.history_path, PathBuf::from("/h"));
         // Several, taken in turn.
         let several = "[radius]\nloki = [\"logs1.example.org:3100\", \"[2001:db8::3]:3100\"]\n\
                        selector = '{job=\"x\"}'\n";
@@ -1245,7 +1129,7 @@ mod tests {
         for list in ["[]", "[\"a:1\", \"a:1\"]", "[\"a:1\", \"b\"]"] {
             let text = format!("{ORIGIN}[radius]\nloki = {list}\nselector = '{{job=\"x\"}}'\n");
             assert!(
-                matches!(Config::parse(&text), Err(ConfigError::Radius(_))),
+                matches!(Config::parse(&text), Err(ConfigError::Section("radius", _))),
                 "{list}"
             );
         }
@@ -1255,7 +1139,10 @@ mod tests {
             ("logs.example.org:3100", "{job=\"x\"}\t|= \"y\""),
         ] {
             assert!(
-                matches!(radius(loki, selector), Err(ConfigError::Radius(_))),
+                matches!(
+                    radius(loki, selector),
+                    Err(ConfigError::Section("radius", _))
+                ),
                 "{loki} {selector}"
             );
         }
@@ -1296,7 +1183,7 @@ mod tests {
             format!("{RADIUS}tls = true\n"),
         ] {
             assert!(
-                matches!(parse(s.clone()), Err(ConfigError::MonitoringTls(_))),
+                matches!(parse(s.clone()), Err(ConfigError::Section(..))),
                 "{s}"
             );
         }
@@ -1310,13 +1197,13 @@ mod tests {
         ] {
             let text = format!("{TLS}metrics_clients = {bad}\n");
             assert!(
-                matches!(parse(text), Err(ConfigError::MonitoringTls(_))),
+                matches!(parse(text), Err(ConfigError::Section(..))),
                 "{bad}"
             );
         }
         let seventeen: Vec<String> = (0..17).map(|i| format!("\"s{i}.example.org\"")).collect();
         let text = format!("{TLS}metrics_clients = [{}]\n", seventeen.join(", "));
-        assert!(matches!(parse(text), Err(ConfigError::MonitoringTls(_))));
+        assert!(matches!(parse(text), Err(ConfigError::Section(..))));
         let no_ca = "[monitoring_tls]\ncert = \"/c.pem\"\nkey = \"/k.pem\"\n";
         assert!(matches!(parse(no_ca.into()), Err(ConfigError::Syntax(_))));
     }
@@ -1325,10 +1212,6 @@ mod tests {
     fn the_sites_limits_are_per_ssid_each_once_in_range() {
         let none = Config::parse(ORIGIN).unwrap();
         assert!(none.limits.is_empty());
-        assert_eq!(
-            none.captures_path,
-            PathBuf::from("/var/lib/wifi-controller/captures")
-        );
         let text = format!(
             "{ORIGIN}[limits]\nssids = [{{ ssid = \"Guest\", down_kbit = 50000 }}, \
              {{ ssid = \"IoT\", up_kbit = 1000 }}]\n"
@@ -1385,7 +1268,7 @@ mod tests {
         ] {
             let text = format!("{ORIGIN}[guards]\n{bad}\n");
             assert!(
-                matches!(Config::parse(&text), Err(ConfigError::Guards(_))),
+                matches!(Config::parse(&text), Err(ConfigError::Section("guards", _))),
                 "{bad}"
             );
         }

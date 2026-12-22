@@ -118,14 +118,14 @@ fn default_widths(band: usize) -> Vec<u16> {
 
 fn band_index(key: &str) -> Result<usize, String> {
     let band = channels::from_site_key(key)
-        .ok_or_else(|| format!("rf: no band {key:?} (\"24\", \"5\" or \"6\")"))?;
+        .ok_or_else(|| format!("no band {key:?} (\"24\", \"5\" or \"6\")"))?;
     Ok(BANDS.iter().position(|b| *b == band).expect("a band"))
 }
 
 fn range(band: usize, r: &RangeFile) -> Result<Allowed, String> {
     let bad = || {
         format!(
-            "rf: channels {:?} is not <first>-<last> or <channel>",
+            "channels {:?} is not <first>-<last> or <channel>",
             r.channels
         )
     };
@@ -141,7 +141,7 @@ fn range(band: usize, r: &RangeFile) -> Result<Allowed, String> {
     };
     let b = BANDS[band];
     if lo > hi || !(lo..=hi).any(|c| channels::exists(b, c)) {
-        return Err(format!("rf: {:?} holds no channel of its band", r.channels));
+        return Err(format!("{:?} holds no channel of its band", r.channels));
     }
     Ok(Allowed { lo, hi, dfs: r.dfs })
 }
@@ -149,20 +149,20 @@ fn range(band: usize, r: &RangeFile) -> Result<Allowed, String> {
 impl File {
     pub fn check(self) -> Result<Settings, String> {
         if !(1..=MAX_WINDOW).contains(&self.window_hours) {
-            return Err(format!("rf: window_hours is not 1 to {MAX_WINDOW}"));
+            return Err(format!("window_hours is not 1 to {MAX_WINDOW}"));
         }
         if self.author_email.trim().is_empty() || self.remote.trim().is_empty() {
-            return Err("rf: remote and author_email may not be empty".into());
+            return Err("remote and author_email may not be empty".into());
         }
         if !(0..=30).contains(&self.client_dbm) {
-            return Err("rf: client_dbm is not 0 to 30".into());
+            return Err("client_dbm is not 0 to 30".into());
         }
         let remote = Remote {
             url: self.remote,
             ssh_key: self.ssh_key,
             known_hosts: self.known_hosts,
         };
-        remote.check().map_err(|e| format!("rf: {e}"))?;
+        remote.check()?;
         let mut widths: [Vec<u16>; 3] = [0, 1, 2].map(default_widths);
         for (key, list) in &self.widths {
             let i = band_index(key)?;
@@ -172,7 +172,7 @@ impl File {
                     .any(|w| !WIDTHS.contains(w) || (i == 0 && *w != 20))
             {
                 return Err(format!(
-                    "rf: widths.{key:?} must list widths of 20, 40, 80 or 160 (2.4 GHz: 20)"
+                    "widths.{key:?} must list widths of 20, 40, 80 or 160 (2.4 GHz: 20)"
                 ));
             }
             widths[i] = list.clone();
