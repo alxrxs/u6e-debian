@@ -1,4 +1,4 @@
-From 9d4730c7a573d3ab647e1638d11668876f7055c1 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrei-Alexandru Bleortu <me@andrei-z.com>
 Date: Sun, 4 Oct 2026 03:15:08 +0300
 Subject: [PATCH] OCE: Probe Request frame handling of an OCE AP
@@ -8,10 +8,12 @@ AP capability, whose firmware implements the Wi-Fi Optimized
 Connectivity rules for Probe Request frames. With drivers that leave
 Probe Request frames to hostapd (hostapd SME, no Probe Response
 offload), hostapd can follow these rules itself, so enable OCE AP for
-them too and implement, for non-6 GHz bands:
+them too and implement, in all bands:
+- 3.5: no response to a broadcast Probe Request frame whose Probe
+  Suppression BSSIDs attribute is empty or lists the BSSID;
+and in non-6 GHz bands:
 - 3.5: no response to a Probe Request frame whose Probe Suppression
-  SSIDs attribute lists the BSS's short SSID, or to a broadcast one
-  whose Probe Suppression BSSIDs attribute is empty or lists the BSSID;
+  SSIDs attribute lists the BSS's short SSID;
 - 3.6: a broadcast Probe Response frame to a broadcast Probe Request
   frame from an OCE STA (with the OCE Capability Indication attribute);
 - 3.9: no response when the Max Channel Time of the FILS Request
@@ -26,14 +28,14 @@ an 11b-only AP and bit 6 a non-OCE AP.
 Assisted-by: LLM
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 ---
- src/ap/beacon.c              | 83 +++++++++++++++++++++++++++++++--
- src/ap/hostapd.h             |  6 ++-
- src/common/ieee802_11_defs.h | 11 ++++-
- tests/hwsim/test_oce.py      | 89 ++++++++++++++++++++++++++++++++++++
- 4 files changed, 182 insertions(+), 7 deletions(-)
+ src/ap/beacon.c              |  86 +++++++++++++++++++++++--
+ src/ap/hostapd.h             |   6 +-
+ src/common/ieee802_11_defs.h |  11 +++-
+ tests/hwsim/test_oce.py      | 117 ++++++++++++++++++++++++++++++++++-
+ 4 files changed, 212 insertions(+), 8 deletions(-)
 
 diff --git a/src/ap/beacon.c b/src/ap/beacon.c
-index fb2be12fc..1e523ea56 100644
+index fb2be12fc..331749730 100644
 --- a/src/ap/beacon.c
 +++ b/src/ap/beacon.c
 @@ -749,6 +749,7 @@ struct probe_resp_params {
@@ -56,17 +58,17 @@ index fb2be12fc..1e523ea56 100644
  		os_memcpy(params->resp->da, params->req->sa, ETH_ALEN);
  	else
  		os_memset(params->resp->da, 0xff, ETH_ALEN);
-@@ -1500,6 +1502,67 @@ static bool parse_ml_probe_req(const struct ieee80211_eht_ml *ml, size_t ml_len,
+@@ -1500,6 +1502,70 @@ static bool parse_ml_probe_req(const struct ieee80211_eht_ml *ml, size_t ml_len,
  #endif /* CONFIG_IEEE80211BE */
  
  
 +#ifdef CONFIG_MBO
 +/*
-+ * Wi-Fi Optimized Connectivity rules for a Probe Request frame received in a
-+ * non-6 GHz band: -1 for no response (Probe Suppression SSIDs and BSSIDs,
-+ * 3.5; a Beacon frame within the Max Channel Time replaces the response, 3.9),
-+ * 1 for a broadcast response (to a broadcast Probe Request frame from an OCE
-+ * STA, 3.6), 0 otherwise.
++ * Wi-Fi Optimized Connectivity rules for a Probe Request frame: -1 for no
++ * response (Probe Suppression BSSIDs, 3.5; in a non-6 GHz band also Probe
++ * Suppression SSIDs, 3.5, and a Beacon frame within the Max Channel Time that
++ * replaces the response, 3.9), 1 for a broadcast response in a non-6 GHz band
++ * (to a broadcast Probe Request frame from an OCE STA, 3.6), 0 otherwise.
 + */
 +static int oce_probe_resp_mode(struct hostapd_data *hapd,
 +			       const struct ieee80211_mgmt *mgmt,
@@ -78,19 +80,12 @@ index fb2be12fc..1e523ea56 100644
 +	size_t attrs_len = 0;
 +	unsigned int i;
 +
-+	if (!OCE_AP_ENABLED(hapd) || is_6ghz_op_class(hapd->iconf->op_class))
++	if (!OCE_AP_ENABLED(hapd))
 +		return 0;
 +
 +	if (elems->mbo && elems->mbo_len >= 4) {
 +		attrs = elems->mbo + 4;
 +		attrs_len = elems->mbo_len - 4;
-+	}
-+
-+	attr = attrs ? get_ie(attrs, attrs_len,
-+			      OCE_ATTR_ID_PROBE_SUPPRESS_SSIDS) : NULL;
-+	for (i = 0; attr && i + 4 <= attr[1]; i += 4) {
-+		if (WPA_GET_LE32(&attr[2 + i]) == hapd->conf->ssid.short_ssid)
-+			return -1;
 +	}
 +
 +	attr = attrs ? get_ie(attrs, attrs_len,
@@ -102,6 +97,16 @@ index fb2be12fc..1e523ea56 100644
 +			if (ether_addr_equal(&attr[2 + i], hapd->own_addr))
 +				return -1;
 +		}
++	}
++
++	if (is_6ghz_op_class(hapd->iconf->op_class))
++		return 0;
++
++	attr = attrs ? get_ie(attrs, attrs_len,
++			      OCE_ATTR_ID_PROBE_SUPPRESS_SSIDS) : NULL;
++	for (i = 0; attr && i + 4 <= attr[1]; i += 4) {
++		if (WPA_GET_LE32(&attr[2 + i]) == hapd->conf->ssid.short_ssid)
++			return -1;
 +	}
 +
 +	/* A TBTT is always within a beacon interval; a Request element can ask
@@ -124,7 +129,7 @@ index fb2be12fc..1e523ea56 100644
  void handle_probe_req(struct hostapd_data *hapd,
  		      const struct ieee80211_mgmt *mgmt, size_t len,
  		      int ssi_signal)
-@@ -1786,6 +1849,18 @@ void handle_probe_req(struct hostapd_data *hapd,
+@@ -1786,6 +1852,18 @@ void handle_probe_req(struct hostapd_data *hapd,
  
  	os_memset(&params, 0, sizeof(params));
  
@@ -143,7 +148,7 @@ index fb2be12fc..1e523ea56 100644
  #ifdef CONFIG_IEEE80211BE
  	if (hapd->conf->mld_ap && elems.probe_req_mle &&
  	    parse_ml_probe_req((struct ieee80211_eht_ml *) elems.probe_req_mle,
-@@ -1811,8 +1886,8 @@ void handle_probe_req(struct hostapd_data *hapd,
+@@ -1811,8 +1889,8 @@ void handle_probe_req(struct hostapd_data *hapd,
  	 * If this is a broadcast probe request, apply no ack policy to avoid
  	 * excessive retries.
  	 */
@@ -174,7 +179,7 @@ index d1d78df2d..e349ef2df 100644
  struct wpa_ctrl_dst;
  struct radius_server_data;
 diff --git a/src/common/ieee802_11_defs.h b/src/common/ieee802_11_defs.h
-index b5d8211a8..59462a59a 100644
+index 8febc64e2..e13b0e8d6 100644
 --- a/src/common/ieee802_11_defs.h
 +++ b/src/common/ieee802_11_defs.h
 @@ -1769,6 +1769,10 @@ enum mbo_attr_id {
@@ -206,7 +211,7 @@ index b5d8211a8..59462a59a 100644
  /* Wi-Fi Direct (P2P) */
  
 diff --git a/tests/hwsim/test_oce.py b/tests/hwsim/test_oce.py
-index 39ec5df5a..75ce3a6fc 100644
+index 39ec5df5a..bf8b7c965 100644
 --- a/tests/hwsim/test_oce.py
 +++ b/tests/hwsim/test_oce.py
 @@ -12,9 +12,12 @@ from wpasupplicant import WpaSupplicant
@@ -217,22 +222,23 @@ index 39ec5df5a..75ce3a6fc 100644
 +import struct
  import os
  from datetime import datetime
- from utils import HwsimSkip
+-from utils import HwsimSkip
++from utils import HwsimSkip, clear_regdom
 +from tshark import run_tshark
  
  def check_set_tx_power(dev, apdev):
      hapd = hostapd.add_ap(apdev[0], {'ssid': 'check_tx_power'})
-@@ -183,3 +186,89 @@ def test_oce_ap_open_connect_cmd(dev, apdev):
+@@ -183,3 +186,115 @@ def test_oce_ap_open_connect_cmd(dev, apdev):
      wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
      wpas.interface_add("wlan5", drv_params="force_connect_cmd=1")
      wpas.connect(ssid, key_mgmt="NONE", scan_freq="2412")
 +
-+def oce_probe_resp_da(dev, hapd, params, elems):
++def oce_probe_resp_da(dev, hapd, params, elems, freq="2412"):
 +    """Scan with elements added to the Probe Request frames and return the
 +    destination addresses of the Probe Response frames from hapd"""
 +    dev.request("VENDOR_ELEM_ADD 14 " + elems)
 +    try:
-+        dev.scan(freq="2412", only_new=True)
++        dev.scan(freq=freq, only_new=True)
 +    finally:
 +        dev.request("VENDOR_ELEM_REMOVE 14 *")
 +    time.sleep(0.1)
@@ -291,6 +297,32 @@ index 39ec5df5a..75ce3a6fc 100644
 +    da = oce_probe_resp_da(dev[0], hapd, params, "dd06506f9a16" + "6900")
 +    if dev[0].own_addr() in da:
 +        raise Exception("Probe Response frame sent despite suppression")
++
++def test_oce_ap_probe_suppress_bssid_6ghz(dev, apdev, params):
++    """OCE AP and Probe Suppression BSSIDs attribute in the 6 GHz band"""
++    ap_params = hostapd.he_wpa2_params(ssid="test-oce", passphrase="12345678")
++    ap_params.update(oce_ap_params("test-oce"))
++    ap_params.update({"country_code": "DE", "op_class": "131", "channel": "5"})
++    hapd = None
++    try:
++        hapd = hostapd.add_ap(apdev[0], ap_params, set_channel=False)
++        bssid = hapd.own_addr().replace(':', '')
++        da = oce_probe_resp_da(dev[0], hapd, params,
++                               "dd0c506f9a16" + "6906" + bssid, freq="5975")
++        if da:
++            raise Exception("Probe Response frame sent despite suppression")
++        # An empty list suppresses the responses from all OCE APs
++        da = oce_probe_resp_da(dev[0], hapd, params,
++                               "dd06506f9a16" + "6900", freq="5975")
++        if da:
++            raise Exception("Probe Response frame sent despite suppression")
++        da = oce_probe_resp_da(dev[0], hapd, params,
++                               "dd0c506f9a16" + "6906" + "020000000099",
++                               freq="5975")
++        if not da:
++            raise Exception("No Probe Response frame for another BSSID")
++    finally:
++        clear_regdom(hapd, dev)
 +
 +def test_oce_ap_bcast_probe_resp(dev, apdev, params):
 +    """OCE AP sends broadcast Probe Response to an OCE STA"""

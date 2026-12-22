@@ -58,9 +58,9 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 
 | Patch | What it does |
 |---|---|
-| `oce-ap-probe-handling` | OCE access point probe handling |
+| `oce-ap-probe-handling` | OCE access point probe handling: which probe requests get no response (Probe Suppression BSSIDs on every band; Probe Suppression SSIDs and a beacon due in time on 2.4 and 5 GHz) and which a broadcast one |
 | `oce-tx-power-ip-subnet` | OCE Transmit Power and IP Subnet attributes |
-| `oce-colocated-rnr-ap-channel-report` | Co-located RNR and AP Channel Report |
+| `oce-colocated-rnr-ap-channel-report` | Co-located RNR and AP Channel Report, the beacons of every OCE BSS refreshed when another radio starts |
 | `oce-rssi-reject-single-ie` | A single MBO-OCE element on RSSI rejection |
 | `fils-req-params-length` | FILS Request Parameters parsing |
 | `mbo-cell-pref-optional` | The BTM cellular preference only for cellular clients |

@@ -1,4 +1,4 @@
-From 55ac5b040da09808b069767af7788ea792ef5277 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrei-Alexandru Bleortu <me@andrei-z.com>
 Date: Sun, 4 Oct 2026 03:28:27 +0300
 Subject: [PATCH] OCE: Report co-located 2.4/5 GHz BSSs and neighbor AP
@@ -28,15 +28,15 @@ Enabled Capabilities element when there are any.
 Assisted-by: LLM
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 ---
- src/ap/beacon.c              |  13 ++-
+ src/ap/beacon.c              |  32 +++++---
  src/ap/ieee802_11.c          | 152 ++++++++++++++++++++++++++++++++---
  src/ap/ieee802_11.h          |   3 +
  src/common/ieee802_11_defs.h |   2 +
- tests/hwsim/test_oce.py      |  56 +++++++++++++
- 5 files changed, 213 insertions(+), 13 deletions(-)
+ tests/hwsim/test_oce.py      |  77 ++++++++++++++++++
+ 5 files changed, 243 insertions(+), 23 deletions(-)
 
 diff --git a/src/ap/beacon.c b/src/ap/beacon.c
-index 3f5a44ce3..2b6eabcf8 100644
+index bc57406a2..7d62f604a 100644
 --- a/src/ap/beacon.c
 +++ b/src/ap/beacon.c
 @@ -844,6 +844,7 @@ static size_t hostapd_probe_resp_elems_len(struct hostapd_data *hapd,
@@ -55,7 +55,7 @@ index 3f5a44ce3..2b6eabcf8 100644
  	pos = hostapd_eid_mbssid(hapd_probed, pos, epos,
  				 WLAN_FC_STYPE_PROBE_RESP, 0,
  				 NULL, params->known_bss, params->known_bss_len,
-@@ -2440,6 +2442,7 @@ int ieee802_11_build_ap_params(struct hostapd_data *hapd,
+@@ -2443,6 +2445,7 @@ int ieee802_11_build_ap_params(struct hostapd_data *hapd,
  		tail_len += 5; /* Multiple BSSID Configuration element */
  	tail_len += hostapd_eid_rnr_len(hapd, WLAN_FC_STYPE_BEACON, true);
  	tail_len += 6; /* Estimated Service Parameters Inbound element */
@@ -63,7 +63,7 @@ index 3f5a44ce3..2b6eabcf8 100644
  
  #ifdef CONFIG_IEEE80211BN
  	if (hostapd_is_uhr_enabled(hapd))
-@@ -2520,6 +2523,7 @@ int ieee802_11_build_ap_params(struct hostapd_data *hapd,
+@@ -2523,6 +2526,7 @@ int ieee802_11_build_ap_params(struct hostapd_data *hapd,
  
  	tailpos = hostapd_get_rsne(hapd, tailpos, tailend - tailpos);
  	tailpos = hostapd_eid_bss_load(hapd, tailpos, tailend - tailpos);
@@ -71,7 +71,19 @@ index 3f5a44ce3..2b6eabcf8 100644
  	tailpos = hostapd_eid_rm_enabled_capab(hapd, tailpos,
  					       tailend - tailpos);
  	tailpos = hostapd_get_mde(hapd, tailpos, tailend - tailpos);
-@@ -3503,7 +3507,8 @@ int ieee802_11_set_beacon(struct hostapd_data *hapd)
+@@ -3490,9 +3494,10 @@ int ieee802_11_set_beacon(struct hostapd_data *hapd)
+ 	struct hostapd_iface *iface = hapd->iface;
+ 	int ret;
+ 	size_t i, j;
+-	bool is_6g, hapd_mld = false;
++	bool is_6g;
+ #ifdef CONFIG_IEEE80211BE
+ 	struct hostapd_data *link_bss;
++	bool hapd_mld = false;
+ #endif /* CONFIG_IEEE80211BE */
+ 
+ 	ret = __ieee802_11_set_beacon(hapd);
+@@ -3506,7 +3511,8 @@ int ieee802_11_set_beacon(struct hostapd_data *hapd)
  	hapd_mld = hapd->conf->mld_ap;
  #endif /* CONFIG_IEEE80211BE */
  
@@ -81,24 +93,37 @@ index 3f5a44ce3..2b6eabcf8 100644
  	is_6g = is_6ghz_op_class(iface->conf->op_class);
  	for (j = 0; j < iface->interfaces->count; j++) {
  		struct hostapd_iface *other;
-@@ -3515,14 +3520,16 @@ int ieee802_11_set_beacon(struct hostapd_data *hapd)
+@@ -3518,20 +3524,20 @@ int ieee802_11_set_beacon(struct hostapd_data *hapd)
  
  		other_iface_6g = is_6ghz_op_class(other->conf->op_class);
  
 -		if (is_6g == other_iface_6g && !hapd_mld)
-+		if (is_6g == other_iface_6g && !hapd_mld &&
-+		    (is_6g || !hostapd_oce_lower_band(other->bss[0])))
- 			continue;
- 
+-			continue;
+-
  		for (i = 0; i < other->num_bss; i++) {
- #ifdef CONFIG_IEEE80211BE
- 			if (is_6g == other_iface_6g &&
- 			    !(hapd_mld && other->bss[i]->conf->mld_ap &&
+-#ifdef CONFIG_IEEE80211BE
+-			if (is_6g == other_iface_6g &&
+-			    !(hapd_mld && other->bss[i]->conf->mld_ap &&
 -			      hostapd_is_ml_partner(hapd, other->bss[i])))
-+			      hostapd_is_ml_partner(hapd, other->bss[i])) &&
-+			    (is_6g || !hostapd_oce_lower_band(other->bss[i])))
++			struct hostapd_data *bss = other->bss[i];
++			bool partner = false;
++
++			if (!bss || !bss->started || !bss->beacon_set_done)
  				continue;
- #endif /* CONFIG_IEEE80211BE */
+-#endif /* CONFIG_IEEE80211BE */
+ 
+-			if (other->bss[i] && other->bss[i]->started &&
+-			    other->bss[i]->beacon_set_done)
+-				__ieee802_11_set_beacon(other->bss[i]);
++#ifdef CONFIG_IEEE80211BE
++			partner = hapd_mld && bss->conf->mld_ap &&
++				hostapd_is_ml_partner(hapd, bss);
++#endif /* CONFIG_IEEE80211BE */
++			if (is_6g != other_iface_6g || partner ||
++			    (!is_6g && hostapd_oce_lower_band(bss)))
++				__ieee802_11_set_beacon(bss);
+ 		}
+ 	}
  
 diff --git a/src/ap/ieee802_11.c b/src/ap/ieee802_11.c
 index 8243cfaac..705168045 100644
@@ -333,7 +358,7 @@ index 9eb258ffb..d5fbb2c22 100644
  				 struct sta_info *sta, int success,
  				 struct wpabuf *erp_resp,
 diff --git a/src/common/ieee802_11_defs.h b/src/common/ieee802_11_defs.h
-index 59462a59a..f1d49c0f3 100644
+index e13b0e8d6..3afc5d44b 100644
 --- a/src/common/ieee802_11_defs.h
 +++ b/src/common/ieee802_11_defs.h
 @@ -890,6 +890,8 @@ static inline bool sec_prof_is_sae(int p)
@@ -346,10 +371,10 @@ index 59462a59a..f1d49c0f3 100644
  #define WLAN_RRM_CAPS_FTM_RANGE_REPORT BIT(2)
  #define WLAN_RRM_CAPS_CIVIC_LOCATION_MEASUREMENT BIT(3)
 diff --git a/tests/hwsim/test_oce.py b/tests/hwsim/test_oce.py
-index 55df8af3b..7992d9405 100644
+index f1226c57e..22f28674e 100644
 --- a/tests/hwsim/test_oce.py
 +++ b/tests/hwsim/test_oce.py
-@@ -301,3 +301,59 @@ def test_oce_ap_tx_power_ip_subnet(dev, apdev):
+@@ -327,3 +327,80 @@ def test_oce_ap_tx_power_ip_subnet(dev, apdev):
          raise Exception("Unexpected Transmit Power: %d dBm" % tx_power)
      if attrs.get(108) != bytes.fromhex("020000000100"):
          raise Exception("No IP Subnet Identifier attribute")
@@ -361,6 +386,22 @@ index 55df8af3b..7992d9405 100644
 +        elems.append((ie[0], ie[2:2 + ie[1]]))
 +        ie = ie[2 + ie[1]:]
 +    return elems
++
++def oce_rnr_bss(elems):
++    """Return the BSSs in the Reduced Neighbor Report elements as a dict of
++    (operating class, channel) by BSSID"""
++    bss = {}
++    for pos in [e for i, e in elems if i == 201]:
++        while len(pos) >= 4:
++            count = (pos[0] >> 4) + 1
++            tlen = pos[1]
++            info = pos[4:]
++            for k in range(count):
++                tbtt = info[k * tlen:(k + 1) * tlen]
++                if len(tbtt) >= 7:
++                    bss[tbtt[1:7].hex(':')] = (pos[2], pos[3])
++            pos = info[count * tlen:]
++    return bss
 +
 +def test_oce_ap_colocated_rnr(dev, apdev):
 +    """OCE AP reports co-located 2.4/5 GHz BSSs and their channels"""
@@ -381,27 +422,9 @@ index 55df8af3b..7992d9405 100644
 +    dev[0].scan_for_bss(bssid0, freq="2412", force_scan=True)
 +    elems = oce_bss_elems(dev[0], bssid0)
 +
-+    rnr = [e for i, e in elems if i == 201]
-+    if not rnr:
-+        raise Exception("No Reduced Neighbor Report element")
-+    found = False
-+    for e in rnr:
-+        pos = e
-+        while len(pos) >= 4:
-+            count = (pos[0] >> 4) + 1
-+            tlen = pos[1]
-+            op_class, chan = pos[2], pos[3]
-+            info = pos[4:]
-+            for k in range(count):
-+                tbtt = info[k * tlen:(k + 1) * tlen]
-+                if len(tbtt) >= 7 and tbtt[1:7].hex(':') == bssid1:
-+                    if op_class != 81 or chan != 11:
-+                        raise Exception("Unexpected op class/channel %d/%d"
-+                                        % (op_class, chan))
-+                    found = True
-+            pos = info[count * tlen:]
-+    if not found:
-+        raise Exception("Co-located BSS not in the RNR")
++    rnr = oce_rnr_bss(elems)
++    if rnr.get(bssid1) != (81, 11):
++        raise Exception("Co-located BSS not in the RNR: " + str(rnr))
 +
 +    acr = [e for i, e in elems if i == 51]
 +    if acr != [bytes([81, 11])]:
@@ -409,6 +432,29 @@ index 55df8af3b..7992d9405 100644
 +    rm = [e for i, e in elems if i == 70]
 +    if not rm or not rm[0][2] & 0x01:
 +        raise Exception("AP Channel Report capability not set")
++
++def test_oce_ap_colocated_rnr_second_bss(dev, apdev, params):
++    """OCE AP as the second BSS reports a co-located BSS that starts later"""
++    ifname = apdev[0]['ifname']
++    bssid = apdev[0]['bssid'][:-1] + '1'
++    # BSSs added from configuration files, as when hostapd starts with them:
++    # the ENABLE command that hostapd.add_ap() uses refreshes all Beacon frames
++    for dev_idx, name, addr, channel, conf in [
++            (0, ifname, apdev[0]['bssid'], 1, "ssid=not-oce\n"),
++            (0, ifname + "-2", bssid, 1, "ssid=test-oce\nmbo=1\noce=4\n"),
++            (1, apdev[1]['ifname'], apdev[1]['bssid'], 11, "ssid=other\n")]:
++        fname = os.path.join(params['logdir'], name + ".conf")
++        with open(fname, "w") as f:
++            f.write("driver=nl80211\nctrl_interface=/var/run/hostapd\n" +
++                    "hw_mode=g\nchannel=%d\nieee80211n=1\n" % channel +
++                    "interface=%s\nbssid=%s\n" % (name, addr) + conf)
++        hostapd.add_bss(apdev[dev_idx], name, fname)
++
++    # Only Beacon frames: Probe Response frames are built when sent
++    dev[0].scan_for_bss(bssid, freq="2412", force_scan=True, passive=True)
++    rnr = oce_rnr_bss(oce_bss_elems(dev[0], bssid))
++    if rnr.get(apdev[1]['bssid']) != (81, 11):
++        raise Exception("Co-located BSS not in the RNR: " + str(rnr))
 -- 
 2.47.3
 
