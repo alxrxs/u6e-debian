@@ -17,7 +17,7 @@ const NLM_F_REQUEST: u16 = 1;
 const NLM_F_DUMP: u16 = 0x300;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
-const NLA_TYPE_MASK: u16 = 0x3fff;
+pub const NLA_TYPE_MASK: u16 = 0x3fff;
 /// How long a reply may take: a dump of the interfaces asks the firmware for
 /// each one's transmit power, and may wait for the RTNL lock before.
 const REPLY_WAIT: libc::time_t = 2;
@@ -60,12 +60,12 @@ const ATTR_WIPHY: u16 = 1;
 const ATTR_IFINDEX: u16 = 3;
 const ATTR_IFNAME: u16 = 4;
 const ATTR_IFTYPE: u16 = 5;
-const ATTR_MAC: u16 = 6;
+pub const ATTR_MAC: u16 = 6;
 const ATTR_STA_INFO: u16 = 21;
 const ATTR_WIPHY_BANDS: u16 = 22;
 const ATTR_REG_RULES: u16 = 34;
 const ATTR_WIPHY_FREQ: u16 = 38;
-const ATTR_SSID: u16 = 52;
+pub const ATTR_SSID: u16 = 52;
 const ATTR_SURVEY_INFO: u16 = 84;
 const ATTR_WIPHY_TX_POWER_LEVEL: u16 = 98;
 const ATTR_CHANNEL_WIDTH: u16 = 159;
@@ -845,6 +845,10 @@ pub fn parse_reg(raw: &[u8]) -> Vec<RegRule> {
 mod tests {
     use super::*;
     use crate::regdomain::{RRF_AUTO_BW, RRF_NO_IR};
+    use std::fs;
+    use std::net::IpAddr;
+    use std::path::PathBuf;
+    use u6e_proto::mac;
 
     const INTERFACES: &[u8] = include_bytes!("../tests/fixtures/interfaces.bin");
     const STATIONS: &[u8] = include_bytes!("../tests/fixtures/station-wlan5.42.bin");
@@ -852,6 +856,47 @@ mod tests {
     const SURVEY_24: &[u8] = include_bytes!("../tests/fixtures/survey-wiphy0.bin");
     const SURVEY_5: &[u8] = include_bytes!("../tests/fixtures/survey-wiphy1.bin");
     const SURVEY_6: &[u8] = include_bytes!("../tests/fixtures/survey-wiphy2.bin");
+
+    /// The fixtures were recorded on real APs and are public: whatever names a
+    /// site in them is a stand-in (examples/record.rs).
+    #[test]
+    fn the_fixtures_name_nobody() {
+        let ours = |m: [u8; 6]| m[..4] == [2, 0, 0, 0] || m == [0; 6] || m == [0xff; 6];
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let mut dirs = vec![PathBuf::from(dir)];
+        let mut files = 0;
+        while let Some(dir) = dirs.pop() {
+            for path in fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                files += 1;
+                let (name, raw) = (path.display(), fs::read(&path).unwrap());
+                if path.extension().is_some_and(|e| e == "bin") {
+                    for (ty, d) in records(&raw).flatten() {
+                        assert!(ty != ATTR_MAC || ours(mac_of(d)), "{name}: a MAC");
+                        assert!(
+                            ty != ATTR_SSID || d.starts_with(b"ssid-"),
+                            "{name}: an SSID"
+                        );
+                    }
+                    continue;
+                }
+                let text = String::from_utf8(raw).unwrap();
+                for w in text.split(|c: char| !c.is_ascii_hexdigit() && c != ':' && c != '.') {
+                    assert!(mac::parse(w).is_none_or(ours), "{name}: a MAC");
+                    let public = match w.parse::<IpAddr>() {
+                        Ok(IpAddr::V4(a)) => a.octets()[..3] == [192, 0, 2],
+                        Ok(IpAddr::V6(a)) => a.segments()[..2] == [0x2001, 0xdb8],
+                        Err(_) => true,
+                    };
+                    assert!(public || w == "0.0.0.0" || w == "::", "{name}: an address");
+                }
+            }
+        }
+        assert!(files > 20, "{files} looked at");
+    }
 
     fn iface<'a>(all: &'a [Iface], name: &str) -> &'a Iface {
         all.iter().find(|i| i.name == name).unwrap()

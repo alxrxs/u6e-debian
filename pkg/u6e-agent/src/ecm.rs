@@ -44,7 +44,7 @@ pub const CAP: usize = 4096;
 pub const TOP: usize = 6;
 /// ECM's `accel_mode` of a connection the hardware forwards
 /// (ECM_FRONT_END_ACCELERATION_MODE_ACCEL).
-const ACCEL: i32 = 2;
+pub const ACCEL: i32 = 2;
 /// ECM's own message buffer: one connection fits in one read.
 const BUF: usize = 32 * 1024;
 

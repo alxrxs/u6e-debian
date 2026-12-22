@@ -10,30 +10,36 @@
 //! or 2001:db8::/64 and every SSID by ssid-a, ssid-b, ... in the order first
 //! seen, and the regulatory country by 00.
 
-#![allow(dead_code)]
-
+// The agent is no library: what reads each source is taken from it as it is.
+#[allow(dead_code)]
+#[path = "../src/clientsock.rs"]
+mod clientsock;
+#[allow(dead_code)]
+#[path = "../src/ecm.rs"]
+mod ecm;
+#[allow(dead_code)]
+#[path = "../src/hostapd.rs"]
+mod hostapd;
+#[allow(dead_code)]
 #[path = "../src/nl80211.rs"]
 mod nl80211;
+#[allow(dead_code)]
 #[path = "../src/regdomain.rs"]
 mod regdomain;
 
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::unix::net::UnixDatagram;
 use std::path::Path;
-use std::time::Duration;
 use std::{env, fs, process};
 
+use hostapd::Hostapd;
+use nl80211::{ATTR_MAC, ATTR_SSID, NLA_TYPE_MASK};
 use u6e_proto::mac;
 
-const HOSTAPD: &str = "/run/hostapd";
-const ECM: &str = "/dev/ecm_state";
 /// The connections of the ECM fixture: the newest, and the newest one the
-/// hardware does not forward.
+/// hardware does not forward now.
 const ECM_CONNS: usize = 12;
-const ATTR_MAC: u16 = 6;
 const ATTR_REG_ALPHA2: u16 = 33;
-const ATTR_SSID: u16 = 52;
-const NLA_TYPE_MASK: u16 = 0x3fff;
 
 /// The stand-ins handed out so far, so one MAC or SSID keeps its stand-in
 /// across the files.
@@ -46,7 +52,7 @@ struct Scrub {
 
 impl Scrub {
     fn mac(&mut self, m: &[u8]) -> [u8; 6] {
-        [2, 0, 0, 0, 0, index(&mut self.macs, m) as u8 + 1]
+        [2, 0, 0, 0, 0, stand_in(&mut self.macs, m, 255) + 1]
     }
 
     /// A documentation address of the same family; the unspecified one
@@ -59,7 +65,7 @@ impl Scrub {
             IpAddr::V4(v) => v.octets().to_vec(),
             IpAddr::V6(v) => v.octets().to_vec(),
         };
-        let n = u8::try_from(index(&mut self.ips, &octets) + 1).expect("at most 255 addresses");
+        let n = stand_in(&mut self.ips, &octets, 254) + 1;
         match a {
             IpAddr::V4(_) => Ipv4Addr::new(192, 0, 2, n).into(),
             IpAddr::V6(_) => Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, n.into()).into(),
@@ -91,7 +97,8 @@ impl Scrub {
     }
 
     fn ssid(&mut self, s: &[u8]) -> Vec<u8> {
-        format!("ssid-{}", (b'a' + index(&mut self.ssids, s) as u8) as char).into_bytes()
+        let letter = b'a' + stand_in(&mut self.ssids, s, 26);
+        [b"ssid-", &[letter][..]].concat()
     }
 
     /// A dump with the MAC, SSID and country of each record replaced, every other
@@ -157,17 +164,22 @@ impl Scrub {
     }
 }
 
-/// The position of `v` in `seen`, added at the end if new.
-fn index(seen: &mut Vec<Vec<u8>>, v: &[u8]) -> usize {
-    seen.iter().position(|s| s == v).unwrap_or_else(|| {
+/// The number of `v`'s stand-in, a new one if it has none. Past `max`, the
+/// recording ends: two of them behind one stand-in would be a fixture of an AP
+/// that never was.
+fn stand_in(seen: &mut Vec<Vec<u8>>, v: &[u8], max: u8) -> u8 {
+    let n = seen.iter().position(|s| s == v).unwrap_or_else(|| {
         seen.push(v.to_vec());
         seen.len() - 1
-    })
+    });
+    assert!(n < usize::from(max), "more than {max} of a kind to replace");
+    n as u8
 }
 
 /// The connections of an ECM dump the fixture keeps, whole: the first
-/// [`ECM_CONNS`] (ECM lists the newest first) and the first the hardware
-/// does not forward.
+/// [`ECM_CONNS`] (ECM lists the newest first) and the first whose mode is not
+/// the hardware's now. That is an ended one as a rule, which the parser counts
+/// as offloaded by its packets.
 fn ecm_part(dump: &str) -> String {
     let serial = |l: &str| {
         l.strip_prefix("conns.conn.")?
@@ -182,7 +194,8 @@ fn ecm_part(dump: &str) -> String {
             _ => records.push(vec![line]),
         }
     }
-    let forwarded = |r: &Vec<&str>| r.iter().any(|l| l.ends_with("accel_mode=2"));
+    let accelerated = format!("accel_mode={}", ecm::ACCEL);
+    let forwarded = |r: &Vec<&str>| r.iter().any(|l| l.ends_with(&accelerated));
     let slow = records.iter().position(|r| !forwarded(r));
     let mut out = String::new();
     for (i, r) in records.iter().enumerate() {
@@ -196,23 +209,11 @@ fn ecm_part(dump: &str) -> String {
     out
 }
 
-fn status(iface: &str, client: &Path) -> String {
-    let _ = fs::remove_file(client);
-    let Ok(sock) = UnixDatagram::bind(client) else {
-        return String::new();
-    };
-    let _ = sock.set_read_timeout(Some(Duration::from_secs(1)));
-    let _ = sock.send_to(b"STATUS", format!("{HOSTAPD}/{iface}"));
-    let mut buf = vec![0; 65536];
-    let n = sock.recv(&mut buf).unwrap_or(0);
-    let _ = fs::remove_file(client);
-    String::from_utf8_lossy(&buf[..n]).into_owned()
-}
-
-fn run(dir: &Path) -> std::io::Result<()> {
+fn run(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let mut scrub = Scrub::default();
     let mut nl = nl80211::Nl80211::open()?;
+    let mut hostapd = Hostapd::bind(dir, "record", Path::new(hostapd::DIR))?;
     let raw = nl.dump_interfaces()?.to_vec();
     fs::write(dir.join("interfaces.bin"), scrub.dump(&raw))?;
     let mut radios = Vec::new();
@@ -223,7 +224,8 @@ fn run(dir: &Path) -> std::io::Result<()> {
         let stations = scrub.dump(nl.dump_stations(i.ifindex)?);
         fs::write(dir.join(format!("station-{}.bin", i.name)), stations)?;
         if i.kind == nl80211::IFTYPE_AP {
-            let text = scrub.status(&status(&i.name, &dir.join("status.sock")));
+            let said = |e| io::Error::other(format!("hostapd of {}: {e}", i.name));
+            let text = scrub.status(&hostapd.request(&i.name, "STATUS").map_err(said)?);
             fs::write(dir.join(format!("status-{}.txt", i.name)), text)?;
             if !radios.contains(&i.wiphy) {
                 radios.push(i.wiphy);
@@ -236,7 +238,7 @@ fn run(dir: &Path) -> std::io::Result<()> {
             }
         }
     }
-    let dump = fs::read_to_string(ECM)?;
+    let dump = fs::read_to_string(ecm::DEVICE)?;
     fs::write(dir.join("ecm-state.txt"), scrub.ecm(&ecm_part(&dump)))?;
     Ok(())
 }
