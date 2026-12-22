@@ -50,6 +50,40 @@ const QOS_MGMT_SOCKET: &str = "/run/u6e-qos/sock";
 pub const SYNCHRONIZED: &str = "/run/systemd/timesync/synchronized";
 const TEXT_MAX: usize = 64 << 10;
 
+/// The settings whose value hostapd opens as a file or a socket (its
+/// config_file.c), but for those [`allowed`] judges by name. Root's hostapd
+/// runs in `/`, so a relative path is a path too.
+const FILE_KEYS: [&str; 28] = [
+    "accept_mac_file",
+    "acct_server_ca_cert",
+    "acct_server_client_cert",
+    "acct_server_private_key",
+    "afcd_sock",
+    "ap_settings",
+    "auth_server_ca_cert",
+    "auth_server_client_cert",
+    "auth_server_private_key",
+    "ca_cert",
+    "deny_mac_file",
+    "dh_file",
+    "dump_msk_file",
+    "eap_user_file",
+    "extra_cred",
+    "imsi_privacy_key",
+    "ocsp_stapling_response",
+    "ocsp_stapling_response_multi",
+    "private_key",
+    "private_key2",
+    "radius_req_attr_sqlite",
+    "radius_server_clients",
+    "rxkh_file",
+    "sae_password_file",
+    "server_cert",
+    "server_cert2",
+    "wpa_psk_file",
+    "wps_pin_requests",
+];
+
 /// BSS settings hostapd reads from its configuration at each use, so a `SET`
 /// takes effect with no other step than rebuilding the beacon: bss_load.c
 /// rereads the period and the averaging at every update, beacon.c the DTIM
@@ -210,8 +244,8 @@ pub fn parse(band: Band, text: &str) -> Result<Conf, String> {
 /// touch anything but hostapd's own files: the control sockets and their
 /// group are fixed, as is the QoS Management service's socket, a VLAN file
 /// is its BSS's, a bridge and FT's interface are a client VLAN's, an OWE
-/// transition partner is another of the AP's BSSs, and any other path lies
-/// in [`FILES`].
+/// transition partner is another of the AP's BSSs, and any other file
+/// ([`FILE_KEYS`]), or value that looks like a path, lies in [`FILES`].
 fn allowed(bss: &str, k: &str, v: &str) -> bool {
     match k {
         "ctrl_interface" => v == CTRL_INTERFACE,
@@ -224,7 +258,9 @@ fn allowed(bss: &str, k: &str, v: &str) -> bool {
         "bssid" => placeholder(v) || mac::parse(v).is_some(),
         // Names a database hostapd writes, in a form of its own.
         "eap_sim_db" => false,
-        _ if v.starts_with('/') => v.starts_with(FILES) && !v.split('/').any(|c| c == ".."),
+        _ if FILE_KEYS.contains(&k) || v.starts_with('/') => {
+            v.starts_with(FILES) && !v.split('/').any(|c| c == "..")
+        }
         _ => true,
     }
 }
@@ -631,6 +667,18 @@ pub mod tests {
         ] {
             let line = format!("qos_mgmt_socket={socket}");
             assert!(refused("qos_mgmt_socket=", &line).contains("not allowed"));
+        }
+        // hostapd runs in /, and takes a database for a file of users.
+        for file in [
+            "etc/shadow",
+            "shadow",
+            "sqlite:/etc/x",
+            "./run/hostapd-u6e/x",
+        ] {
+            for key in FILE_KEYS {
+                let line = format!("{key}={file}");
+                assert!(refused("ssid=", &line).contains("not allowed"), "{line}");
+            }
         }
         assert!(refused("ssid=", "default_vlanid=42 x").contains("not allowed"));
         for partner in ["wlan5-1", "eth0", "wlan5-x", "wlan7"] {
