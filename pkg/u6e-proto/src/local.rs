@@ -266,6 +266,9 @@ mod tests {
             let (mut c, _) = l.accept().unwrap();
             let n: u32 = read_frame(&mut c).unwrap();
             write_secret_frame(&mut c, &(n + 1)).unwrap();
+            // A child another test forked may have the listener open still.
+            // SAFETY: shutdown on a socket this thread owns.
+            unsafe { libc::shutdown(l.as_raw_fd(), libc::SHUT_RDWR) };
         });
         let wait = Duration::from_secs(5);
         let (_, answer) = ask::<u32>(&path, wait, &41u32).unwrap();
