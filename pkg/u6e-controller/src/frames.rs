@@ -3,26 +3,22 @@
 //! written from an encoding wiped once sent. Its frames can hold a Wi-Fi
 //! configuration's secrets.
 
-use std::io::{self, ErrorKind};
+use std::io;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use u6e_proto::frame::{MAX_FRAME, read_frame, write_frame, zeroize};
+use u6e_proto::frame::{body_len, decode_body, write_frame, zeroize};
 
 pub async fn read<T: DeserializeOwned>(r: &mut (impl AsyncRead + Unpin)) -> io::Result<T> {
-    let mut frame = vec![0; 4];
-    r.read_exact(&mut frame).await?;
-    let len = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
-    if len > MAX_FRAME {
-        let why = format!("frame of {len} B exceeds {MAX_FRAME}");
-        return Err(io::Error::new(ErrorKind::InvalidData, why));
+    let mut prefix = [0; 4];
+    r.read_exact(&mut prefix).await?;
+    let mut body = vec![0; body_len(prefix)?];
+    if let Err(e) = r.read_exact(&mut body).await {
+        zeroize(&mut body);
+        return Err(e);
     }
-    frame.resize(4 + len as usize, 0);
-    let read = r.read_exact(&mut frame[4..]).await;
-    let msg = read.and_then(|_| read_frame(&mut frame.as_slice()));
-    zeroize(&mut frame);
-    msg
+    decode_body(&mut body)
 }
 
 pub async fn write<T: Serialize>(w: &mut (impl AsyncWrite + Unpin), msg: &T) -> io::Result<()> {

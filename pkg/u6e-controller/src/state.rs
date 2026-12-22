@@ -474,7 +474,8 @@ impl Ap {
         else {
             return false;
         };
-        snap.config_sha256 != Some(latest.sha256) && hello.built_ms() < latest.signed_ms
+        snap.config_sha256 != Some(latest.sha256)
+            && hello.built_ms().is_none_or(|b| b < latest.signed_ms)
     }
 
     pub fn is_up(&self) -> bool {

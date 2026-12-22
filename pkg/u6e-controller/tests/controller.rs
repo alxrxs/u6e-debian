@@ -3316,7 +3316,7 @@ impl Judge {
             if c.radios.iter().any(|r| r.text.contains("# refused")) {
                 return Err("a radio's file is wrong".into());
             }
-            let replay = config::replayed(c.seq, self.last, "the last applied", self.built);
+            let replay = config::replayed(c.seq, self.last, "the last applied", Some(self.built));
             replay
                 .or_else(|| config::expired(&c, Some(now_ms())))
                 .map_or(Ok(()), Err)
@@ -3607,7 +3607,7 @@ fn configurations_are_never_replayed_not_even_across_a_reboot() {
     asked.join().unwrap().unwrap();
     assert!(first.seq > built);
     // Sent again, it is a replay.
-    assert!(config::replayed(first.seq, judge.last, "the last applied", built).is_some());
+    assert!(config::replayed(first.seq, judge.last, "the last applied", Some(built)).is_some());
 
     // A reboot onto the same image: back on the image's configuration, the
     // latest is signed again, newer, and applies.
@@ -3629,7 +3629,7 @@ fn configurations_are_never_replayed_not_even_across_a_reboot() {
     ap1.hears_nothing(Duration::from_millis(400));
     assert!(!r.c.state.read().ap("ap1").unwrap().drifts());
     assert_eq!(
-        config::replayed(again.seq, 0, "the last applied", rebuilt),
+        config::replayed(again.seq, 0, "the last applied", Some(rebuilt)),
         Some(format!(
             "replayed: sequence {} is not past {rebuilt}, this image's build time",
             again.seq

@@ -42,7 +42,9 @@ const SPKI_PREFIX: [u8; 12] = [
 pub enum TlsError {
     /// The input is not a PEM private key.
     BadPem,
-    /// The key is valid but not Ed25519.
+    /// It is one, but the key in it does not load: why.
+    BadKey(Error),
+    /// The key is of another kind than Ed25519.
     NotEd25519,
 }
 
@@ -50,6 +52,7 @@ impl fmt::Display for TlsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BadPem => f.write_str("not a PEM private key"),
+            Self::BadKey(e) => write!(f, "the private key does not load: {e}"),
             Self::NotEd25519 => f.write_str("private key is not Ed25519"),
         }
     }
@@ -70,7 +73,7 @@ impl Identity {
         let key = default_provider()
             .key_provider
             .load_private_key(der)
-            .map_err(|_| TlsError::NotEd25519)?;
+            .map_err(TlsError::BadKey)?;
         let spki = key.public_key().ok_or(TlsError::NotEd25519)?;
         let public = ed25519_key(spki.as_ref()).ok_or(TlsError::NotEd25519)?;
         let certified = Arc::new(CertifiedKey::new(
@@ -331,6 +334,15 @@ mod tests {
             ClientConnection::new(client, name).unwrap(),
             ServerConnection::new(server).unwrap(),
         )
+    }
+
+    #[test]
+    fn a_key_that_does_not_load_is_not_called_another_kind() {
+        let e = |pem: &str| Identity::from_pem(pem).err().unwrap();
+        assert!(matches!(e("no key"), TlsError::BadPem));
+        // The version, the algorithm and no key.
+        let cut = "-----BEGIN PRIVATE KEY-----\nMAcCAQAwAgYA\n-----END PRIVATE KEY-----\n";
+        assert!(matches!(e(cut), TlsError::BadKey(_)));
     }
 
     #[test]

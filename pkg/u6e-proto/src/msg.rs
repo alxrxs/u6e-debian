@@ -148,25 +148,23 @@ pub struct Hello {
 impl Hello {
     /// The image's name: where its build keeps it, and what a rollout names.
     pub fn image(&self) -> &str {
-        self.manifest_line("image")
+        manifest_line(&self.manifest, "image")
     }
 
-    /// The image's build time in milliseconds since the Unix epoch; 0 for an
-    /// image from before the manifest said. No configuration the controller
-    /// signed before it (its sequence number is its signing time) applies on
-    /// the image.
-    pub fn built_ms(&self) -> u64 {
-        self.manifest_line("built_ms").parse().unwrap_or(0)
+    /// The image's build time in milliseconds since the Unix epoch, which
+    /// every image's manifest says. No configuration the controller signed
+    /// before it (its sequence number is its signing time) applies on the
+    /// image.
+    pub fn built_ms(&self) -> Option<u64> {
+        manifest_line(&self.manifest, "built_ms").parse().ok()
     }
+}
 
-    /// The value of the manifest's `<key>:` line; empty without one.
-    fn manifest_line(&self, key: &str) -> &str {
-        let line = self
-            .manifest
-            .lines()
-            .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'));
-        line.unwrap_or_default().trim()
-    }
+/// The value of the `<key>:` line of an `/etc/u6e-image`; empty without one.
+pub fn manifest_line<'a>(manifest: &'a str, key: &str) -> &'a str {
+    let mut lines = manifest.lines();
+    let line = lines.find_map(|l| l.strip_prefix(key)?.strip_prefix(':'));
+    line.unwrap_or_default().trim()
 }
 
 /// The state of the AP at one tick.
@@ -1641,11 +1639,11 @@ mod tests {
             "image:     20261025-120000-abc-def-ap1\nbuilt_ms:  1792929600000\nkernel:    x\n",
         );
         assert_eq!(h.image(), "20261025-120000-abc-def-ap1");
-        assert_eq!(h.built_ms(), 1_792_929_600_000);
-        // From before the build time was written; and nonsense.
-        let old = hello("image: old\nkernel: x\n");
-        assert_eq!((old.image(), old.built_ms()), ("old", 0));
+        assert_eq!(h.built_ms(), Some(1_792_929_600_000));
+        // No build time; and nonsense.
+        let none = hello("image: a\nkernel: x\n");
+        assert_eq!((none.image(), none.built_ms()), ("a", None));
         let bad = hello("images: x\nbuilt_ms: soon\n");
-        assert_eq!((bad.image(), bad.built_ms()), ("", 0));
+        assert_eq!((bad.image(), bad.built_ms()), ("", None));
     }
 }

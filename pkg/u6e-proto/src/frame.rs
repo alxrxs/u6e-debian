@@ -43,25 +43,34 @@ fn encode(msg: &impl Serialize) -> io::Result<Vec<u8>> {
 /// Reads one frame; a length above [`MAX_FRAME`] is refused before anything is
 /// allocated for it.
 pub fn read_frame<R: Read, T: DeserializeOwned>(r: &mut R) -> io::Result<T> {
-    let mut body = read_body(r)?;
-    let msg = postcard::from_bytes(&body).map_err(invalid);
-    zeroize(&mut body);
-    msg
+    let mut prefix = [0; 4];
+    r.read_exact(&mut prefix)?;
+    let mut body = vec![0; body_len(prefix)?];
+    if let Err(e) = r.read_exact(&mut body) {
+        // What came of it may be half a configuration.
+        zeroize(&mut body);
+        return Err(e);
+    }
+    decode_body(&mut body)
 }
 
-fn read_body<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
-    let mut len = [0; 4];
-    r.read_exact(&mut len)?;
-    let len = u32::from_le_bytes(len);
+/// The length of the body after `prefix`, one a frame may have.
+pub fn body_len(prefix: [u8; 4]) -> io::Result<usize> {
+    let len = u32::from_le_bytes(prefix);
     if len > MAX_FRAME {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             format!("frame of {len} B exceeds {MAX_FRAME}"),
         ));
     }
-    let mut body = vec![0; len as usize];
-    r.read_exact(&mut body)?;
-    Ok(body)
+    Ok(len as usize)
+}
+
+/// The message a frame's `body` holds; the body is wiped.
+pub fn decode_body<T: DeserializeOwned>(body: &mut [u8]) -> io::Result<T> {
+    let msg = postcard::from_bytes(body).map_err(invalid);
+    zeroize(body);
+    msg
 }
 
 /// Overwrites `buf` with zeros in a way the compiler keeps, for memory that
@@ -92,14 +101,7 @@ pub fn frame_body(buf: &[u8]) -> io::Result<Option<(&[u8], usize)>> {
     let Some(prefix) = buf.first_chunk::<4>() else {
         return Ok(None);
     };
-    let len = u32::from_le_bytes(*prefix);
-    if len > MAX_FRAME {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            format!("frame of {len} B exceeds {MAX_FRAME}"),
-        ));
-    }
-    let end = 4 + len as usize;
+    let end = 4 + body_len(*prefix)?;
     Ok(buf.get(4..end).map(|body| (body, end)))
 }
 

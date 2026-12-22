@@ -50,7 +50,7 @@ use u6e_proto::local::{poll, pollfd};
 use u6e_proto::log::Failures;
 use u6e_proto::msg::{
     AgentMsg, Command, CommandKind, CommandResult, ConfigApplied, CtlMsg, Event, Flows, Hello,
-    SignedConfig, Snapshot,
+    SignedConfig, Snapshot, manifest_line,
 };
 use u6e_proto::tls::{self, Identity};
 use u6e_proto::{PROTOCOL, delta, version};
@@ -837,19 +837,11 @@ pub fn local_hello() -> Hello {
     let image = read("/etc/u6e-image");
     Hello {
         ap: read("/proc/sys/kernel/hostname"),
-        hostapd: hostapd_version(&image),
+        hostapd: manifest_line(&image, "hostapd").to_owned(),
         manifest: image,
         kernel: read("/proc/sys/kernel/osrelease"),
         agent: env!("CARGO_PKG_VERSION").to_owned(),
     }
-}
-
-/// The `hostapd: <version>` line of an `/etc/u6e-image`.
-fn hostapd_version(image: &str) -> String {
-    image
-        .lines()
-        .find_map(|l| l.strip_prefix("hostapd:"))
-        .map_or_else(String::new, |v| v.trim().to_owned())
 }
 
 #[cfg(test)]
@@ -2330,13 +2322,5 @@ mod tests {
             } => assert!(radio == "radio5" && reason.starts_with("no spectrum helper")),
             other => panic!("{other:?}"),
         }
-    }
-
-    #[test]
-    fn hello_reads_the_image_file() {
-        let image = "image: u6e-2026.10\nhostapd: 2.11\nkernel: 6.12.0";
-        assert_eq!(hostapd_version(image), "2.11");
-        assert_eq!(hostapd_version(""), "");
-        assert_eq!(hostapd_version("image: u6e-2026.10"), "");
     }
 }

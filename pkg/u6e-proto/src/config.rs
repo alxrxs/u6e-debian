@@ -16,6 +16,11 @@ use crate::msg::{RadioConfig, SignedConfig};
 /// Sets what is signed here apart from anything else a key could sign.
 const CONTEXT: &str = "u6e wifi config";
 
+/// Never seen: strings, numbers and lists of them always encode, and a Vec
+/// always has room. A default instead would be one hash, and one signature,
+/// for every configuration.
+const ENCODES: &str = "a configuration encodes";
+
 /// How long a signed configuration may apply: every one the controller signs
 /// is sent at once (a live apply or a re-push), so one held back longer is a
 /// replay.
@@ -24,8 +29,7 @@ pub const VALIDITY_MS: u64 = 10 * 60 * 1000;
 /// The hash a configuration is known by: SHA-256 of the postcard encoding of
 /// its radios, in order.
 pub fn config_sha256(radios: &[RadioConfig]) -> [u8; 32] {
-    // Into a Vec, of types that always encode: it cannot fail.
-    let bytes = postcard::to_stdvec(radios).unwrap_or_default();
+    let bytes = postcard::to_stdvec(radios).expect(ENCODES);
     let mut h = [0; 32];
     h.copy_from_slice(digest(&SHA256, &bytes).as_ref());
     h
@@ -34,7 +38,7 @@ pub fn config_sha256(radios: &[RadioConfig]) -> [u8; 32] {
 /// The bytes signed: [`CONTEXT`], the protocol, the AP, the
 /// sequence number, the end of validity and the hash, postcard-encoded.
 pub fn payload(protocol: u16, ap: &str, seq: u64, not_after: u64, sha256: &[u8; 32]) -> Vec<u8> {
-    postcard::to_stdvec(&(CONTEXT, protocol, ap, seq, not_after, sha256)).unwrap_or_default()
+    postcard::to_stdvec(&(CONTEXT, protocol, ap, seq, not_after, sha256)).expect(ENCODES)
 }
 
 /// `radios`, the configuration of `ap` signed with `key` at `seq` (the
@@ -75,11 +79,15 @@ pub fn verify(signer: &[u8; 32], ap: &str, c: &SignedConfig) -> Result<(), Strin
 }
 
 /// Why sequence number `seq` may not apply when `last` (named `what`) was
-/// the last one and `floor` the image's build time (`Hello::built_ms`): a
-/// replay unless past both. A reboot forgets the last one applied, not the
-/// image's build time, so no configuration signed before the image was built
-/// ever applies on it.
-pub fn replayed(seq: u64, last: u64, what: &str, floor: u64) -> Option<String> {
+/// the last one and `floor` the image's build time (`Hello::built_ms`,
+/// `None` when the image does not say): a replay unless past both. A reboot
+/// forgets the last one applied, not the image's build time, so no
+/// configuration signed before the image was built ever applies on it.
+pub fn replayed(seq: u64, last: u64, what: &str, floor: Option<u64>) -> Option<String> {
+    let Some(floor) = floor else {
+        let why = "the image does not say when it was built, so no configuration applies";
+        return Some(why.into());
+    };
     let (bound, what) = if last >= floor {
         (last, what)
     } else {
@@ -209,16 +217,18 @@ mod tests {
     #[test]
     fn past_the_last_and_the_images_build_time() {
         let last = "the last installed";
-        assert_eq!(replayed(11, 10, last, 5), None);
+        assert_eq!(replayed(11, 10, last, Some(5)), None);
         assert_eq!(
-            replayed(10, 10, last, 5).as_deref(),
+            replayed(10, 10, last, Some(5)).as_deref(),
             Some("replayed: sequence 10 is not past 10, the last installed")
         );
         assert_eq!(
-            replayed(8, 0, last, 9).as_deref(),
+            replayed(8, 0, last, Some(9)).as_deref(),
             Some("replayed: sequence 8 is not past 9, this image's build time")
         );
-        assert_eq!(replayed(1, 0, last, 0), None);
+        assert_eq!(replayed(1, 0, last, Some(0)), None);
+        // An image that does not say takes none, not every one.
+        assert!(replayed(11, 10, last, None).is_some());
     }
 
     /// A configuration applies until its `not_after`, and only by a clock

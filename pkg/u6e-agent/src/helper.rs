@@ -136,7 +136,7 @@ pub struct Server {
     /// This AP's name, which a configuration must be signed for.
     pub ap: String,
     /// The image's build time: no sequence number at or below it applies.
-    pub floor: u64,
+    pub floor: Option<u64>,
     /// The time a configuration's validity is judged by
     /// ([`wificonf::now_ms`]).
     pub now: fn() -> Option<u64>,
@@ -144,7 +144,7 @@ pub struct Server {
 
 impl Server {
     /// The AP's helper.
-    pub fn new(signer: Option<[u8; 32]>, ap: String, floor: u64) -> Self {
+    pub fn new(signer: Option<[u8; 32]>, ap: String, floor: Option<u64>) -> Self {
         Server {
             dir: wificonf::DIR.into(),
             state: wificonf::STATE.into(),
@@ -528,7 +528,7 @@ pub mod tests {
             cac_wait: Duration::from_secs(5),
             signer: Some(signer_public()),
             ap: "ap1".into(),
-            floor: 0,
+            floor: Some(0),
             now: || Some(0),
         };
         (s, log)
@@ -875,7 +875,7 @@ pub mod tests {
     #[test]
     fn a_configuration_older_than_the_image_is_refused_across_a_reboot() {
         let mut r = Rig::new();
-        r.server.floor = 1_000;
+        r.server.floor = Some(1_000);
         let new = || with5(&edit(WLAN5, "dtim_period=3", "dtim_period=1"), 23);
         let why = "replayed: sequence 1000 is not past 1000, this image's build time";
         assert_eq!(r.install(signed(1_000, new()), false), Err(why.into()));

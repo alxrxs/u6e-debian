@@ -248,7 +248,7 @@ pub struct Apply {
     /// outlasts the agent) is the one that counts.
     last_seq: u64,
     /// The image's build time: no sequence number at or below it applies.
-    floor: u64,
+    floor: Option<u64>,
     /// The time a configuration's validity is judged by
     /// ([`wificonf::now_ms`]).
     now: fn() -> Option<u64>,
@@ -264,7 +264,7 @@ impl Apply {
         targets: Arc<Mutex<Vec<Target>>>,
         signer: Option<[u8; 32]>,
         ap: String,
-        floor: u64,
+        floor: Option<u64>,
     ) -> Self {
         Apply {
             hostapd,
@@ -801,7 +801,7 @@ mod tests {
                 cac_wait: Duration::from_secs(2),
                 signer: Some(signer_public()),
                 ap: "ap1".into(),
-                floor: 0,
+                floor: Some(0),
                 now: || Some(0),
             };
             let sock = t.path().join("sock");
@@ -829,7 +829,7 @@ mod tests {
                 signer: Some(signer_public()),
                 ap: "ap1".into(),
                 last_seq: 0,
-                floor: 0,
+                floor: Some(0),
                 now: || Some(0),
                 steer_grace: Duration::ZERO,
                 switch_wait: Duration::from_secs(2),
@@ -993,7 +993,7 @@ mod tests {
         // An agent of an image built after the configuration was signed, as
         // after a reboot into a newer image: refused before the helper.
         let mut newer = Rig::new();
-        newer.apply.floor = 100;
+        newer.apply.floor = Some(100);
         let done = newer.run(signed(50, new()));
         assert_eq!(
             done.detail,
