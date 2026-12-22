@@ -1,48 +1,16 @@
 //! `/metrics` in the Prometheus text exposition format, rendered from the live
-//! state at each scrape. Client series exist only for associated clients, so
-//! their number follows the clients on the air, not every MAC ever seen; the
-//! connection counts only for those of an AP that has sent its flows. The
-//! spectrum series are per radio that scans, of every AP with a snapshot.
-//! The configurations' series exist only when the controller signs them,
-//! the rollouts' only when it rolls images out; the configurations sent and
-//! the rollouts ended are counted by result, every result always exported,
-//! and the last rollout that failed is timed from the rollouts the policy
-//! file keeps, so that its alert outlives a restart. The sessions refused for
-//! naming another AP are counted per AP, and a radio not as the site file
-//! plans it is timed from when it was found so. The lease exporters' series
-//! exist only when the leases are read. The client guards' violations are
-//! counted per AP, guard and VLAN from the first of each, repeats included
-//! (a sleep proxy's reports apart, per AP alone: `sleep_proxy`), and the
-//! frames their filters dropped per AP and guard as the AP counts them. Per identity (an EAP identity, or the MAC of a MAC-authenticated
-//! client), the only label of its series, so their number is bounded by
-//! the identities the sessions keep (`sessions::IDENTITIES_MAX`): its ended
-//! sessions and its bytes (those of its open sessions counted in), its
-//! clients on now; per client certificate, by its common name (the
-//! certificates the sessions keep, as many), its expiry; the RADIUS log's
-//! reads and its newest verdict exist only when it is read. The rate limits
-//! are counted per connected AP by how they stand there, every state always
-//! exported, and an AP whose offload a capture holds back says so. What an
-//! AP's client guards read of mDNS is counted per AP alone (its devices,
-//! offers, offers not answering, messages read, unreadable, evicted and
-//! dropped past the guards' rate), never per device or service, and the
-//! clients whose traffic is kept are counted. The roams are counted per AP
-//! roamed to and kind, every kind always exported, failed roams, sticky
-//! time and the clients sticky now per AP, steering per AP and answer, every
-//! answer always exported, and the moves after it per AP. The experience
-//! score is per AP with clients, with each part's mean, and per client for
-//! at most [`EXPERIENCE_CLIENTS`] associated clients that have a name (the
-//! DHCP server's device, a lease's host name or a DNS name; the first by
-//! name), labelled by MAC and name: one series per named device, not per
-//! MAC ever seen. The speed tests are counted by kind and result, every pair
-//! always exported, each AP's last one gives its rate and CPU per
-//! direction, and the clients' last one on each AP and band its rates.
-//! The presence events exist only when they go to Home Assistant: per
-//! listed device (at most `presence::DEVICES_MAX`) its state, and counted
-//! by result. The MAC authentication mapping's exist only when admins edit
-//! it: whether its last read worked and when one last did, its entries and
-//! version, and the changes by result, every result always exported. The
-//! connections over mutual TLS not made are counted per endpoint switched
-//! to it and why, every pair always exported.
+//! state at each scrape: a function for each part of the controller, which
+//! says there what its families are. The README lists them all.
+//!
+//! What holds for every family:
+//!
+//! - Its number of series is bounded: by the APs configured, the clients on
+//!   the air (never every MAC ever seen), or a bound named where the entries
+//!   are kept.
+//! - A label with a few known values (a result, a kind, a status) has every
+//!   one of them exported always, so that a rate has a zero to start from.
+//! - What a part of the controller that is off would say is not exported, nor
+//!   is a value that is not known.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -55,18 +23,19 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use u6e_proto::PROTOCOL;
 use u6e_proto::mac;
-use u6e_proto::msg::{Radio, Snapshot, Station, radio};
+use u6e_proto::msg::{ClientFlows, Radio, Snapshot, radio};
 
 use crate::experience;
 use crate::limits;
 use crate::mtls;
 use crate::policy::Outcome;
-use crate::roaming::{Answer, Kind};
-use crate::services::Table;
+use crate::presence::{Presence, STALE};
+use crate::roaming::{Answer, BETTER_DB, FAILED_MS, Kind, MOVE_MS};
+use crate::services::{SILENT_AFTER, Table};
 use crate::sessions::Totals;
 use crate::spectrum::Scan;
 use crate::speedtest;
-use crate::state::{ACTIONS, Ap, RESULTS, Shared, State};
+use crate::state::{ACTIONS, Ap, ClientView, RESULTS, Shared, State};
 use crate::time::{now_ms, unix};
 use crate::view::{band, guard_name};
 
@@ -136,331 +105,43 @@ fn unix_seconds(t: SystemTime) -> f64 {
 const GAUGE: &str = "gauge";
 const COUNTER: &str = "counter";
 
+/// One family of a table: its name, its kind, what it says, and its value for
+/// each thing the table is of.
+type Family<V> = (&'static str, &'static str, &'static str, V);
+/// An AP's value, if it has one now; a radio's; a scan's.
+type ApValue = fn(&Ap) -> Option<f64>;
 type RadioValue = fn(&Radio) -> f64;
+type ScanValue = fn(&Scan) -> f64;
 
-const RADIO_GAUGES: [(&str, &str, RadioValue); 4] = [
-    ("wifi_radio_channel", "The radio's primary channel.", |r| {
-        f64::from(r.channel)
-    }),
-    (
-        "wifi_radio_width_mhz",
-        "The radio's channel width in MHz.",
-        |r| f64::from(r.width_mhz),
-    ),
-    (
-        "wifi_radio_txpower_dbm",
-        "The radio's transmit power in dBm.",
-        |r| f64::from(r.txpower_mbm) / 100.0,
-    ),
-    (
-        "wifi_radio_noise_dbm",
-        "The noise floor on the radio's channel in dBm.",
-        |r| f64::from(r.noise_dbm),
-    ),
-];
+/// A yes or no as a gauge says it.
+fn flag(yes: bool) -> f64 {
+    f64::from(u8::from(yes))
+}
 
-const RADIO_COUNTERS: [(&str, &str, RadioValue); 4] = [
-    (
-        "wifi_radio_active_seconds_total",
-        "Time the radio was on its channel.",
-        |r| r.active_ms as f64 / 1000.0,
-    ),
-    (
-        "wifi_radio_busy_seconds_total",
-        "Time the radio sensed its channel busy.",
-        |r| r.busy_ms as f64 / 1000.0,
-    ),
-    (
-        "wifi_radio_rx_seconds_total",
-        "Time the radio spent receiving.",
-        |r| r.rx_ms as f64 / 1000.0,
-    ),
-    (
-        "wifi_radio_tx_seconds_total",
-        "Time the radio spent transmitting.",
-        |r| r.tx_ms as f64 / 1000.0,
-    ),
-];
+/// The configured APs, by name.
+type Aps<'a> = [(&'a str, &'a Ap)];
 
-type StationValue = fn(&Station) -> f64;
-
-const CLIENT_FAMILIES: [(&str, &str, &str, StationValue); 5] = [
-    (
-        "wifi_client_signal_dbm",
-        GAUGE,
-        "The client's signal at the AP in dBm.",
-        |st| f64::from(st.signal),
-    ),
-    (
-        "wifi_client_rx_bytes_total",
-        COUNTER,
-        "Bytes the AP received from the client.",
-        |st| st.rx_bytes as f64,
-    ),
-    (
-        "wifi_client_tx_bytes_total",
-        COUNTER,
-        "Bytes the AP sent to the client.",
-        |st| st.tx_bytes as f64,
-    ),
-    (
-        "wifi_client_tx_retries_total",
-        COUNTER,
-        "Frames the AP retransmitted to the client.",
-        |st| f64::from(st.tx_retries),
-    ),
-    (
-        "wifi_client_tx_rate_bps",
-        GAUGE,
-        "The AP's last transmit rate to the client in bit/s.",
-        |st| f64::from(st.tx_rate_kbps) * 1000.0,
-    ),
-];
-
-/// A radio's scan, if it was ever watched.
-type ScanValue = fn(Option<&Scan>) -> f64;
-
-const SPECTRUM_FAMILIES: [(&str, &str, &str, ScanValue); 2] = [
-    (
-        "wifi_spectrum_scans_running",
-        GAUGE,
-        "Whether the radio's spectrum scan runs, as the AP says.",
-        |s| f64::from(u8::from(s.is_some_and(|s| s.running))),
-    ),
-    (
-        "wifi_spectrum_frames_total",
-        COUNTER,
-        "Spectrum frames received from the radio.",
-        |s| s.map_or(0, |s| s.frames_total) as f64,
-    ),
-];
+/// Writes families of one sample for each AP that has the value.
+fn per_ap(m: &mut Text, aps: &Aps, families: &[Family<ApValue>]) {
+    for &(name, kind, help, value) in families {
+        m.family(name, kind, help);
+        for &(ap, a) in aps {
+            if let Some(v) = value(a) {
+                m.sample(&[("ap", ap)], v);
+            }
+        }
+    }
+}
 
 /// The whole exposition for `state`.
 pub fn render(state: &State) -> String {
     let mut m = Text::default();
     let aps: Vec<(&str, &Ap)> = state.aps().collect();
-    let snaps: Vec<(&str, &Snapshot)> = aps
-        .iter()
-        .filter_map(|&(n, a)| Some((n, a.snapshot.as_ref()?)))
-        .collect();
-
-    m.family("wifi_ap_up", GAUGE, "Whether the AP's agent is connected.");
-    for &(ap, a) in &aps {
-        m.sample(&[("ap", ap)], f64::from(u8::from(a.is_up())));
-    }
-    m.family(
-        "wifi_controller_protocol",
-        GAUGE,
-        "The link protocol this controller speaks.",
-    );
-    m.sample(&[], f64::from(PROTOCOL));
-    m.family(
-        "wifi_agent_protocol",
-        GAUGE,
-        "The link protocol the AP's agent stated when it last dialed in.",
-    );
-    for &(ap, a) in &aps {
-        if let Some(p) = a.protocol {
-            m.sample(&[("ap", ap)], f64::from(p));
-        }
-    }
-    m.family(
-        "wifi_agent_compatible",
-        GAUGE,
-        "Whether the AP's agent speaks this controller's protocol; one that does not is turned away.",
-    );
-    for &(ap, a) in &aps {
-        if a.protocol.is_some() {
-            m.sample(&[("ap", ap)], f64::from(u8::from(a.mismatch().is_none())));
-        }
-    }
-    m.family(
-        "wifi_agent_identity_refused_total",
-        COUNTER,
-        "Sessions of the AP's key turned away because the agent named itself by another host name than the AP's.",
-    );
-    for &(ap, a) in &aps {
-        m.sample(&[("ap", ap)], a.identity_refused as f64);
-    }
-    m.family(
-        "wifi_agent_last_seen_timestamp_seconds",
-        GAUGE,
-        "When the AP's agent last sent anything.",
-    );
-    for &(ap, a) in &aps {
-        if let Some(t) = a.last_seen {
-            m.sample(&[("ap", ap)], unix_seconds(t));
-        }
-    }
-    m.family(
-        "wifi_agent_received_bytes_total",
-        COUNTER,
-        "Bytes received from the AP's agent on the wire, TLS included.",
-    );
-    for &(ap, a) in &aps {
-        m.sample(&[("ap", ap)], a.rx_bytes() as f64);
-    }
-    m.family(
-        "wifi_firmware_crashes_total",
-        COUNTER,
-        "Firmware crashes of the AP's radios.",
-    );
-    for &(ap, a) in &aps {
-        let radios = a.snapshot.iter().flat_map(|s| &s.radios);
-        let phys: BTreeSet<&str> = radios
-            .map(|r| r.phy.as_str())
-            .chain(a.crashes.keys().map(String::as_str))
-            .collect();
-        for phy in phys {
-            let n = a.crashes.get(phy).copied().unwrap_or(0);
-            m.sample(&[("ap", ap), ("phy", phy)], n as f64);
-        }
-    }
-
-    m.family("wifi_ap_uptime_seconds", GAUGE, "Time since the AP booted.");
-    for &(ap, s) in &snaps {
-        m.sample(&[("ap", ap)], f64::from(s.uptime_s));
-    }
-    m.family(
-        "wifi_ap_mem_available_bytes",
-        GAUGE,
-        "Memory available on the AP.",
-    );
-    for &(ap, s) in &snaps {
-        m.sample(&[("ap", ap)], f64::from(s.mem_avail_kb) * 1024.0);
-    }
-    m.family(
-        "wifi_offload_held",
-        GAUGE,
-        "1 while a capture holds a client's flows off the AP's NSS offload (its restore not done).",
-    );
-    for &(ap, s) in &snaps {
-        m.sample(&[("ap", ap)], f64::from(u8::from(s.offload_held)));
-    }
-    m.family(
-        "wifi_ap_nss_load_ratio",
-        GAUGE,
-        "Load of the AP's network processor, 0 to 1.",
-    );
-    for &(ap, s) in &snaps {
-        m.sample(&[("ap", ap)], f64::from(s.nss_load_pct) / 100.0);
-    }
-    m.family(
-        "wifi_temperature_celsius",
-        GAUGE,
-        "Temperature of each sensor on the AP.",
-    );
-    for &(ap, s) in &snaps {
-        for t in &s.temps {
-            m.sample(
-                &[("ap", ap), ("zone", &t.zone)],
-                f64::from(t.milli_c) / 1000.0,
-            );
-        }
-    }
-
-    m.family(
-        "wifi_radio_up",
-        GAUGE,
-        "Whether the radio is up; band in GHz.",
-    );
-    for &(ap, s) in &snaps {
-        for r in &s.radios {
-            let labels = [("ap", ap), ("phy", r.phy.as_str()), ("band", band(r.band))];
-            m.sample(&labels, f64::from(u8::from(r.up)));
-        }
-    }
-    for (families, kind) in [(&RADIO_GAUGES, GAUGE), (&RADIO_COUNTERS, COUNTER)] {
-        for &(name, help, value) in families {
-            m.family(name, kind, help);
-            for &(ap, s) in &snaps {
-                for r in &s.radios {
-                    m.sample(&[("ap", ap), ("phy", &r.phy)], value(r));
-                }
-            }
-        }
-    }
-
-    for (name, kind, help, value) in SPECTRUM_FAMILIES {
-        m.family(name, kind, help);
-        for &(ap, a) in &aps {
-            // The radios that scan, of the snapshot or that have scanned.
-            let radios = a.snapshot.iter().flat_map(|s| &s.radios);
-            let radios: BTreeSet<&str> = radios
-                .map(|r| r.phy.as_str())
-                .filter(|r| radio(r).is_some())
-                .chain(a.scans.keys().map(String::as_str))
-                .collect();
-            for radio in radios {
-                m.sample(&[("ap", ap), ("radio", radio)], value(a.scans.get(radio)));
-            }
-        }
-    }
-
-    m.family(
-        "wifi_bss_stations",
-        GAUGE,
-        "Stations associated with the BSS.",
-    );
-    for &(ap, s) in &snaps {
-        for (i, b) in s.bsss.iter().enumerate() {
-            let n = s
-                .stations
-                .iter()
-                .filter(|st| usize::from(st.bss) == i)
-                .count();
-            let labels = [
-                ("ap", ap),
-                ("bss", b.ifname.as_str()),
-                ("ssid", b.ssid.as_str()),
-            ];
-            m.sample(&labels, n as f64);
-        }
-    }
-
-    let clients = state.clients();
-    for (name, kind, help, value) in CLIENT_FAMILIES {
-        m.family(name, kind, help);
-        for c in &clients {
-            let mac = mac::format(c.station.mac);
-            let labels = [
-                ("ap", c.ap.as_str()),
-                ("ssid", c.ssid.as_str()),
-                ("mac", mac.as_str()),
-            ];
-            m.sample(&labels, value(&c.station));
-        }
-    }
-    let conns = [
-        (
-            "wifi_client_conns",
-            "Connections of the client the AP forwards.",
-            false,
-        ),
-        (
-            "wifi_client_offloaded_conns",
-            "Connections of the client the AP's network processor forwards, past its CPU.",
-            true,
-        ),
-    ];
-    for (name, help, offloaded) in conns {
-        m.family(name, GAUGE, help);
-        for c in &clients {
-            let Some((flows, _)) = state.ap(&c.ap).and_then(|a| a.flows.as_ref()) else {
-                continue;
-            };
-            let of = flows.clients.iter().find(|f| f.mac == c.station.mac);
-            let n = of.map_or(0, |f| if offloaded { f.offloaded } else { f.conns });
-            let mac = mac::format(c.station.mac);
-            let labels = [
-                ("ap", c.ap.as_str()),
-                ("ssid", c.ssid.as_str()),
-                ("mac", mac.as_str()),
-            ];
-            m.sample(&labels, f64::from(n));
-        }
-    }
-
+    agents(&mut m, &aps);
+    access_points(&mut m, &aps);
+    radios(&mut m, &aps);
+    spectrum(&mut m, &aps);
+    clients(&mut m, state, &aps);
     configs(&mut m, state, &aps);
     rollouts(&mut m, state);
     not_as_planned(&mut m, state);
@@ -476,15 +157,331 @@ pub fn render(state: &State) -> String {
     if let Some(a) = &state.mac_auth {
         mac_auth(&mut m, a);
     }
+    identities(&mut m, state);
+    radius_log(&mut m, state);
+    tls_failures(&mut m, &state.tls_failures);
+    actions(&mut m, state, &aps);
+    m.out
+}
+
+/// The APs' agents and their links.
+fn agents(m: &mut Text, aps: &Aps) {
+    m.family(
+        "wifi_controller_protocol",
+        GAUGE,
+        "The link protocol this controller speaks.",
+    );
+    m.sample(&[], f64::from(PROTOCOL));
+    per_ap(
+        m,
+        aps,
+        &[
+            (
+                "wifi_ap_up",
+                GAUGE,
+                "Whether the AP's agent is connected.",
+                |a| Some(flag(a.is_up())),
+            ),
+            (
+                "wifi_agent_protocol",
+                GAUGE,
+                "The link protocol the AP's agent stated when it last dialed in.",
+                |a| a.protocol.map(f64::from),
+            ),
+            (
+                "wifi_agent_compatible",
+                GAUGE,
+                "Whether the AP's agent speaks this controller's protocol; one that does not is turned away.",
+                |a| a.protocol.map(|_| flag(a.mismatch().is_none())),
+            ),
+            (
+                "wifi_agent_identity_refused_total",
+                COUNTER,
+                "Sessions of the AP's key turned away because the agent named itself by another host name than the AP's.",
+                |a| Some(a.identity_refused as f64),
+            ),
+            (
+                "wifi_agent_last_seen_timestamp_seconds",
+                GAUGE,
+                "When the AP's agent last sent anything.",
+                |a| a.last_seen.map(unix_seconds),
+            ),
+            (
+                "wifi_agent_received_bytes_total",
+                COUNTER,
+                "Bytes received from the AP's agent on the wire, TLS included.",
+                |a| Some(a.rx_bytes() as f64),
+            ),
+        ],
+    );
+}
+
+/// The APs themselves, as their snapshots have them.
+fn access_points(m: &mut Text, aps: &Aps) {
+    per_ap(
+        m,
+        aps,
+        &[
+            (
+                "wifi_ap_uptime_seconds",
+                GAUGE,
+                "Time since the AP booted.",
+                |a| Some(f64::from(a.snapshot.as_ref()?.uptime_s)),
+            ),
+            (
+                "wifi_ap_mem_available_bytes",
+                GAUGE,
+                "Memory available on the AP.",
+                |a| Some(f64::from(a.snapshot.as_ref()?.mem_avail_kb) * 1024.0),
+            ),
+            (
+                "wifi_offload_held",
+                GAUGE,
+                "1 while a capture holds a client's flows off the AP's NSS offload (its restore not done).",
+                |a| Some(flag(a.snapshot.as_ref()?.offload_held)),
+            ),
+            (
+                "wifi_ap_nss_load_ratio",
+                GAUGE,
+                "Load of the AP's network processor, 0 to 1.",
+                |a| Some(f64::from(a.snapshot.as_ref()?.nss_load_pct) / 100.0),
+            ),
+        ],
+    );
+    m.family(
+        "wifi_temperature_celsius",
+        GAUGE,
+        "Temperature of each sensor on the AP.",
+    );
+    for (ap, s) in snapshots(aps) {
+        for t in &s.temps {
+            m.sample(
+                &[("ap", ap), ("zone", &t.zone)],
+                f64::from(t.milli_c) / 1000.0,
+            );
+        }
+    }
+}
+
+fn snapshots<'a>(aps: &'a Aps) -> impl Iterator<Item = (&'a str, &'a Snapshot)> {
+    aps.iter()
+        .filter_map(|&(ap, a)| Some((ap, a.snapshot.as_ref()?)))
+}
+
+/// The names of the radios of the snapshot of `a`, and those `also` names.
+fn phys<'a>(a: &'a Ap, also: impl Iterator<Item = &'a String>) -> BTreeSet<&'a str> {
+    let radios = a.snapshot.iter().flat_map(|s| &s.radios);
+    radios
+        .map(|r| r.phy.as_str())
+        .chain(also.map(String::as_str))
+        .collect()
+}
+
+fn radios(m: &mut Text, aps: &Aps) {
+    m.family(
+        "wifi_firmware_crashes_total",
+        COUNTER,
+        "Firmware crashes of the AP's radios.",
+    );
+    for &(ap, a) in aps {
+        for phy in phys(a, a.crashes.keys()) {
+            let n = a.crashes.get(phy).copied().unwrap_or(0);
+            m.sample(&[("ap", ap), ("phy", phy)], n as f64);
+        }
+    }
+    m.family(
+        "wifi_radio_up",
+        GAUGE,
+        "Whether the radio is up; band in GHz.",
+    );
+    for (ap, s) in snapshots(aps) {
+        for r in &s.radios {
+            let labels = [("ap", ap), ("phy", r.phy.as_str()), ("band", band(r.band))];
+            m.sample(&labels, flag(r.up));
+        }
+    }
+    let families: [Family<RadioValue>; 8] = [
+        (
+            "wifi_radio_channel",
+            GAUGE,
+            "The radio's primary channel.",
+            |r| f64::from(r.channel),
+        ),
+        (
+            "wifi_radio_width_mhz",
+            GAUGE,
+            "The radio's channel width in MHz.",
+            |r| f64::from(r.width_mhz),
+        ),
+        (
+            "wifi_radio_txpower_dbm",
+            GAUGE,
+            "The radio's transmit power in dBm.",
+            |r| f64::from(r.txpower_mbm) / 100.0,
+        ),
+        (
+            "wifi_radio_noise_dbm",
+            GAUGE,
+            "The noise floor on the radio's channel in dBm.",
+            |r| f64::from(r.noise_dbm),
+        ),
+        (
+            "wifi_radio_active_seconds_total",
+            COUNTER,
+            "Time the radio was on its channel.",
+            |r| r.active_ms as f64 / 1000.0,
+        ),
+        (
+            "wifi_radio_busy_seconds_total",
+            COUNTER,
+            "Time the radio sensed its channel busy.",
+            |r| r.busy_ms as f64 / 1000.0,
+        ),
+        (
+            "wifi_radio_rx_seconds_total",
+            COUNTER,
+            "Time the radio spent receiving.",
+            |r| r.rx_ms as f64 / 1000.0,
+        ),
+        (
+            "wifi_radio_tx_seconds_total",
+            COUNTER,
+            "Time the radio spent transmitting.",
+            |r| r.tx_ms as f64 / 1000.0,
+        ),
+    ];
+    for (name, kind, help, value) in families {
+        m.family(name, kind, help);
+        for (ap, s) in snapshots(aps) {
+            for r in &s.radios {
+                m.sample(&[("ap", ap), ("phy", &r.phy)], value(r));
+            }
+        }
+    }
+}
+
+/// The scans of the radios that scan, of the snapshot or that have scanned.
+fn spectrum(m: &mut Text, aps: &Aps) {
+    let families: [Family<ScanValue>; 2] = [
+        (
+            "wifi_spectrum_scans_running",
+            GAUGE,
+            "Whether the radio's spectrum scan runs, as the AP says.",
+            |s| flag(s.running),
+        ),
+        (
+            "wifi_spectrum_frames_total",
+            COUNTER,
+            "Spectrum frames received from the radio.",
+            |s| s.frames_total as f64,
+        ),
+    ];
+    for (name, kind, help, value) in families {
+        m.family(name, kind, help);
+        for &(ap, a) in aps {
+            for radio in phys(a, a.scans.keys()).into_iter().filter_map(radio) {
+                // Never watched, it is not running and has sent nothing.
+                let v = a.scans.get(radio).map_or(0.0, value);
+                m.sample(&[("ap", ap), ("radio", radio)], v);
+            }
+        }
+    }
+}
+
+/// The clients on the air: how many each BSS has, and each one's figures.
+fn clients(m: &mut Text, state: &State, aps: &Aps) {
+    m.family(
+        "wifi_bss_stations",
+        GAUGE,
+        "Stations associated with the BSS.",
+    );
+    for (ap, s) in snapshots(aps) {
+        for (i, b) in s.bsss.iter().enumerate() {
+            let on = s.stations.iter().filter(|st| usize::from(st.bss) == i);
+            let labels = [
+                ("ap", ap),
+                ("bss", b.ifname.as_str()),
+                ("ssid", b.ssid.as_str()),
+            ];
+            m.sample(&labels, on.count() as f64);
+        }
+    }
+    let clients = state.clients();
+    // A client's connections, once its AP has sent its flows.
+    fn flows<'a>(state: &'a State, c: &ClientView) -> Option<Option<&'a ClientFlows>> {
+        let (flows, _) = state.ap(&c.ap)?.flows.as_ref()?;
+        Some(flows.clients.iter().find(|f| f.mac == c.station.mac))
+    }
+    type Value = fn(&State, &ClientView) -> Option<f64>;
+    let families: [Family<Value>; 7] = [
+        (
+            "wifi_client_signal_dbm",
+            GAUGE,
+            "The client's signal at the AP in dBm.",
+            |_, c| Some(f64::from(c.station.signal)),
+        ),
+        (
+            "wifi_client_rx_bytes_total",
+            COUNTER,
+            "Bytes the AP received from the client.",
+            |_, c| Some(c.station.rx_bytes as f64),
+        ),
+        (
+            "wifi_client_tx_bytes_total",
+            COUNTER,
+            "Bytes the AP sent to the client.",
+            |_, c| Some(c.station.tx_bytes as f64),
+        ),
+        (
+            "wifi_client_tx_retries_total",
+            COUNTER,
+            "Frames the AP retransmitted to the client.",
+            |_, c| Some(f64::from(c.station.tx_retries)),
+        ),
+        (
+            "wifi_client_tx_rate_bps",
+            GAUGE,
+            "The AP's last transmit rate to the client in bit/s.",
+            |_, c| Some(f64::from(c.station.tx_rate_kbps) * 1000.0),
+        ),
+        (
+            "wifi_client_conns",
+            GAUGE,
+            "Connections of the client the AP forwards.",
+            |s, c| Some(flows(s, c)?.map_or(0.0, |f| f64::from(f.conns))),
+        ),
+        (
+            "wifi_client_offloaded_conns",
+            GAUGE,
+            "Connections of the client the AP's network processor forwards, past its CPU.",
+            |s, c| Some(flows(s, c)?.map_or(0.0, |f| f64::from(f.offloaded))),
+        ),
+    ];
+    for (name, kind, help, value) in families {
+        m.family(name, kind, help);
+        for c in &clients {
+            let mac = mac::format(c.station.mac);
+            let labels = [
+                ("ap", c.ap.as_str()),
+                ("ssid", c.ssid.as_str()),
+                ("mac", mac.as_str()),
+            ];
+            if let Some(v) = value(state, c) {
+                m.sample(&labels, v);
+            }
+        }
+    }
     m.family(
         "wifi_traffic_clients",
         GAUGE,
         "Clients whose volumes and destinations the controller keeps.",
     );
     m.sample(&[], state.traffic.clients() as f64);
-    identities(&mut m, state);
-    radius_log(&mut m, state);
-    tls_failures(&mut m, &state.tls_failures);
+}
+
+/// What the operators did: the clients blocked, how the rate limits stand,
+/// and their requests.
+fn actions(m: &mut Text, state: &State, aps: &Aps) {
     m.family(
         "wifi_blocked_clients",
         GAUGE,
@@ -496,17 +493,11 @@ pub fn render(state: &State) -> String {
         GAUGE,
         "Rate limits on each connected AP, by how they stand there.",
     );
-    for (name, ap) in state.aps().filter(|(_, a)| a.is_up()) {
+    for &(ap, a) in aps.iter().filter(|(_, a)| a.is_up()) {
         for status in limits::STATUSES {
-            let n = ap
-                .limit_states
-                .iter()
-                .filter(|s| s.status == status)
-                .count();
-            m.sample(
-                &[("ap", name), ("status", limits::status_name(status))],
-                n as f64,
-            );
+            let n = a.limit_states.iter().filter(|s| s.status == status);
+            let labels = [("ap", ap), ("status", limits::status_name(status))];
+            m.sample(&labels, n.count() as f64);
         }
     }
     m.family(
@@ -523,7 +514,6 @@ pub fn render(state: &State) -> String {
             );
         }
     }
-    m.out
 }
 
 /// The speed tests: counted by kind and result, every pair exported; each
@@ -610,7 +600,7 @@ fn speedtests(m: &mut Text, state: &State) {
 /// The presence events, when they go to Home Assistant: each listed
 /// device's state, the events by result (every result exported), those
 /// waiting, whether Home Assistant refused the token, and the last delivery.
-fn presence(m: &mut Text, p: &crate::presence::Presence) {
+fn presence(m: &mut Text, p: &Presence) {
     m.family(
         "wifi_presence_home",
         GAUGE,
@@ -618,13 +608,16 @@ fn presence(m: &mut Text, p: &crate::presence::Presence) {
     );
     for d in &p.devices {
         if let Some(home) = d.home {
-            m.sample(&[("device", d.name.as_str())], f64::from(u8::from(home)));
+            m.sample(&[("device", d.name.as_str())], flag(home));
         }
     }
     m.family(
         "wifi_presence_events_total",
         COUNTER,
-        "Presence events: delivered to Home Assistant, or dropped undelivered after 5 minutes.",
+        &format!(
+            "Presence events: delivered to Home Assistant, or dropped undelivered after {} minutes.",
+            STALE.as_secs() / 60
+        ),
     );
     m.sample(&[("result", "delivered")], p.delivered as f64);
     m.sample(&[("result", "dropped")], p.dropped as f64);
@@ -640,7 +633,7 @@ fn presence(m: &mut Text, p: &crate::presence::Presence) {
         GAUGE,
         "Whether Home Assistant refused the token the controller holds (no event goes until it changes).",
     );
-    m.sample(&[], f64::from(u8::from(p.refused.is_some())));
+    m.sample(&[], flag(p.refused.is_some()));
     m.family(
         "wifi_presence_last_delivery_timestamp_seconds",
         GAUGE,
@@ -659,10 +652,7 @@ fn mac_auth(m: &mut Text, a: &crate::macauth::MacAuth) {
         GAUGE,
         "Whether the controller's last read of the MAC authentication mapping in OpenBao worked.",
     );
-    m.sample(
-        &[],
-        f64::from(u8::from(a.error.is_none() && a.read_at.is_some())),
-    );
+    m.sample(&[], flag(a.error.is_none() && a.read_at.is_some()));
     m.family(
         "wifi_mac_auth_last_read_timestamp_seconds",
         GAUGE,
@@ -708,10 +698,7 @@ fn leases(m: &mut Text, state: &State) {
         "Whether the DHCP node's exporter answered the controller's last read of its leases.",
     );
     for (name, e) in exporters {
-        m.sample(
-            &[("exporter", name)],
-            f64::from(u8::from(e.up == Some(true))),
-        );
+        m.sample(&[("exporter", name)], flag(e.up == Some(true)));
     }
     m.family(
         "wifi_leases_exporter_last_success_timestamp_seconds",
@@ -733,17 +720,25 @@ fn leases(m: &mut Text, state: &State) {
 
 /// The client guards: each AP's bindings while connected, its violations,
 /// and the reports that were a sleep proxy's.
-fn guards(m: &mut Text, aps: &[(&str, &Ap)]) {
-    m.family(
-        "wifi_guard_bindings",
-        GAUGE,
-        "Addresses the AP's client guards bind to its clients' MACs.",
+fn guards(m: &mut Text, aps: &Aps) {
+    per_ap(
+        m,
+        aps,
+        &[
+            (
+                "wifi_guard_bindings",
+                GAUGE,
+                "Addresses the AP's client guards bind to its clients' MACs.",
+                |a| a.is_up().then_some(a.bindings.len() as f64),
+            ),
+            (
+                "wifi_guard_sleep_proxy_total",
+                COUNTER,
+                "Reports of the AP's client guards (arp, source) that were a sleep proxy answering for a sleeping device, not violations.",
+                |a| Some(a.sleep_proxied as f64),
+            ),
+        ],
     );
-    for &(ap, a) in aps {
-        if a.is_up() {
-            m.sample(&[("ap", ap)], a.bindings.len() as f64);
-        }
-    }
     m.family(
         "wifi_guard_dropped_total",
         COUNTER,
@@ -757,7 +752,7 @@ fn guards(m: &mut Text, aps: &[(&str, &Ap)]) {
     m.family(
         "wifi_guard_violations_total",
         COUNTER,
-        "Frames of the AP's clients that broke a client guard's rule (arp, dhcp, ra, source), by VLAN.",
+        "Frames of the AP's clients that broke a client guard's rule, by guard and VLAN.",
     );
     for &(ap, a) in aps {
         for ((guard, vlan), n) in &a.violations {
@@ -770,63 +765,57 @@ fn guards(m: &mut Text, aps: &[(&str, &Ap)]) {
             m.sample(&labels, *n as f64);
         }
     }
-    m.family(
-        "wifi_guard_sleep_proxy_total",
-        COUNTER,
-        "Reports of the AP's client guards (arp, source) that were a sleep proxy answering for a sleeping device, not violations.",
-    );
-    for &(ap, a) in aps {
-        m.sample(&[("ap", ap)], a.sleep_proxied as f64);
-    }
 }
 
 /// What each AP's client guards read of mDNS.
 fn services(m: &mut Text, state: &State) {
     let now = now_ms();
     let tables: Vec<(&str, &Table)> = state.services.aps().collect();
-    let mut per_ap = |name, kind, help, of: &dyn Fn(&Table) -> usize| {
+    let mut per_table = |name, kind, help: &str, of: &dyn Fn(&Table) -> usize| {
         m.family(name, kind, help);
         for &(ap, t) in &tables {
             m.sample(&[("ap", ap)], of(t) as f64);
         }
     };
-    per_ap(
+    per_table(
         "wifi_mdns_devices",
         GAUGE,
         "Devices the AP's client guards heard send mDNS.",
         &|t| t.devices.len(),
     );
-    per_ap(
+    per_table(
         "wifi_mdns_offers",
         GAUGE,
         "Services those devices offer over mDNS.",
         &|t| t.offers.len(),
     );
-    per_ap(
+    per_table(
         "wifi_mdns_offers_silent",
         GAUGE,
-        "Live mDNS services whose device missed the last three queries for them or more.",
+        &format!(
+            "Live mDNS services whose device missed the last {SILENT_AFTER} queries for them or more."
+        ),
         &|t| t.silent(now),
     );
-    per_ap(
+    per_table(
         "wifi_mdns_packets_total",
         COUNTER,
         "mDNS messages the AP's client guards read, since they started.",
         &|t| t.packets as usize,
     );
-    per_ap(
+    per_table(
         "wifi_mdns_malformed_total",
         COUNTER,
         "mDNS messages that did not read whole, since the guards started.",
         &|t| t.malformed as usize,
     );
-    per_ap(
+    per_table(
         "wifi_mdns_evicted_total",
         COUNTER,
         "mDNS table entries dropped for room, since the guards started.",
         &|t| t.evicted as usize,
     );
-    per_ap(
+    per_table(
         "wifi_mdns_limited_total",
         COUNTER,
         "mDNS messages dropped past the guards' rate (a flood), since they started.",
@@ -835,10 +824,10 @@ fn services(m: &mut Text, state: &State) {
 }
 
 /// A per-AP figure, by the AP's name.
-type ApValue<'a> = &'a dyn Fn(&str) -> f64;
+type ByName<'a> = &'a dyn Fn(&str) -> f64;
 
 /// The roams, failed roams, sticky time and steering, per configured AP.
-fn roaming(m: &mut Text, state: &State, aps: &[(&str, &Ap)]) {
+fn roaming(m: &mut Text, state: &State, aps: &Aps) {
     let r = &state.roaming;
     let c = &r.counts;
     let kinds = Kind::ALL.map(Some).into_iter().chain([None]);
@@ -856,17 +845,22 @@ fn roaming(m: &mut Text, state: &State, aps: &[(&str, &Ap)]) {
     }
     let now = now_ms();
     let sticky = r.sticky(now);
-    let per_ap: [(&str, &str, &str, ApValue); 4] = [
+    let by_name: [(&str, &str, &str, ByName); 4] = [
         (
             "wifi_roam_failures_total",
             COUNTER,
-            "Failed roams to the AP: a sign-in that failed there, or a session that ended within 30 s.",
+            &format!(
+                "Failed roams to the AP: a sign-in that failed there, or a session that ended within {} s.",
+                FAILED_MS / 1000
+            ),
             &|ap| c.failures.get(ap).copied().unwrap_or(0) as f64,
         ),
         (
             "wifi_sticky_seconds_total",
             COUNTER,
-            "Time clients spent sticky on the AP: below the threshold while another AP heard them 8 dB better.",
+            &format!(
+                "Time clients spent sticky on the AP: below the threshold while another AP heard them {BETTER_DB} dB better."
+            ),
             &|ap| c.sticky_ms.get(ap).copied().unwrap_or(0) as f64 / 1000.0,
         ),
         (
@@ -878,11 +872,14 @@ fn roaming(m: &mut Text, state: &State, aps: &[(&str, &Ap)]) {
         (
             "wifi_steering_moved_total",
             COUNTER,
-            "Steering requests of the AP a client moved within 10 s of.",
+            &format!(
+                "Steering requests of the AP a client moved within {} s of.",
+                MOVE_MS / 1000
+            ),
             &|ap| c.moved.get(ap).copied().unwrap_or(0) as f64,
         ),
     ];
-    for (name, kind, help, value) in per_ap {
+    for (name, kind, help, value) in by_name {
         m.family(name, kind, help);
         for &(ap, _) in aps {
             m.sample(&[("ap", ap)], value(ap));
@@ -1010,7 +1007,7 @@ fn radius_log(m: &mut Text, state: &State) {
         GAUGE,
         "Whether the controller's last read of RADIUS's log worked.",
     );
-    m.sample(&[], f64::from(u8::from(h.up == Some(true))));
+    m.sample(&[], flag(h.up == Some(true)));
     m.family(
         "wifi_radius_log_last_success_timestamp_seconds",
         GAUGE,
@@ -1049,20 +1046,20 @@ fn tls_failures(m: &mut Text, f: &mtls::Failures) {
 }
 
 /// The APs' configurations, when the controller signs them.
-fn configs(m: &mut Text, state: &State, aps: &[(&str, &Ap)]) {
+fn configs(m: &mut Text, state: &State, aps: &Aps) {
     let Some(signer) = &state.signer else {
         return;
     };
-    m.family(
-        "wifi_config_drift",
-        GAUGE,
-        "Whether the connected AP runs another Wi-Fi configuration than the latest one signed for it.",
+    per_ap(
+        m,
+        aps,
+        &[(
+            "wifi_config_drift",
+            GAUGE,
+            "Whether the connected AP runs another Wi-Fi configuration than the latest one signed for it.",
+            |a| (a.latest.is_some() && a.snapshot.is_some()).then(|| flag(a.drifts())),
+        )],
     );
-    for &(ap, a) in aps {
-        if a.latest.is_some() && a.snapshot.is_some() {
-            m.sample(&[("ap", ap)], f64::from(u8::from(a.drifts())));
-        }
-    }
     m.family(
         "wifi_config_applies_total",
         COUNTER,
@@ -1077,8 +1074,10 @@ fn configs(m: &mut Text, state: &State, aps: &[(&str, &Ap)]) {
         GAUGE,
         "Files of signed configurations the controller could not read and set aside.",
     );
-    let aside = signer.set_aside().map_or(0, |f| f.len());
-    m.sample(&[], aside as f64);
+    // Not known when the directory cannot be read, and not said to be none.
+    if let Ok(aside) = signer.set_aside() {
+        m.sample(&[], aside.len() as f64);
+    }
 }
 
 /// The radios that run otherwise than the site file plans (`rf::live`),
