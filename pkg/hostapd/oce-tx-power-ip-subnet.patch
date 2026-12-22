@@ -1,4 +1,4 @@
-From bde78d5b87d1effc991d1b77688007d2620eb721 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrei-Alexandru Bleortu <me@andrei-z.com>
 Date: Sun, 4 Oct 2026 03:18:18 +0300
 Subject: [PATCH] OCE: Transmit Power and IP Subnet Identifier attributes
@@ -28,8 +28,8 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  src/ap/ieee802_11_shared.c   | 19 ++++++++++++++++++-
  src/drivers/driver.h         |  8 ++++++++
  src/drivers/driver_nl80211.c | 27 +++++++++++++++++++++++++++
- tests/hwsim/test_oce.py      | 29 +++++++++++++++++++++++++++++
- 10 files changed, 125 insertions(+), 1 deletion(-)
+ tests/hwsim/test_oce.py      | 16 ++++++++++++++++
+ 10 files changed, 112 insertions(+), 1 deletion(-)
 
 diff --git a/hostapd/config_file.c b/hostapd/config_file.c
 index b93822f8c..34d58a517 100644
@@ -109,10 +109,10 @@ index cd86fb762..f4821531b 100644
  {
  	if (hapd->driver == NULL || hapd->driver->get_country == NULL)
 diff --git a/src/ap/beacon.c b/src/ap/beacon.c
-index 1e523ea56..3f5a44ce3 100644
+index b62865cb0..5be28343d 100644
 --- a/src/ap/beacon.c
 +++ b/src/ap/beacon.c
-@@ -2373,6 +2373,15 @@ int ieee802_11_build_ap_params(struct hostapd_data *hapd,
+@@ -2377,6 +2377,15 @@ int ieee802_11_build_ap_params(struct hostapd_data *hapd,
  
  	os_memset(params, 0, sizeof(*params));
  
@@ -143,7 +143,7 @@ index e349ef2df..b5d6532f7 100644
  	unsigned int chan_util_samples_sum;
  	unsigned int chan_util_num_sample_periods;
 diff --git a/src/ap/ieee802_11_shared.c b/src/ap/ieee802_11_shared.c
-index 7f1f34c8d..d99f5d012 100644
+index 74a88e0ee..22f8a8001 100644
 --- a/src/ap/ieee802_11_shared.c
 +++ b/src/ap/ieee802_11_shared.c
 @@ -809,7 +809,7 @@ u8 * hostapd_eid_mbo_rssi_assoc_rej(struct hostapd_data *hapd, u8 *eid,
@@ -265,26 +265,13 @@ index e3d731f3d..0c983243e 100644
  	.switch_channel = nl80211_switch_channel,
  #ifdef CONFIG_IEEE80211AX
 diff --git a/tests/hwsim/test_oce.py b/tests/hwsim/test_oce.py
-index 75ce3a6fc..55df8af3b 100644
+index ef83f8b78..24a5679fc 100644
 --- a/tests/hwsim/test_oce.py
 +++ b/tests/hwsim/test_oce.py
-@@ -272,3 +272,32 @@ def test_oce_ap_probe_max_channel_time(dev, apdev, params):
+@@ -308,3 +308,19 @@ def test_oce_ap_probe_max_channel_time(dev, apdev, params):
      da = oce_probe_resp_da(dev[0], hapd, params, "ff0302000a")
      if dev[0].own_addr() not in da:
          raise Exception("No Probe Response frame with a short Max Channel Time")
-+
-+def oce_ap_attrs(dev, bssid):
-+    ie = bytes.fromhex(dev.get_bss(bssid)['ie'])
-+    attrs = {}
-+    while len(ie) >= 2:
-+        eid, elen, data = ie[0], ie[1], ie[2:2 + ie[1]]
-+        ie = ie[2 + elen:]
-+        if eid == 221 and data[0:4] == b'\x50\x6f\x9a\x16':
-+            buf = data[4:]
-+            while len(buf) >= 2:
-+                attrs[buf[0]] = buf[2:2 + buf[1]]
-+                buf = buf[2 + buf[1]:]
-+    return attrs
 +
 +def test_oce_ap_tx_power_ip_subnet(dev, apdev):
 +    """OCE AP Transmit Power and IP Subnet Identifier attributes"""

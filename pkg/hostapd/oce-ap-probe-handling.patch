@@ -19,7 +19,8 @@ and in non-6 GHz bands:
 - 3.9: no response when the Max Channel Time of the FILS Request
   Parameters element is at least a beacon interval, since a Beacon
   frame is then always transmitted within it, unless a Request element
-  asks for elements.
+  asks for elements or the value is 255, which may also mean that the
+  STA does not know the time.
 
 Also define the remaining OCE attribute IDs and update the OCE Control
 field bits to Wi-Fi Optimized Connectivity v2.0, where bit 4 indicates
@@ -28,14 +29,14 @@ an 11b-only AP and bit 6 a non-OCE AP.
 Assisted-by: LLM
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 ---
- src/ap/beacon.c              |  86 +++++++++++++++++++++++--
+ src/ap/beacon.c              |  87 ++++++++++++++++++++++--
  src/ap/hostapd.h             |   6 +-
- src/common/ieee802_11_defs.h |  11 +++-
- tests/hwsim/test_oce.py      | 117 ++++++++++++++++++++++++++++++++++-
- 4 files changed, 212 insertions(+), 8 deletions(-)
+ src/common/ieee802_11_defs.h |  11 ++-
+ tests/hwsim/test_oce.py      | 127 ++++++++++++++++++++++++++++++++++-
+ 4 files changed, 223 insertions(+), 8 deletions(-)
 
 diff --git a/src/ap/beacon.c b/src/ap/beacon.c
-index fb2be12fc..331749730 100644
+index fb2be12fc..b62865cb0 100644
 --- a/src/ap/beacon.c
 +++ b/src/ap/beacon.c
 @@ -749,6 +749,7 @@ struct probe_resp_params {
@@ -58,7 +59,7 @@ index fb2be12fc..331749730 100644
  		os_memcpy(params->resp->da, params->req->sa, ETH_ALEN);
  	else
  		os_memset(params->resp->da, 0xff, ETH_ALEN);
-@@ -1500,6 +1502,70 @@ static bool parse_ml_probe_req(const struct ieee80211_eht_ml *ml, size_t ml_len,
+@@ -1500,6 +1502,71 @@ static bool parse_ml_probe_req(const struct ieee80211_eht_ml *ml, size_t ml_len,
  #endif /* CONFIG_IEEE80211BE */
  
  
@@ -110,7 +111,8 @@ index fb2be12fc..331749730 100644
 +	}
 +
 +	/* A TBTT is always within a beacon interval; a Request element can ask
-+	 * for elements that Beacon frames do not carry */
++	 * for elements that Beacon frames do not carry. 255 also stands for an
++	 * unknown time (IEEE Std 802.11-2024, 9.4.2.176). */
 +	if (elems->fils_req_params && elems->fils_req_params[1] != 255 &&
 +	    elems->fils_req_params[1] >= hapd->iconf->beacon_int &&
 +	    !hapd->conf->ignore_broadcast_ssid &&
@@ -129,7 +131,7 @@ index fb2be12fc..331749730 100644
  void handle_probe_req(struct hostapd_data *hapd,
  		      const struct ieee80211_mgmt *mgmt, size_t len,
  		      int ssi_signal)
-@@ -1786,6 +1852,18 @@ void handle_probe_req(struct hostapd_data *hapd,
+@@ -1786,6 +1853,18 @@ void handle_probe_req(struct hostapd_data *hapd,
  
  	os_memset(&params, 0, sizeof(params));
  
@@ -148,7 +150,7 @@ index fb2be12fc..331749730 100644
  #ifdef CONFIG_IEEE80211BE
  	if (hapd->conf->mld_ap && elems.probe_req_mle &&
  	    parse_ml_probe_req((struct ieee80211_eht_ml *) elems.probe_req_mle,
-@@ -1811,8 +1889,8 @@ void handle_probe_req(struct hostapd_data *hapd,
+@@ -1811,8 +1890,8 @@ void handle_probe_req(struct hostapd_data *hapd,
  	 * If this is a broadcast probe request, apply no ack policy to avoid
  	 * excessive retries.
  	 */
@@ -211,7 +213,7 @@ index 8febc64e2..e13b0e8d6 100644
  /* Wi-Fi Direct (P2P) */
  
 diff --git a/tests/hwsim/test_oce.py b/tests/hwsim/test_oce.py
-index 39ec5df5a..bf8b7c965 100644
+index 39ec5df5a..ef83f8b78 100644
 --- a/tests/hwsim/test_oce.py
 +++ b/tests/hwsim/test_oce.py
 @@ -12,9 +12,12 @@ from wpasupplicant import WpaSupplicant
@@ -228,7 +230,7 @@ index 39ec5df5a..bf8b7c965 100644
  
  def check_set_tx_power(dev, apdev):
      hapd = hostapd.add_ap(apdev[0], {'ssid': 'check_tx_power'})
-@@ -183,3 +186,115 @@ def test_oce_ap_open_connect_cmd(dev, apdev):
+@@ -183,3 +186,125 @@ def test_oce_ap_open_connect_cmd(dev, apdev):
      wpas = WpaSupplicant(global_iface='/tmp/wpas-wlan5')
      wpas.interface_add("wlan5", drv_params="force_connect_cmd=1")
      wpas.connect(ssid, key_mgmt="NONE", scan_freq="2412")
@@ -250,25 +252,35 @@ index 39ec5df5a..bf8b7c965 100644
 +def oce_ap_params(ssid):
 +    return {"ssid": ssid, "mbo": "1", "oce": "4", "beacon_int": "100"}
 +
++def oce_bss_elems(dev, bssid):
++    """Return the elements of a BSS as a list of (ID, data)"""
++    ie = bytes.fromhex(dev.get_bss(bssid)['ie'])
++    elems = []
++    while len(ie) >= 2:
++        elems.append((ie[0], ie[2:2 + ie[1]]))
++        ie = ie[2 + ie[1]:]
++    return elems
++
++def oce_ap_attrs(dev, bssid):
++    """Return the attributes of the MBO-OCE element as a dict by ID"""
++    attrs = {}
++    for eid, data in oce_bss_elems(dev, bssid):
++        if eid == 221 and data[0:4] == b'\x50\x6f\x9a\x16':
++            buf = data[4:]
++            while len(buf) >= 2:
++                attrs[buf[0]] = buf[2:2 + buf[1]]
++                buf = buf[2 + buf[1]:]
++    return attrs
++
 +def test_oce_ap_capab(dev, apdev):
 +    """OCE AP advertises the OCE Capability Indication attribute"""
 +    hapd = hostapd.add_ap(apdev[0], oce_ap_params("test-oce"))
 +    dev[0].scan_for_bss(hapd.own_addr(), freq="2412")
-+    ie = bytes.fromhex(dev[0].get_bss(hapd.own_addr())['ie'])
-+    found = False
-+    while len(ie) >= 2:
-+        eid, elen, data = ie[0], ie[1], ie[2:2 + ie[1]]
-+        ie = ie[2 + elen:]
-+        if eid == 221 and data[0:4] == b'\x50\x6f\x9a\x16':
-+            attrs = data[4:]
-+            while len(attrs) >= 2:
-+                if attrs[0] == 101 and attrs[1] == 1:
-+                    if attrs[2] & 0x07 != 1:
-+                        raise Exception("Unexpected OCE release")
-+                    found = True
-+                attrs = attrs[2 + attrs[1]:]
-+    if not found:
++    capab = oce_ap_attrs(dev[0], hapd.own_addr()).get(101)
++    if capab is None or len(capab) != 1:
 +        raise Exception("No OCE Capability Indication attribute")
++    if capab[0] & 0x07 != 1:
++        raise Exception("Unexpected OCE release")
 +
 +def test_oce_ap_probe_suppress_ssid(dev, apdev, params):
 +    """OCE AP and Probe Suppression SSIDs attribute"""
