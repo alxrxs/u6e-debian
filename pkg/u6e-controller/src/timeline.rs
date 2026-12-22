@@ -163,18 +163,8 @@ pub enum What {
         dropped: bool,
         repeats: u32,
     },
-    /// A service it offers over mDNS changed (`services`): `by` the device
-    /// whose query it missed last, `misses` its misses in a row, `silent_ms`
-    /// how long it had missed every query before it answered again.
-    Service {
-        ap: String,
-        instance: String,
-        service: String,
-        change: ServiceChange,
-        by: Option<[u8; 6]>,
-        misses: u16,
-        silent_ms: Option<u64>,
-    },
+    /// A service it offers over mDNS changed (`services`).
+    Service(ServiceTurn),
     /// `proxy` began answering for `owner`'s address `ip` as its sleep
     /// proxy (`sleep_proxy`), or stopped: its next report on `ap` was a
     /// violation again. On both devices' timelines.
@@ -187,15 +177,32 @@ pub enum What {
     },
 }
 
-/// What changed of a service a device offers.
+/// A change of a service a device offers, as `ap` heard it: `by` the device
+/// whose query it missed last, `misses` its misses in a row, `silent_ms` how
+/// long it had missed every query before it answered again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceTurn {
+    pub ap: String,
+    pub instance: String,
+    pub service: String,
+    pub change: ServiceChange,
+    pub by: Option<[u8; 6]>,
+    pub misses: u16,
+    pub silent_ms: Option<u64>,
+}
+
+/// What changed of a service a device offers. The history file holds each by
+/// its place here: a new one goes last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServiceChange {
-    /// It said goodbye, or its TTL ran out.
+    /// It did not answer a query for it after its TTL ran out.
     Gone,
     Back,
     /// It missed [`crate::services::SILENT_AFTER`] queries in a row.
     Silent,
     Answering,
+    /// It is gone by its own goodbye.
+    Goodbye,
 }
 
 /// Every client's entries, each client's sorted by time.
@@ -362,6 +369,27 @@ mod tests {
 
     fn mac(n: u16) -> [u8; 6] {
         [2, 0, 0, 0, (n >> 8) as u8, n as u8]
+    }
+
+    /// A service's change as the history file holds it: the file outlives
+    /// the controller that wrote it.
+    #[test]
+    fn a_service_change_keeps_its_bytes_in_the_file() {
+        let e = Entry {
+            at_ms: 5,
+            what: What::Service(ServiceTurn {
+                ap: "a".into(),
+                instance: "i".into(),
+                service: "s".into(),
+                change: ServiceChange::Answering,
+                by: None,
+                misses: 3,
+                silent_ms: Some(7),
+            }),
+        };
+        let mut bytes = Vec::new();
+        u6e_proto::frame::write_frame(&mut bytes, &e).unwrap();
+        assert_eq!(bytes[4..], *b"\x05\x09\x01a\x01i\x01s\x03\x00\x03\x01\x07");
     }
 
     #[test]

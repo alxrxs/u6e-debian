@@ -735,16 +735,7 @@ impl Sessions {
 
     /// Takes a change of a service a client offers.
     pub fn service(&mut self, e: &crate::services::Event) {
-        let what = What::Service {
-            ap: e.ap.clone(),
-            instance: e.instance.clone(),
-            service: e.service.clone(),
-            change: e.change,
-            by: e.by,
-            misses: e.misses,
-            silent_ms: e.silent_ms,
-        };
-        self.push(e.mac, e.at_ms, what);
+        self.push(e.mac, e.at_ms, What::Service(e.turn.clone()));
     }
 
     /// Takes a change of a sleep proxy answering for a device, on both
@@ -1151,7 +1142,7 @@ mod tests {
             What::FirstTraffic { .. } => "traffic",
             What::Action { .. } => "action",
             What::Guard { .. } => "guard",
-            What::Service { .. } => "service",
+            What::Service(_) => "service",
             What::SleepProxy { .. } => "sleep-proxy",
         };
         s.timeline.of(&MAC).map(|e| kind(&e.what)).collect()

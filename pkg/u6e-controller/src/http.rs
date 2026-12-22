@@ -781,7 +781,7 @@ async fn live(
                 let key = format!("{ap}/{radio}");
                 (false, Some(scan_state(&state, &key, None)))
             }
-            Ok(Change::Service(e)) if wanted(&e.ap) => {
+            Ok(Change::Service(e)) if wanted(&e.turn.ap) => {
                 (false, Some(json!({ "events": [services::event_json(&e)] })))
             }
             Ok(

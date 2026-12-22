@@ -16,13 +16,13 @@
 //! kept. An offer first seen, one whose device moved home, and those of an
 //! AP's whole table (its session, or its guards, began again) are no
 //! change: their counts start afresh. Nor is a service gone or back when
-//! its instance's name is one that rotates (Apple's nearby presence, remote
-//! pairing and device sync), or was first heard less than [`SETTLED_MS`]
-//! before. `see` answers whether one device's queries for what
-//! another offers are answered.
+//! its instance's name is one that rotates ([`ROTATING`]), or was first heard
+//! less than [`SETTLED_MS`] before. `see` answers whether one device's queries
+//! for what another offers are answered.
 //!
 //! Bounded as the APs bound their tables (`u6e_proto::msg::MDNS_*`): what
-//! an AP sends past those is dropped. An AP's table goes with its session.
+//! an AP sends past those is dropped, and counted with what the AP itself
+//! dropped for room. An AP's table goes with its session.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -33,7 +33,7 @@ use u6e_proto::msg::{
     Services as Read, Withdrawn,
 };
 
-pub use crate::timeline::ServiceChange as Change;
+use crate::timeline::{ServiceChange as Change, ServiceTurn};
 
 /// Misses in a row that make a device one that stopped answering.
 pub const SILENT_AFTER: u16 = 3;
@@ -93,32 +93,23 @@ enum Status {
     },
 }
 
-pub fn change_name(c: Change) -> &'static str {
+fn change_name(c: Change) -> &'static str {
     match c {
-        Change::Gone => "gone",
+        Change::Gone | Change::Goodbye => "gone",
         Change::Back => "back",
         Change::Silent => "silent",
         Change::Answering => "answering",
     }
 }
 
-/// A change of an offer, as the site saw it: `by` the device whose query it
-/// missed last, `misses` the misses in a row, `goodbye` whether it went by
-/// its own goodbye, `silent_ms` how long it had missed every query.
+/// A change of an offer of `mac`, as the site saw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     pub at_ms: u64,
-    pub ap: String,
     pub mac: [u8; 6],
-    pub instance: String,
-    pub service: String,
-    pub change: Change,
-    pub by: Option<[u8; 6]>,
-    pub misses: u16,
-    pub goodbye: bool,
-    pub silent_ms: Option<u64>,
     /// Whether the AP heard the device on a Wi-Fi port: a client.
     pub wifi: bool,
+    pub turn: ServiceTurn,
 }
 
 #[derive(Debug, Default)]
@@ -301,7 +292,10 @@ impl Services {
                 (
                     Some(Status::Answering | Status::Silent { .. } | Status::Unconfirmed),
                     Status::Gone,
-                ) => Some(Change::Gone),
+                ) => Some(match o.withdrawn {
+                    Some(Withdrawn::Goodbye) => Change::Goodbye,
+                    _ => Change::Gone,
+                }),
                 (Some(Status::Gone), Status::Answering | Status::Silent { .. }) => {
                     Some(Change::Back)
                 }
@@ -311,7 +305,8 @@ impl Services {
             };
             let settled = !ROTATING.contains(&o.service.to_ascii_lowercase().as_str())
                 && now_ms.saturating_sub(o.first_ms) >= SETTLED_MS;
-            let change = change.filter(|c| settled || !matches!(c, Change::Gone | Change::Back));
+            let quiet = |c: &Change| matches!(c, Change::Silent | Change::Answering);
+            let change = change.filter(|c| settled || quiet(c));
             if let Some(change) = change {
                 let wifi = site.device(o.mac).is_some_and(|d| d.wifi);
                 let silent_ms = match (change, was) {
@@ -322,16 +317,17 @@ impl Services {
                 };
                 out.push(Event {
                     at_ms: now_ms,
-                    ap: (*ap).to_owned(),
                     mac: o.mac,
-                    instance: o.instance.clone(),
-                    service: o.service.clone(),
-                    change,
-                    by: o.missed_by,
-                    misses: o.missed_in_row,
-                    goodbye: o.withdrawn == Some(Withdrawn::Goodbye),
-                    silent_ms,
                     wifi,
+                    turn: ServiceTurn {
+                        ap: (*ap).to_owned(),
+                        instance: o.instance.clone(),
+                        service: o.service.clone(),
+                        change,
+                        by: o.missed_by,
+                        misses: o.missed_in_row,
+                        silent_ms,
+                    },
                 });
             }
             seen.insert(key, (now, (*ap).to_owned()));
@@ -731,7 +727,8 @@ fn groups(services: &Services, site: &Site, device: Option<[u8; 6]>, now_ms: u64
                     })
                 })
                 .collect();
-            json!({ by: id, "name": name, "members": members })
+            // Under `gid` or `tsid`, whichever names it.
+            json!({ (by): id, "name": name, "members": members })
         })
         .collect();
     Value::Array(list)
@@ -771,22 +768,32 @@ pub fn see_view(services: &Services, from: [u8; 6], to: [u8; 6], now_ms: u64) ->
     })
 }
 
-/// A service event as the UI shows it.
+/// A change of a service as the UI shows it, in the feed and on a client's
+/// timeline.
+pub fn turn_json(t: &ServiceTurn) -> Map<String, Value> {
+    [
+        ("change", change_name(t.change).into()),
+        ("ap", t.ap.as_str().into()),
+        ("instance", t.instance.as_str().into()),
+        ("label", instance_label(&t.instance).into()),
+        ("service", t.service.as_str().into()),
+        ("by", t.by.map(mac::format).into()),
+        ("misses", t.misses.into()),
+        ("goodbye", (t.change == Change::Goodbye).into()),
+        ("silent_for", t.silent_ms.into()),
+    ]
+    .map(|(k, v): (&str, Value)| (k.to_owned(), v))
+    .into_iter()
+    .collect()
+}
+
+/// A service event as the feed shows it.
 pub fn event_json(e: &Event) -> Value {
-    json!({
-        "kind": "service",
-        "change": change_name(e.change),
-        "ap": e.ap,
-        "at": e.at_ms,
-        "mac": mac::format(e.mac),
-        "instance": e.instance,
-        "label": instance_label(&e.instance),
-        "service": e.service,
-        "by": e.by.map(mac::format),
-        "misses": e.misses,
-        "goodbye": e.goodbye,
-        "silent_for": e.silent_ms,
-    })
+    let mut o = turn_json(&e.turn);
+    o.insert("kind".into(), "service".into());
+    o.insert("at".into(), e.at_ms.into());
+    o.insert("mac".into(), mac::format(e.mac).into());
+    Value::Object(o)
 }
 
 #[cfg(test)]
@@ -966,7 +973,12 @@ mod tests {
         let ev = s.apply("ap1", delta(right.clone()), T0 + 2000);
         assert_eq!(ev.len(), 1);
         assert_eq!(
-            (ev[0].change, ev[0].by, ev[0].misses, ev[0].wifi),
+            (
+                ev[0].turn.change,
+                ev[0].turn.by,
+                ev[0].turn.misses,
+                ev[0].wifi
+            ),
             (Change::Silent, Some(PHONE), 3, true)
         );
         s.apply(
@@ -984,15 +996,15 @@ mod tests {
         let mut later = delta(right.clone());
         later.now_ms = BOOT + 62_000;
         let ev = s.apply("ap1", later, T0 + 62_000);
-        assert_eq!(ev[0].change, Change::Answering);
-        assert_eq!(ev[0].silent_ms, Some(61_000));
+        assert_eq!(ev[0].turn.change, Change::Answering);
+        assert_eq!(ev[0].turn.silent_ms, Some(61_000));
         // A goodbye, then back.
         right.withdrawn = Some(Withdrawn::Goodbye);
         let ev = s.apply("ap1", delta(right.clone()), T0 + 63_000);
-        assert_eq!((ev[0].change, ev[0].goodbye), (Change::Gone, true));
+        assert_eq!(ev[0].turn.change, Change::Goodbye);
         right.withdrawn = None;
         let ev = s.apply("ap1", delta(right.clone()), T0 + 64_000);
-        assert_eq!(ev[0].change, Change::Back);
+        assert_eq!(ev[0].turn.change, Change::Back);
         assert_eq!(s.events.len(), 4);
     }
 
@@ -1017,9 +1029,9 @@ mod tests {
         let ev = s.apply("ap1", delta, T0 + 130_000);
         assert_eq!(
             ev.iter()
-                .map(|e| (e.mac, e.change, e.goodbye))
+                .map(|e| (e.mac, e.turn.change))
                 .collect::<Vec<_>>(),
-            [(RIGHT, Change::Gone, false)]
+            [(RIGHT, Change::Gone)]
         );
     }
 
@@ -1054,7 +1066,7 @@ mod tests {
         miss.full = false;
         let ev = s.apply("ap2", miss, T0 + 61_000);
         assert_eq!(
-            ev.iter().map(|e| e.change).collect::<Vec<_>>(),
+            ev.iter().map(|e| e.turn.change).collect::<Vec<_>>(),
             [Change::Silent]
         );
         // A client heard on ap1's Wi-Fi now moves home there, quietly.

@@ -2796,7 +2796,8 @@ mod tests {
 
     #[test]
     fn a_service_change_reaches_the_ui_and_the_clients_timeline() {
-        use u6e_proto::msg::{MdnsDevice, MdnsOffer, Services as Read};
+        use crate::timeline::{ServiceChange, What};
+        use u6e_proto::msg::{MdnsDevice, MdnsOffer, Services as Read, Withdrawn};
         let mut s = state(&["ap1"]);
         let id = s.connect("ap1", hello("ap1")).unwrap().id;
         let mut rx = s.subscribe();
@@ -2843,19 +2844,34 @@ mod tests {
         s.apply("ap1", id, AgentMsg::Services(read(false, 3)))
             .unwrap();
         let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        let [Change::Service(e)] = &got[..] else {
+        let [Change::Service(told)] = &got[..] else {
             panic!("{got:?}")
         };
         assert_eq!(
-            (e.mac, e.change),
-            (speaker, crate::timeline::ServiceChange::Silent)
+            (told.mac, told.turn.change),
+            (speaker, ServiceChange::Silent)
         );
         let entries: Vec<_> = s.sessions.timeline.of(&speaker).collect();
-        assert!(
-            matches!(&entries[..], [e] if matches!(e.what, crate::timeline::What::Service { .. }))
-        );
+        assert!(matches!(&entries[..], [e] if e.what == What::Service(told.turn.clone())));
         let events = crate::view::events(&s, None, false);
         assert_eq!(events.last().unwrap()["change"], "silent");
+        // Its goodbye reads the same in the feed and on its timeline.
+        let mut gone = offer(3);
+        gone.withdrawn = Some(Withdrawn::Goodbye);
+        let gone = Read {
+            now_ms: 1_000_000,
+            offers: vec![gone],
+            ..Read::default()
+        };
+        s.apply("ap1", id, AgentMsg::Services(gone)).unwrap();
+        let mut told = crate::view::events(&s, None, false).pop().unwrap();
+        assert_eq!(
+            (&told["change"], &told["goodbye"]),
+            (&"gone".into(), &true.into())
+        );
+        let history = crate::view::history(&s, &speaker, false);
+        told.as_object_mut().unwrap().remove("mac");
+        assert_eq!(history["timeline"][0], told);
         // The session's end takes the AP's table; a new one starts afresh.
         s.disconnect("ap1", id);
         assert!(s.services.ap("ap1").is_none());

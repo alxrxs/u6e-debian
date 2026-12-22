@@ -393,7 +393,7 @@ pub fn events(state: &State, ap: Option<&str>, admin: bool) -> Vec<Value> {
         .filter(|a| ap.is_none_or(|ap| a.ap.as_deref() == Some(ap)));
     out.extend(actions.map(|a| (unix_ms(a.at), action(a, admin))));
     let changes = (state.services.events.iter())
-        .filter(|e| ap.is_none_or(|ap| e.ap == ap))
+        .filter(|e| ap.is_none_or(|ap| e.turn.ap == ap))
         .map(|e| (e.at_ms, services::event_json(e)));
     out.extend(changes);
     // Stable: one AP's events keep the order they came in.
@@ -1124,27 +1124,8 @@ fn entry(state: &State, e: &Entry, admin: bool) -> Value {
             put("repeats", (*repeats).into());
             "guard"
         }
-        What::Service {
-            ap,
-            instance,
-            service,
-            change,
-            by,
-            misses,
-            silent_ms,
-        } => {
-            put("ap", ap.clone().into());
-            put("instance", instance.clone().into());
-            put("label", services::instance_label(instance).into());
-            put("service", service.clone().into());
-            put("change", services::change_name(*change).into());
-            if let Some(by) = by {
-                put("by", mac::format(*by).into());
-            }
-            put("misses", (*misses).into());
-            if let Some(ms) = silent_ms {
-                put("silent_for", (*ms).into());
-            }
+        What::Service(turn) => {
+            o.extend(services::turn_json(turn));
             "service"
         }
         What::SleepProxy {
