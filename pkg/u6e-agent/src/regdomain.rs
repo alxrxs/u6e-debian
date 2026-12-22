@@ -14,6 +14,9 @@ use u6e_proto::msg::{Band, PowerLimit};
 /// The kernel's `NL80211_RRF_AUTO_BW`: the rule's width may be exceeded by
 /// joining it with the next rule.
 pub const RRF_AUTO_BW: u32 = 1 << 11;
+/// Its `NL80211_RRF_NO_IR`: nothing may be sent first.
+#[cfg(test)]
+pub const RRF_NO_IR: u32 = 1 << 4;
 
 /// One 20 MHz channel of a radio, as its wiphy lists it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -340,8 +343,8 @@ pub mod tests {
             },
             rules: vec![
                 rule(5170, 5250, 80, 2300, RRF_AUTO_BW),
-                rule(5250, 5330, 80, 2000, RRF_AUTO_BW | 1 << 4),
-                rule(5490, 5730, 160, 2700, 1 << 4),
+                rule(5250, 5330, 80, 2000, RRF_AUTO_BW | RRF_NO_IR),
+                rule(5490, 5730, 160, 2700, RRF_NO_IR),
                 rule(5735, 5835, 80, 3000, 0),
             ],
             freq_mhz: 5745,

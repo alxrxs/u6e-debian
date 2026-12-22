@@ -28,6 +28,8 @@
 //! `--publish-config-hash` publishes the hash of the installed one, as the
 //! helper does after each install, for u6e-wifi to run at boot.
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 mod apply;
 mod capture;
 mod clientsock;

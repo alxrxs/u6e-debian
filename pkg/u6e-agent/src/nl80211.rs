@@ -18,8 +18,11 @@ const NLM_F_DUMP: u16 = 0x300;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
 const NLA_TYPE_MASK: u16 = 0x3fff;
-const SOL_NETLINK: libc::c_int = 270;
-const NETLINK_ADD_MEMBERSHIP: libc::c_int = 1;
+/// How long a reply may take: a dump of the interfaces asks the firmware for
+/// each one's transmit power, and may wait for the RTNL lock before.
+const REPLY_WAIT: libc::time_t = 2;
+/// Past the largest piece the kernel cuts a dump into, 32 KiB.
+const REPLY_MAX: usize = 64 << 10;
 
 const GENL_ID_CTRL: u16 = 0x10;
 const CTRL_CMD_GETFAMILY: u8 = 3;
@@ -68,6 +71,14 @@ const ATTR_WIPHY_TX_POWER_LEVEL: u16 = 98;
 const ATTR_CHANNEL_WIDTH: u16 = 159;
 const ATTR_CENTER_FREQ1: u16 = 160;
 const ATTR_SPLIT_WIPHY_DUMP: u16 = 174;
+
+const CHAN_WIDTH_20_NOHT: u32 = 0;
+const CHAN_WIDTH_20: u32 = 1;
+const CHAN_WIDTH_40: u32 = 2;
+const CHAN_WIDTH_80: u32 = 3;
+const CHAN_WIDTH_80P80: u32 = 4;
+const CHAN_WIDTH_160: u32 = 5;
+const CHAN_WIDTH_320: u32 = 13;
 
 /// nl80211's numbers of the bands the radios use.
 const BAND_2GHZ: u16 = 0;
@@ -144,7 +155,7 @@ const SURVEY_TIME_RX: u16 = 7;
 const SURVEY_TIME_TX: u16 = 8;
 
 /// One interface of a wiphy.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Iface {
     pub ifindex: u32,
     pub name: String,
@@ -188,9 +199,10 @@ impl Nl80211 {
     pub fn open() -> io::Result<Self> {
         let fd = netlink_socket()?;
         let timeout = libc::timeval {
-            tv_sec: 2,
+            tv_sec: REPLY_WAIT,
             tv_usec: 0,
         };
+        // SAFETY: `timeout` is a valid timeval of the size passed.
         let set = unsafe {
             libc::setsockopt(
                 fd.as_raw_fd(),
@@ -221,11 +233,12 @@ impl Nl80211 {
         }
         let fd = netlink_socket()?;
         for g in &self.groups {
+            // SAFETY: `g` is a valid u32 of the size passed.
             let joined = unsafe {
                 libc::setsockopt(
                     fd.as_raw_fd(),
-                    SOL_NETLINK,
-                    NETLINK_ADD_MEMBERSHIP,
+                    libc::SOL_NETLINK,
+                    libc::NETLINK_ADD_MEMBERSHIP,
                     (&raw const *g).cast(),
                     mem::size_of_val(g) as u32,
                 )
@@ -242,7 +255,7 @@ impl Nl80211 {
             fd,
             family,
             seq: 0,
-            buf: vec![0; 65536],
+            buf: vec![0; REPLY_MAX],
             out: Vec::new(),
             groups: Vec::new(),
         }
@@ -302,6 +315,7 @@ impl Nl80211 {
     fn transact(&mut self, family: u16, flags: u16, cmd: u8, attrs: &[u8]) -> io::Result<&[u8]> {
         self.seq = self.seq.wrapping_add(1);
         let msg = request(family, NLM_F_REQUEST | flags, self.seq, cmd, attrs);
+        // SAFETY: `msg` is valid for its length.
         let sent = unsafe { libc::send(self.fd.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) };
         if sent < 0 {
             return Err(io::Error::last_os_error());
@@ -309,6 +323,7 @@ impl Nl80211 {
         self.out.clear();
         loop {
             let (buf, out) = (&mut self.buf, &mut self.out);
+            // SAFETY: `buf` is valid for writes of its length.
             let n =
                 unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
             if n < 0 {
@@ -361,6 +376,7 @@ impl Watch {
         let mut head = [0u8; 20];
         let mut changed = false;
         loop {
+            // SAFETY: `head` is valid for writes of its length.
             let n = unsafe {
                 libc::recv(
                     self.fd.as_raw_fd(),
@@ -398,6 +414,7 @@ impl Watch {
 
 /// A bound generic netlink socket.
 fn netlink_socket() -> io::Result<OwnedFd> {
+    // SAFETY: plain socket creation; the descriptor is owned below.
     let raw = unsafe {
         libc::socket(
             libc::AF_NETLINK,
@@ -408,9 +425,12 @@ fn netlink_socket() -> io::Result<OwnedFd> {
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: a fresh descriptor nothing else owns.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: a zeroed sockaddr_nl is a valid one.
     let mut addr: libc::sockaddr_nl = unsafe { mem::zeroed() };
     addr.nl_family = libc::AF_NETLINK as u16;
+    // SAFETY: `addr` is a valid sockaddr_nl of the size passed.
     let bound = unsafe {
         libc::bind(
             fd.as_raw_fd(),
@@ -547,15 +567,15 @@ fn parse_groups(raw: &[u8], names: &[&str]) -> Vec<u32> {
     ids
 }
 
+/// The width in MHz of an nl80211 channel width, 80+80 as the 160 it makes;
+/// 0 for one no radio here has.
 fn width_mhz(w: u32) -> u16 {
     match w {
-        0 | 1 => 20,
-        2 => 40,
-        3 => 80,
-        4 | 5 => 160,
-        6 => 5,
-        7 => 10,
-        13 => 320,
+        CHAN_WIDTH_20_NOHT | CHAN_WIDTH_20 => 20,
+        CHAN_WIDTH_40 => 40,
+        CHAN_WIDTH_80 => 80,
+        CHAN_WIDTH_80P80 | CHAN_WIDTH_160 => 160,
+        CHAN_WIDTH_320 => 320,
         _ => 0,
     }
 }
@@ -563,18 +583,7 @@ fn width_mhz(w: u32) -> u16 {
 pub fn parse_interfaces(raw: &[u8]) -> Vec<Iface> {
     records(raw)
         .map(|a| {
-            let mut i = Iface {
-                ifindex: 0,
-                name: String::new(),
-                wiphy: 0,
-                kind: 0,
-                mac: [0; 6],
-                ssid: String::new(),
-                freq_mhz: 0,
-                width_mhz: 0,
-                center_mhz: 0,
-                txpower_mbm: 0,
-            };
+            let mut i = Iface::default();
             for (ty, d) in a {
                 match ty {
                     ATTR_IFINDEX => i.ifindex = u32_of(d),
@@ -595,25 +604,51 @@ pub fn parse_interfaces(raw: &[u8]) -> Vec<Iface> {
         .collect()
 }
 
-/// One direction's last rate, from a rate nested attribute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Rate {
-    kbps: u32,
+/// A station's rate in one direction, that of its last frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rate {
+    pub kbps: u32,
     /// Which MCS attribute was present; none is a legacy rate. ath11k sends
     /// no EHT rates.
-    mode: RateMode,
-    mcs: u8,
+    pub mode: RateMode,
+    pub mcs: u8,
     /// Only VHT and HE rates carry a stream count.
-    nss: u8,
+    pub nss: u8,
 }
 
+impl Rate {
+    pub fn tx(s: &Station) -> Rate {
+        Rate {
+            kbps: s.tx_rate_kbps,
+            mode: s.tx_mode,
+            mcs: s.tx_mcs,
+            nss: s.tx_nss,
+        }
+    }
+
+    pub fn rx(s: &Station) -> Rate {
+        Rate {
+            kbps: s.rx_rate_kbps,
+            mode: s.rx_mode,
+            mcs: s.rx_mcs,
+            nss: s.rx_nss,
+        }
+    }
+
+    pub fn set_tx(self, s: &mut Station) {
+        (s.tx_rate_kbps, s.tx_mode, s.tx_mcs, s.tx_nss) =
+            (self.kbps, self.mode, self.mcs, self.nss);
+    }
+
+    pub fn set_rx(self, s: &mut Station) {
+        (s.rx_rate_kbps, s.rx_mode, s.rx_mcs, s.rx_nss) =
+            (self.kbps, self.mode, self.mcs, self.nss);
+    }
+}
+
+/// The rate of a rate nested attribute.
 fn rate(d: &[u8]) -> Rate {
-    let mut r = Rate {
-        kbps: 0,
-        mode: RateMode::Legacy,
-        mcs: 0,
-        nss: 0,
-    };
+    let mut r = Rate::default();
     for (ty, d) in attrs(d) {
         let byte = d.first().copied().unwrap_or(0);
         match ty {
@@ -634,31 +669,7 @@ fn rate(d: &[u8]) -> Rate {
 pub fn parse_stations(raw: &[u8]) -> Vec<Station> {
     let mut out = Vec::new();
     for a in records(raw) {
-        let mut s = Station {
-            mac: [0; 6],
-            bss: 0,
-            signal: 0,
-            signal_avg: 0,
-            rx_bytes: 0,
-            tx_bytes: 0,
-            rx_packets: 0,
-            tx_packets: 0,
-            tx_retries: 0,
-            tx_failed: 0,
-            tx_rate_kbps: 0,
-            rx_rate_kbps: 0,
-            tx_mcs: 0,
-            rx_mcs: 0,
-            tx_mode: RateMode::Legacy,
-            rx_mode: RateMode::Legacy,
-            tx_nss: 0,
-            rx_nss: 0,
-            tx_airtime_us: 0,
-            rx_airtime_us: 0,
-            inactive_ms: 0,
-            connected_s: 0,
-            vlan: 0,
-        };
+        let mut s = Station::default();
         for (ty, d) in a {
             match ty {
                 ATTR_MAC => s.mac = mac_of(d),
@@ -687,14 +698,8 @@ fn sta_info(s: &mut Station, info: &[u8]) {
             STA_TX_PACKETS => s.tx_packets = u64::from(u32_of(d)),
             STA_TX_RETRIES => s.tx_retries = u32_of(d),
             STA_TX_FAILED => s.tx_failed = u32_of(d),
-            STA_TX_BITRATE => {
-                let r = rate(d);
-                (s.tx_rate_kbps, s.tx_mode, s.tx_mcs, s.tx_nss) = (r.kbps, r.mode, r.mcs, r.nss);
-            }
-            STA_RX_BITRATE => {
-                let r = rate(d);
-                (s.rx_rate_kbps, s.rx_mode, s.rx_mcs, s.rx_nss) = (r.kbps, r.mode, r.mcs, r.nss);
-            }
+            STA_TX_BITRATE => rate(d).set_tx(s),
+            STA_RX_BITRATE => rate(d).set_rx(s),
             STA_CONNECTED_TIME => s.connected_s = u32_of(d),
             STA_RX_DURATION => s.rx_airtime_us = u64_of(d),
             STA_TX_DURATION => s.tx_airtime_us = u64_of(d),
@@ -839,6 +844,7 @@ pub fn parse_reg(raw: &[u8]) -> Vec<RegRule> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::regdomain::{RRF_AUTO_BW, RRF_NO_IR};
 
     const INTERFACES: &[u8] = include_bytes!("../tests/fixtures/interfaces.bin");
     const STATIONS: &[u8] = include_bytes!("../tests/fixtures/station-wlan5.42.bin");
@@ -956,13 +962,16 @@ mod tests {
     /// queues the kernel's datagrams on the returned end.
     fn fake_kernel() -> (Nl80211, OwnedFd) {
         let mut sv = [0; 2];
+        // SAFETY: `sv` has room for the two descriptors.
         let r = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, sv.as_mut_ptr()) };
         assert_eq!(r, 0);
+        // SAFETY: two fresh descriptors nothing else owns.
         let (ours, kernel) = unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) };
         (Nl80211::with_fd(ours, 28), kernel)
     }
 
     fn queue(kernel: &OwnedFd, datagram: &[u8]) {
+        // SAFETY: the message is valid for its length.
         let sent = unsafe {
             libc::send(
                 kernel.as_raw_fd(),
@@ -1307,8 +1316,8 @@ mod tests {
         let rules = nest(
             ATTR_REG_RULES,
             &[
-                rule(5_170_000, 5_250_000, 80_000, 2300, 1 << 11),
-                rule(5_490_000, 5_730_000, 160_000, 2700, 1 << 4),
+                rule(5_170_000, 5_250_000, 80_000, 2300, RRF_AUTO_BW),
+                rule(5_490_000, 5_730_000, 160_000, 2700, RRF_NO_IR),
             ],
         );
         queue(&kernel, &request(28, 0, 2, CMD_GET_REG, &rules));
@@ -1321,14 +1330,14 @@ mod tests {
                     end_khz: 5_250_000,
                     max_bw_khz: 80_000,
                     max_eirp_mbm: 2300,
-                    flags: 1 << 11,
+                    flags: RRF_AUTO_BW,
                 },
                 RegRule {
                     start_khz: 5_490_000,
                     end_khz: 5_730_000,
                     max_bw_khz: 160_000,
                     max_eirp_mbm: 2700,
-                    flags: 1 << 4,
+                    flags: RRF_NO_IR,
                 },
             ]
         );

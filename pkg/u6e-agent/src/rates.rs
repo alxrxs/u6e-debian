@@ -8,13 +8,12 @@ use std::time::{Duration, Instant};
 
 use u6e_proto::msg::{RateMode, Station};
 
-/// How long an HT/VHT/HE sample stands in for the legacy ones after it: four
-/// of the agent's 15 s idle ticks, so a legacy sample at an idle tick is held
-/// too, not only those of the 2 s watched tick.
-const HOLD: Duration = Duration::from_secs(60);
+use crate::link::TICK_DEFAULT;
+use crate::nl80211::Rate;
 
-/// One direction's rate: kbit/s, mode, MCS and spatial streams.
-type Rate = (u32, RateMode, u8, u8);
+/// How long an HT/VHT/HE sample stands in for the legacy ones after it: a few
+/// ticks while nobody watches, when they are the longest.
+const HOLD: Duration = TICK_DEFAULT.saturating_mul(4);
 
 /// The last HT/VHT/HE sample of each station, transmit then receive.
 #[derive(Debug, Default)]
@@ -30,10 +29,10 @@ impl RateHold {
         let mut next = HashMap::with_capacity(stations.len());
         for s in stations {
             let [tx, rx] = self.last.get(&s.mac).copied().unwrap_or_default();
-            let (rate, tx) = hold((s.tx_rate_kbps, s.tx_mode, s.tx_mcs, s.tx_nss), tx, now);
-            (s.tx_rate_kbps, s.tx_mode, s.tx_mcs, s.tx_nss) = rate;
-            let (rate, rx) = hold((s.rx_rate_kbps, s.rx_mode, s.rx_mcs, s.rx_nss), rx, now);
-            (s.rx_rate_kbps, s.rx_mode, s.rx_mcs, s.rx_nss) = rate;
+            let (rate, tx) = hold(Rate::tx(s), tx, now);
+            rate.set_tx(s);
+            let (rate, rx) = hold(Rate::rx(s), rx, now);
+            rate.set_rx(s);
             next.insert(s.mac, [tx, rx]);
         }
         self.last = next;
@@ -42,7 +41,7 @@ impl RateHold {
 
 /// The rate to report for the sample `cur`, and the HT/VHT/HE sample to keep.
 fn hold(cur: Rate, last: Option<(Rate, Instant)>, now: Instant) -> (Rate, Option<(Rate, Instant)>) {
-    if cur.1 != RateMode::Legacy {
+    if cur.mode != RateMode::Legacy {
         return (cur, Some((cur, now)));
     }
     match last {
@@ -55,33 +54,31 @@ fn hold(cur: Rate, last: Option<(Rate, Instant)>, now: Instant) -> (Rate, Option
 mod tests {
     use super::*;
 
-    const LEGACY: Rate = (6_000, RateMode::Legacy, 0, 0);
-    const HE: Rate = (648_500, RateMode::He, 6, 2);
-    const VHT: Rate = (866_700, RateMode::Vht, 9, 2);
+    const LEGACY: Rate = of(6_000, RateMode::Legacy, 0, 0);
+    const HE: Rate = of(648_500, RateMode::He, 6, 2);
+    const VHT: Rate = of(866_700, RateMode::Vht, 9, 2);
 
-    fn station(mac: u8, tx: Rate, rx: Rate) -> Station {
-        Station {
-            mac: [2, 0, 0, 0, 0, mac],
-            signal: -50,
-            signal_avg: -50,
-            tx_rate_kbps: tx.0,
-            rx_rate_kbps: rx.0,
-            tx_mcs: tx.2,
-            rx_mcs: rx.2,
-            tx_mode: tx.1,
-            rx_mode: rx.1,
-            tx_nss: tx.3,
-            rx_nss: rx.3,
-            vlan: 42,
-            ..Station::default()
+    const fn of(kbps: u32, mode: RateMode, mcs: u8, nss: u8) -> Rate {
+        Rate {
+            kbps,
+            mode,
+            mcs,
+            nss,
         }
     }
 
+    fn station(mac: u8, tx: Rate, rx: Rate) -> Station {
+        let mut s = Station {
+            mac: [2, 0, 0, 0, 0, mac],
+            ..Station::default()
+        };
+        tx.set_tx(&mut s);
+        rx.set_rx(&mut s);
+        s
+    }
+
     fn rates(s: &Station) -> (Rate, Rate) {
-        (
-            (s.tx_rate_kbps, s.tx_mode, s.tx_mcs, s.tx_nss),
-            (s.rx_rate_kbps, s.rx_mode, s.rx_mcs, s.rx_nss),
-        )
+        (Rate::tx(s), Rate::rx(s))
     }
 
     /// Feeds one sample of one station `secs` after `t0` and reads it back.
@@ -134,7 +131,7 @@ mod tests {
     #[test]
     fn a_legacy_client_keeps_its_rates() {
         let (mut h, t0) = (RateHold::default(), Instant::now());
-        let g = (54_000, RateMode::Legacy, 0, 0);
+        let g = of(54_000, RateMode::Legacy, 0, 0);
         assert_eq!(sample(&mut h, t0, 0, g, LEGACY), (g, LEGACY));
         assert_eq!(sample(&mut h, t0, 2, LEGACY, g), (LEGACY, g));
     }
