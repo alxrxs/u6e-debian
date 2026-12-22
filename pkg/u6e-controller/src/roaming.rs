@@ -640,8 +640,9 @@ impl Roaming {
         gone.then_some(before.id)
     }
 
-    /// Takes an event of `ap` that happened at `at` (`sessions::event_ms`).
-    pub fn event(&mut self, ap: &str, naming: &Naming, ev: &Event, at: u64, sessions: &Sessions) {
+    /// Takes an event of `ap`.
+    pub fn event(&mut self, ap: &str, naming: &Naming, ev: &Event, sessions: &Sessions) {
+        let at = ev.at_ms;
         let failed = match &ev.kind {
             EventKind::EapStart { mac, .. } => {
                 self.client(*mac).eap_start = Some((ap.to_owned(), at));
@@ -1347,11 +1348,11 @@ mod tests {
 
         fn event(&mut self, ap: &str, at: u64, kind: EventKind) {
             let ev = Event { at_ms: at, kind };
-            self.s.event(ap, &naming(), &ev, at);
+            self.s.event(ap, &naming(), &ev);
             for x in self.s.take_roams() {
                 self.r.roamed(x);
             }
-            self.r.event(ap, &naming(), &ev, at, &self.s);
+            self.r.event(ap, &naming(), &ev, &self.s);
         }
 
         fn snap(&mut self, ap: &str, at: u64, stations: &[Sta]) {

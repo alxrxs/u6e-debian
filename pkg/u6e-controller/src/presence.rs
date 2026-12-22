@@ -582,7 +582,7 @@ mod tests {
         } else {
             EventKind::Disassoc { mac: MAC, bss: 0 }
         };
-        s.event(ap, &naming(), &Event { at_ms: at, kind }, at);
+        s.event(ap, &naming(), &Event { at_ms: at, kind });
     }
 
     fn settings(dir: &std::path::Path, port: u16) -> Settings {

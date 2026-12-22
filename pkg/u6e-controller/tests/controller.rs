@@ -1163,13 +1163,14 @@ fn api_aps_lists_connected() {
     assert_eq!((&c["band"], &c["signal"]), (&json!("5"), &json!(-54)));
     assert_eq!(c["tx"], json!({"mbps": 72.2, "mode": "HT", "mcs": 7}));
 
+    let at = now_ms();
     a.send(&AgentMsg::Event(Event {
-        at_ms: 5,
+        at_ms: at,
         kind: EventKind::Assoc { mac: MAC, bss: 0 },
     }))
     .unwrap();
     a.send(&AgentMsg::Event(Event {
-        at_ms: 6,
+        at_ms: at + 1,
         kind: EventKind::RadioUp { phy: "phy0".into() },
     }))
     .unwrap();
@@ -1177,9 +1178,9 @@ fn api_aps_lists_connected() {
         r.c.state.read().ap("ap1").unwrap().events.len() == 2
     });
     let events = json_get(r.c.http, "/api/events?ap=ap1");
-    let assoc = json!({"ap": "ap1", "at": 5, "kind": "assoc", "mac": "02:00:00:00:00:01",
+    let assoc = json!({"ap": "ap1", "at": at, "kind": "assoc", "mac": "02:00:00:00:00:01",
         "bss": "wlan5", "ssid": "ssid-a", "band": "5"});
-    let up = json!({"ap": "ap1", "at": 6, "kind": "radio-up", "phy": "phy0", "band": "5"});
+    let up = json!({"ap": "ap1", "at": at + 1, "kind": "radio-up", "phy": "phy0", "band": "5"});
     assert_eq!(events, json!([assoc, up]));
     assert_eq!(json_get(r.c.http, "/api/events"), json!([assoc, up]));
     assert_eq!(json_get(r.c.http, "/api/events?ap=ap2"), json!([]));
@@ -4849,8 +4850,9 @@ fn violations_are_events_and_counted() {
         dropped: false,
         repeats: 2,
     };
+    let at = now_ms();
     let ev = Event {
-        at_ms: 1_800_000_000_000,
+        at_ms: at,
         kind: EventKind::GuardViolation(v),
     };
     a.send(&AgentMsg::Event(ev)).unwrap();
@@ -4872,7 +4874,7 @@ fn violations_are_events_and_counted() {
     assert_eq!(
         *e,
         json!({
-            "ap": "ap1", "at": 1_800_000_000_000u64, "kind": "guard", "guard": "arp",
+            "ap": "ap1", "at": at, "kind": "guard", "guard": "arp",
             "mac": "02:00:00:00:00:01", "bss": "wlan5", "vlan": 42, "ip": "192.0.2.66",
             "detail": "uses 192.0.2.66, bound to no client", "dropped": false, "repeats": 2,
         })

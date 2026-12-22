@@ -65,7 +65,7 @@ use crate::radius::{self, Line};
 use crate::rf::history::{self, History};
 use crate::roaming::Roaming;
 use crate::services::{self, Services};
-use crate::sessions::{self, Sessions};
+use crate::sessions::Sessions;
 use crate::sleep_proxy;
 use crate::spectrum::{Limits, Scan, Stopped};
 use crate::speedtest::SpeedTests;
@@ -91,6 +91,10 @@ pub const FLOWS_IDLE: u16 = 60;
 /// The least time between two requests to an AP for its whole flow table:
 /// each costs the AP a dump of every connection.
 pub const FULL_INTERVAL: Duration = Duration::from_secs(10);
+/// An AP's event time this far from the controller's clock is of a clock not
+/// set yet (an AP boots at its image's build time): the event happened when
+/// it came.
+const SKEW_MS: u64 = 5 * 60 * 1000;
 /// How long a hold lasts unless it is released or taken again (its holder
 /// takes it again while it needs it), so a lost caller holds nothing for
 /// good.
@@ -274,8 +278,9 @@ struct Addresses {
     at: SystemTime,
 }
 
-/// An AP's event as the controller took it: a client guard's report that is
-/// a sleep proxy's names the device it answers for (`sleep_proxy`).
+/// An AP's event as the controller took it, at the time it goes by
+/// everywhere: a client guard's report that is a sleep proxy's names the
+/// device it answers for (`sleep_proxy`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Logged {
     pub ev: Event,
@@ -1121,8 +1126,12 @@ impl State {
                 measure::reported(self, ap, m);
                 None
             }
-            AgentMsg::Event(ev) => {
-                let sleep_proxy_for = self.sleep_proxy(ap, &ev, unix_ms(now));
+            AgentMsg::Event(mut ev) => {
+                let now_ms = unix_ms(now);
+                if ev.at_ms.abs_diff(now_ms) > SKEW_MS {
+                    ev.at_ms = now_ms;
+                }
+                let sleep_proxy_for = self.sleep_proxy(ap, &ev, now_ms);
                 let Some(entry) = self.live(ap, id) else {
                     return Ok(());
                 };
@@ -1249,13 +1258,12 @@ impl State {
                     // A sleep proxy's report is on the timelines as the
                     // change it made, if any.
                     if sleep_proxy_for.is_none() {
-                        self.sessions.event(ap, &a.naming, ev, now_ms);
+                        self.sessions.event(ap, &a.naming, ev);
                     }
                     for r in self.sessions.take_roams() {
                         self.roaming.roamed(r);
                     }
-                    let at = sessions::event_ms(ev, now_ms);
-                    self.roaming.event(ap, &a.naming, ev, at, &self.sessions);
+                    self.roaming.event(ap, &a.naming, ev, &self.sessions);
                 }
                 Some(Change::Snapshot(_)) => {
                     if let Some(snap) = &a.snapshot {
@@ -2124,9 +2132,8 @@ impl State {
         let ip = sleep_proxy::address(v)?;
         let bindings = &self.aps.get(ap)?.bindings;
         let owner = sleep_proxy::owner(v, bindings, &self.services.site(), now_ms);
-        let at = sessions::event_ms(ev, now_ms);
-        if let Some(turn) = self.sleep_proxies.report(v.mac, ip, owner, at) {
-            self.sessions.sleep_proxy(ap, &turn, at);
+        if let Some(turn) = self.sleep_proxies.report(v.mac, ip, owner, ev.at_ms) {
+            self.sessions.sleep_proxy(ap, &turn, ev.at_ms);
         }
         owner
     }
@@ -2490,19 +2497,49 @@ mod tests {
         assert_eq!(s.ap("ap1").unwrap().hello, Some(hello("ap1")));
     }
 
+    /// An AP's clock that is not set yet dates nothing: its events are told
+    /// at the time they came, on the Events page as in the timelines.
     #[test]
-    fn events_keep_the_newest_thousand_and_count_crashes() {
+    fn an_event_of_an_unset_clock_is_timed_as_it_comes() {
         let mut s = state(&["ap1"]);
         let id = s.connect("ap1", hello("ap1")).unwrap().id;
-        for at_ms in 0..1005 {
-            let kind = EventKind::FwCrash { phy: "phy1".into() };
+        s.apply("ap1", id, AgentMsg::Key(snap(1, Vec::new())))
+            .unwrap();
+        let mac = [2, 0, 0, 0, 0, 1];
+        let before = now_ms();
+        for at_ms in [1_000, before - 60_000] {
+            let kind = EventKind::PskMismatch { mac, bss: 0 };
             s.apply("ap1", id, AgentMsg::Event(Event { at_ms, kind }))
                 .unwrap();
         }
+        let shown: Vec<u64> = crate::view::events(&s, None, true)
+            .iter()
+            .map(|e| e["at"].as_u64().unwrap())
+            .collect();
+        assert_eq!(shown[0], before - 60_000);
+        assert!((before..before + 60_000).contains(&shown[1]), "{shown:?}");
+        let timeline = s.sessions.timeline.of(&mac).map(|e| e.at_ms);
+        assert_eq!(timeline.collect::<Vec<_>>(), shown);
+    }
+
+    #[test]
+    fn the_newest_events_are_kept_and_crashes_counted() {
+        let mut s = state(&["ap1"]);
+        let id = s.connect("ap1", hello("ap1")).unwrap().id;
+        let first = now_ms();
+        let sent = EVENTS_CAP as u64 + 5;
+        for i in 0..sent {
+            let kind = EventKind::FwCrash { phy: "phy1".into() };
+            let ev = Event {
+                at_ms: first + i,
+                kind,
+            };
+            s.apply("ap1", id, AgentMsg::Event(ev)).unwrap();
+        }
         let ap = s.ap("ap1").unwrap();
         assert_eq!(ap.events.len(), EVENTS_CAP);
-        assert_eq!(ap.events.front().unwrap().ev.at_ms, 5);
-        assert_eq!(ap.crashes["phy1"], 1005);
+        assert_eq!(ap.events.front().unwrap().ev.at_ms, first + 5);
+        assert_eq!(ap.crashes["phy1"], sent);
         // However many names an AP makes up, each a metric's series.
         for i in 0..100 {
             let kind = EventKind::FwCrash {

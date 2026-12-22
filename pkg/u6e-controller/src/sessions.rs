@@ -73,10 +73,6 @@ const UNHEARD_MS: u64 = 3600 * 1000;
 /// new association the events did not tell of (AP-STA-CONNECTED comes after
 /// EAP, which may take this long).
 const REASSOCIATED_MS: u64 = 60_000;
-/// An AP's event time this far from the controller's clock is the AP's
-/// unsynchronized clock (it boots at its image's build time): the event is
-/// timed when it arrives.
-const SKEW_MS: u64 = 5 * 60 * 1000;
 /// The identities whose totals and certificate expiry are kept.
 pub const IDENTITIES_MAX: usize = 256;
 const IDENTITY_KEEP_MS: u64 = 30 * DAY_MS;
@@ -257,16 +253,6 @@ pub struct Sessions {
     roamed: VecDeque<Roamed>,
 }
 
-/// When `ev`, heard at `now_ms`, happened: its AP's time, unless that is so
-/// far from the controller's that the AP's clock is not set yet.
-pub fn event_ms(ev: &Event, now_ms: u64) -> u64 {
-    if ev.at_ms.abs_diff(now_ms) > SKEW_MS {
-        now_ms
-    } else {
-        ev.at_ms
-    }
-}
-
 /// Where a station of BSS `bss` of the AP is, as its `naming` says.
 pub fn place(ap: &str, naming: &Naming, bss: u16, vlan: Option<u16>) -> Option<Place> {
     let b = naming.bsss.get(usize::from(bss))?;
@@ -331,9 +317,9 @@ impl Sessions {
         self.roamed.drain(..).collect()
     }
 
-    /// Takes an event of `ap` heard at `now_ms`.
-    pub fn event(&mut self, ap: &str, naming: &Naming, ev: &Event, now_ms: u64) {
-        let at = event_ms(ev, now_ms);
+    /// Takes an event of `ap`.
+    pub fn event(&mut self, ap: &str, naming: &Naming, ev: &Event) {
+        let at = ev.at_ms;
         let eap = |step| What::Eap {
             ap: ap.to_owned(),
             step,
@@ -1083,12 +1069,12 @@ mod tests {
 
     fn assoc(s: &mut Sessions, ap: &str, bss: u16, at: u64) {
         let e = ev(at, EventKind::Assoc { mac: MAC, bss });
-        s.event(ap, &naming(), &e, at);
+        s.event(ap, &naming(), &e);
     }
 
     fn disassoc(s: &mut Sessions, ap: &str, bss: u16, at: u64) {
         let e = ev(at, EventKind::Disassoc { mac: MAC, bss });
-        s.event(ap, &naming(), &e, at);
+        s.event(ap, &naming(), &e);
     }
 
     fn eap(identity: &str, auth_alg: u16) -> StationAuth {
@@ -1305,7 +1291,6 @@ mod tests {
                 "ap1",
                 &naming(),
                 &ev(at, EventKind::EapFail { mac: MAC, bss: 0 }),
-                at,
             )
         };
         assert_eq!(cycle(&mut s, &fail), Some(End::EapFailed));
@@ -1335,30 +1320,23 @@ mod tests {
         assert_eq!(from.as_ref().unwrap().steered_by.as_deref(), Some("admin"));
     }
 
-    /// EAP's steps go into the timeline, its success timed from its start;
-    /// an AP whose clock is off is timed by the controller's.
+    /// EAP's steps go into the timeline, its success timed from its start.
     #[test]
     fn eap_steps_and_their_times() {
         let mut s = Sessions::default();
         let n = naming();
-        s.event(
-            "ap1",
-            &n,
-            &ev(T0, EventKind::EapStart { mac: MAC, bss: 0 }),
-            T0,
-        );
+        s.event("ap1", &n, &ev(T0, EventKind::EapStart { mac: MAC, bss: 0 }));
         s.event(
             "ap1",
             &n,
             &ev(T0 + 1500, EventKind::EapOk { mac: MAC, bss: 0 }),
-            T0 + 1500,
         );
         let timeout = EventKind::EapTimeout {
             mac: MAC,
             bss: 0,
             server: true,
         };
-        s.event("ap1", &n, &ev(1_000, timeout), T0 + 9000);
+        s.event("ap1", &n, &ev(T0 + 9000, timeout));
         let steps: Vec<(u64, EapStep)> = s
             .timeline
             .of(&MAC)
@@ -1715,7 +1693,7 @@ mod tests {
             bss: 0,
             server: false,
         };
-        s.event("ap1", &naming(), &ev(T0 + 5000, timeout), T0 + 5000);
+        s.event("ap1", &naming(), &ev(T0 + 5000, timeout));
         s.snapshot("ap1", &snap(Vec::new(), None), &naming(), T0 + 6000, false);
         assert_eq!(ends(&s), [Some(End::EapTimedOut)]);
     }
@@ -1744,7 +1722,7 @@ mod tests {
             };
             ev(at, kind)
         };
-        s.event("ap1", &naming(), &timeout(T0 + 7000), T0 + 7000);
+        s.event("ap1", &naming(), &timeout(T0 + 7000));
         assert_eq!(ends(&s), [Some(End::EapTimedOut)]);
         let why = s.timeline.of(&MAC).find_map(|e| match &e.what {
             What::Ended { why, .. } => Some(why.clone()),
@@ -1754,11 +1732,11 @@ mod tests {
         // Left another AP, and a timeout heard long after: both left.
         assoc(&mut s, "ap2", 1, T0 + 100_000);
         disassoc(&mut s, "ap2", 1, T0 + 101_000);
-        s.event("ap1", &naming(), &timeout(T0 + 102_000), T0 + 102_000);
+        s.event("ap1", &naming(), &timeout(T0 + 102_000));
         assoc(&mut s, "ap1", 0, T0 + 200_000);
         disassoc(&mut s, "ap1", 0, T0 + 201_000);
         let late = T0 + 201_000 + CAUSE_WINDOW_MS + 1;
-        s.event("ap1", &naming(), &timeout(late), late);
+        s.event("ap1", &naming(), &timeout(late));
         let newest_first = [Some(End::Left), Some(End::Left), Some(End::EapTimedOut)];
         assert_eq!(ends(&s), newest_first);
     }
@@ -1777,7 +1755,7 @@ mod tests {
             bss: 0,
             server: false,
         };
-        s.event("ap1", &naming(), &ev(T0 + 17_000, kind), T0 + 17_000);
+        s.event("ap1", &naming(), &ev(T0 + 17_000, kind));
         assert_eq!(ends(&s), [Some(End::Left), Some(End::EapTimedOut)]);
     }
 
@@ -1862,7 +1840,7 @@ mod tests {
             repeats: 2,
         };
         let e = ev(T0 + 50_000, EventKind::GuardViolation(v));
-        s.event("ap1", &naming(), &e, T0 + 50_000);
+        s.event("ap1", &naming(), &e);
         assert_eq!(kinds(&s), ["joined", "traffic", "guard"]);
     }
 
@@ -1918,7 +1896,7 @@ mod tests {
                 4 => EventKind::EapFail { mac, bss },
                 _ => EventKind::PskMismatch { mac, bss },
             };
-            s.event(ap, &n, &ev(at, kind), at);
+            s.event(ap, &n, &ev(at, kind));
             if i % 5000 == 0 {
                 s.radius(&[Line {
                     mac,
