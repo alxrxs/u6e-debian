@@ -6603,8 +6603,44 @@ fn a_write_whose_answer_is_lost_is_settled_by_reading_again() {
     let detail = answer["detail"].as_str().unwrap();
     assert!(detail.ends_with("; not written"), "{detail}");
     assert_eq!(writes(&store).len(), 2, "each write tried once");
-    let s = store.lock().unwrap();
-    assert_eq!(s.secrets["mac-auth"].versions.len(), 2);
+    assert_eq!(store.lock().unwrap().secrets["mac-auth"].versions.len(), 2);
+    // Taken, by an answer that does not say as which version: written too.
+    store.lock().unwrap().mute_answers = 1;
+    let (status, answer) = set_vlan(&r, &h, r#"{"vlan": 42, "expect": 43}"#);
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["detail"], "VLAN 43 → VLAN 42 (mapping version 3)");
+}
+
+/// What the mapping as it is does not take is a conflict, not a failure of
+/// OpenBao's: a mapping that is full, and other writers who always come
+/// first.
+#[test]
+fn a_change_the_mapping_does_not_take_is_a_conflict() {
+    let (r, store, _rt) = with_mapping(Some(site_mapping()));
+    let h = format!("{SAME_SITE}{ADMIN}");
+    let settings = |max| {
+        let mut s = r.c.state.write();
+        s.mac_auth.as_mut().unwrap().settings.entries_max = max;
+    };
+    settings(2);
+    let add = |last: u8| {
+        let path = format!("/api/clients/02:00:00:00:00:{last:02x}/vlan");
+        post(r.c.http, &path, &h, r#"{"vlan": 43, "expect": null}"#)
+    };
+    let (status, answer) = add(9);
+    assert_eq!(
+        (status, answer["detail"].as_str()),
+        (409, Some("the mapping holds 2 entries, the most it may"))
+    );
+    settings(3);
+    store.lock().unwrap().races = 3;
+    let (status, answer) = add(9);
+    assert_eq!(
+        (status, answer["detail"].as_str()),
+        (409, Some("another writer came first each of 3 times"))
+    );
+    let m = metrics_of(&r, "wifi_mac_auth_changes_total");
+    assert!(m.iter().any(|l| l.ends_with("conflict\"} 2")), "{m:?}");
 }
 
 #[test]

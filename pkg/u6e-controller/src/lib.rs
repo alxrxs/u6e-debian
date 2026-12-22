@@ -293,10 +293,7 @@ pub async fn start(
     if let Some(settings) = &config.presence {
         tokio::spawn(presence::supervise(state.clone(), settings.clone()));
     }
-    if let Some(settings) = &config.mac_auth {
-        let read = timing.mac_auth.read;
-        tokio::spawn(macauth::supervise(state.clone(), settings.clone(), read));
-    }
+    tokio::spawn(macauth::supervise(state.clone()));
     tokio::spawn(sessions::keep(state.clone(), history.clone()));
     tokio::spawn(traffic::keep(state.clone(), traffic_path.clone()));
     let mut access = Access::new(config, &timing, store, lookups);

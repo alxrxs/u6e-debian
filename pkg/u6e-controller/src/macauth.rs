@@ -21,7 +21,7 @@
 //! good one) takes no change until it is fixed in OpenBao. A write whose
 //! answer is lost is settled by reading the mapping again. The description
 //! is the admin's or the client's name, without control or format
-//! characters, 64 at most. Each change is an action `vlan` on the client,
+//! characters, [`DESCRIPTION_MAX`] at most. Each change is an action `vlan` on the client,
 //! with the admin's name.
 //!
 //! A device moved onto a VLAN while it is on one of the MAC-authenticated
@@ -55,27 +55,35 @@ use crate::state::{Action, Change, Shared, State};
 
 /// The most entries the controller lets the mapping hold, unless set.
 pub const ENTRIES_MAX: usize = 512;
-/// The longest one request may take, and the largest answer read.
+/// The longest one request may take: an admin's page waits for a few of them.
 const REQUEST_WAIT: Duration = Duration::from_secs(10);
+/// The largest answer read: the most entries the configuration allows take
+/// about half of it.
 const ANSWER_MAX: usize = 1 << 20;
-/// The writes one change may take, each after another writer came first.
+/// The writes one change may take, each after another writer came first: the
+/// only others are hands in OpenBao.
 const WRITE_TRIES: usize = 3;
-/// The longest description an admin may give.
+/// The longest description, in characters: a line of the page's table.
 pub const DESCRIPTION_MAX: usize = 64;
+/// How often a kicked device is looked for: an AP under no page's eyes
+/// reports no more often, and a station's age is in seconds.
+const BACK_POLL: Duration = Duration::from_secs(1);
 
 /// An admin's description without its format characters; why it is
 /// refused.
-pub fn description(d: &str) -> Result<String, &'static str> {
+pub fn description(d: &str) -> Result<String, String> {
     let d: String = d.chars().filter(|c| !text::is_format(*c)).collect();
     let d = d.trim();
     if d.chars().count() > DESCRIPTION_MAX || d.chars().any(char::is_control) {
-        return Err("the description is over 64 characters or holds a control character");
+        return Err(format!(
+            "the description is over {DESCRIPTION_MAX} characters or holds a control character"
+        ));
     }
     Ok(d.to_owned())
 }
 
 /// A client's name as a description: without control or format characters,
-/// 64 at most.
+/// at most [`DESCRIPTION_MAX`] of the others.
 pub fn name_description(name: &str) -> String {
     let d = text::clean(name);
     d.trim().chars().take(DESCRIPTION_MAX).collect()
@@ -167,7 +175,7 @@ pub struct MacAuth {
     /// Changes by result: ok, unchanged, conflict, refused, failed.
     pub changes: BTreeMap<&'static str, u64>,
     generation: u64,
-    /// One change at a time.
+    /// One change, or read for the view, at a time.
     writing: Arc<Mutex<()>>,
 }
 
@@ -248,11 +256,8 @@ impl Mapping {
     /// The group `vlan` is, empty or not.
     pub fn group(&self, vlan: u16) -> Option<&str> {
         let groups = self.tree.get("vlans")?.as_object()?;
-        let id = |g: &Value| g.get("id").and_then(Value::as_u64);
-        let mut named = groups
-            .iter()
-            .filter(|(_, g)| id(g) == Some(u64::from(vlan)));
-        named.next().map(|(n, _)| n.as_str())
+        let is = |g: &Value| g.get("id").and_then(Value::as_u64) == Some(vlan.into());
+        groups.iter().find(|(_, g)| is(g)).map(|(n, _)| n.as_str())
     }
 
     /// The tree with `m`'s entry set to `to` (a VLAN and a description) or
@@ -281,12 +286,8 @@ impl Mapping {
                 self.entries.len()
             ));
         }
-        let name = groups
-            .iter()
-            .find(|(_, g)| g.get("id").and_then(Value::as_u64) == Some(u64::from(vlan)))
-            .map(|(n, _)| n.clone());
-        let name = match name {
-            Some(n) => n,
+        let name = match self.group(vlan) {
+            Some(n) => n.to_owned(),
             None => {
                 let n = format!("vlan-{vlan}");
                 if groups.contains_key(&n) {
@@ -429,10 +430,12 @@ async fn write(s: &Settings, tree: &Value, cas: u64) -> Result<u64, Failure> {
     if a.status != 200 {
         return Err(Failure::Other(bao_error(a.status, &a.body)));
     }
+    // Taken, whatever the answer says of it: which version it is, a read
+    // tells.
     let v: Value = serde_json::from_str(&a.body).unwrap_or_default();
     v["data"]["version"]
         .as_u64()
-        .ok_or_else(|| Failure::Other("OpenBao's answer names no version".into()))
+        .ok_or_else(|| Failure::Lost("OpenBao's answer names no version".into()))
 }
 
 /// What OpenBao answered, with its errors (which never hold the token).
@@ -449,11 +452,21 @@ fn bao_error(status: u16, body: &str) -> String {
     }
 }
 
-/// Reads the mapping every `every` (a minute), for the life of the process.
-pub async fn supervise(state: Shared, settings: Settings, every: Duration) {
+/// Reads the mapping every [`Waits::read`], for the life of the process.
+pub async fn supervise(state: Shared) {
+    let auth = state.read().mac_auth.as_ref().map(|a| {
+        let writing = Arc::clone(&a.writing);
+        (a.settings.clone(), writing, a.waits.read)
+    });
+    let Some((settings, writing, every)) = auth else {
+        return;
+    };
     let mut every = interval(every);
     loop {
         every.tick().await;
+        // Not beside an admin's change: a read begun before it and done after
+        // it would show the mapping it replaced.
+        let _one = writing.lock().await;
         let read = read(&settings).await;
         let mut s = state.write();
         let Some(m) = s.mac_auth.as_mut() else { return };
@@ -578,6 +591,8 @@ enum Done {
         from: Option<u16>,
     },
     Unchanged,
+    /// The mapping as it is, or as another writer made it, does not take the
+    /// change: nothing written.
     Conflict(String),
     /// The mapping holds what RADIUS refuses: nothing written.
     Refused(String),
@@ -625,7 +640,7 @@ pub async fn change(
             description: d,
             ..a
         },
-        Err(why) => return refuse(why),
+        Err(why) => return refuse(&why),
     };
     let user = actions::user(&req);
     let name = web.state.read().identity(&m).name().map(name_description);
@@ -648,7 +663,7 @@ async fn write_one(s: &Settings, m: [u8; 6], a: &Ask, name: Option<&str>) -> Don
         let now = mapping.entries.get(&m);
         let from = now.map(|e| e.vlan);
         if from != a.expect {
-            let is = from.map_or_else(|| "no entry".into(), |v| format!("VLAN {v}"));
+            let is = vlan_text(from);
             return Done::Conflict(format!("changed meanwhile: it has {is} now"));
         }
         let description = a
@@ -667,7 +682,7 @@ async fn write_one(s: &Settings, m: [u8; 6], a: &Ask, name: Option<&str>) -> Don
         }
         let tree = match mapping.edit(m, a.vlan.map(|v| (v, description.as_str())), s.entries_max) {
             Ok(t) => t,
-            Err(why) => return Done::Failed(why),
+            Err(why) => return Done::Conflict(why),
         };
         match write(s, &tree, mapping.version).await {
             Ok(version) => {
@@ -683,7 +698,9 @@ async fn write_one(s: &Settings, m: [u8; 6], a: &Ask, name: Option<&str>) -> Don
             Err(Failure::Other(why)) => return Done::Failed(why),
         }
     }
-    Done::Failed(format!("{WRITE_TRIES} writes, each after another writer's"))
+    Done::Conflict(format!(
+        "another writer came first each of {WRITE_TRIES} times"
+    ))
 }
 
 /// A write over version `cas` whose answer was lost, settled by reading
@@ -715,7 +732,7 @@ async fn settle(
     if mapping.version == cas {
         return Done::Failed(format!("{why}; not written"));
     }
-    Done::Failed(format!(
+    Done::Conflict(format!(
         "{why}; another writer changed the mapping meanwhile, not to this"
     ))
 }
@@ -778,8 +795,9 @@ fn finish(web: &Web, m: [u8; 6], a: &Ask, user: Option<String>, done: Done) -> R
 }
 
 /// Whether the client is on a MAC-authenticated SSID.
-fn on_mab(state: &State, ssids: &[String], m: [u8; 6]) -> bool {
-    state.client(&m).is_some_and(|c| ssids.contains(&c.ssid))
+fn on_mab(state: &State, m: [u8; 6]) -> bool {
+    let on = state.mac_auth.as_ref().zip(state.client(&m));
+    on.is_some_and(|(a, c)| a.settings.ssids.contains(&c.ssid))
 }
 
 /// Starts following a move onto `to`, replacing a pending one; what the
@@ -792,12 +810,7 @@ fn follow(
     user: Option<String>,
 ) -> String {
     let mut s = web.state.write();
-    let ssids = s
-        .mac_auth
-        .as_ref()
-        .map(|a| a.settings.ssids.clone())
-        .unwrap_or_default();
-    let on = on_mab(&s, &ssids, m);
+    let on = on_mab(&s, m);
     let Some(ma) = s.mac_auth.as_mut() else {
         return String::new();
     };
@@ -831,9 +844,9 @@ fn follow(
 }
 
 /// The follow of `m` if it is still `generation`'s.
-fn current(state: &State, m: [u8; 6], generation: u64) -> Option<Follow> {
-    let f = state.mac_auth.as_ref()?.follows.get(&m)?;
-    (f.generation == generation).then(|| f.clone())
+fn current(state: &mut State, m: [u8; 6], generation: u64) -> Option<&mut Follow> {
+    let follows = &mut state.mac_auth.as_mut()?.follows;
+    follows.get_mut(&m).filter(|f| f.generation == generation)
 }
 
 /// Ends the follow of `m` (if still `generation`'s), recording `detail`.
@@ -847,7 +860,7 @@ fn end(
     detail: String,
 ) {
     let mut s = state.write();
-    if current(&s, m, generation).is_none() {
+    if current(&mut s, m, generation).is_none() {
         return;
     }
     if let Some(ma) = s.mac_auth.as_mut() {
@@ -869,29 +882,25 @@ fn end(
 /// MAC-authenticated SSID, and records the VLAN it comes back on.
 async fn kick_and_watch(web: Web, m: [u8; 6], generation: u64, waits: Waits) {
     sleep(waits.settle).await;
+    // Marked as kicked in the same look that finds it still followed: a newer
+    // change has a kick of its own.
     let (f, on) = {
-        let s = web.state.read();
-        let Some(f) = current(&s, m, generation) else {
+        let mut s = web.state.write();
+        let on = on_mab(&s, m);
+        let Some(f) = current(&mut s, m, generation) else {
             return;
         };
-        let ssids = s
-            .mac_auth
-            .as_ref()
-            .map(|a| a.settings.ssids.clone())
-            .unwrap_or_default();
-        (f, on_mab(&s, &ssids, m))
+        if on {
+            f.kicked = true;
+            f.kick_at = SystemTime::now();
+        }
+        (f.clone(), on)
     };
     let to = f.to;
     if !on {
         let detail = format!("not kicked: it left first; it joins VLAN {to} when it comes back");
         end(&web.state, m, generation, &f, None, true, detail);
         return;
-    }
-    if let Some(ma) = web.state.write().mac_auth.as_mut()
-        && let Some(cur) = ma.follows.get_mut(&m)
-    {
-        cur.kicked = true;
-        cur.kick_at = SystemTime::now();
     }
     let ctx = Ctx {
         state: &web.state,
@@ -916,12 +925,12 @@ async fn kick_and_watch(web: Web, m: [u8; 6], generation: u64, waits: Waits) {
         );
         return;
     }
-    let mut every = interval(Duration::from_secs(1));
+    let mut every = interval(BACK_POLL);
     while kicked.elapsed() < waits.back {
         every.tick().await;
         let back = {
-            let s = web.state.read();
-            if current(&s, m, generation).is_none() {
+            let mut s = web.state.write();
+            if current(&mut s, m, generation).is_none() {
                 return;
             }
             // A new association: younger than the kick.
@@ -1052,11 +1061,46 @@ mod tests {
         assert!(Mapping::from_kv(None, 0, SITE).unwrap().unread.is_empty());
     }
 
+    /// A read for the view waits for an admin's change, which it could
+    /// otherwise undo in the view.
+    #[tokio::test]
+    async fn the_mapping_is_not_read_beside_a_change() {
+        let settings = Settings {
+            server: Server {
+                host: "127.0.0.1".into(),
+                port: 9,
+            },
+            ca: "/nonexistent/ca".into(),
+            token: "/nonexistent/token".into(),
+            mount: "secret".into(),
+            path: "x".into(),
+            vlans: vec![42],
+            ssids: Vec::new(),
+            entries_max: 1,
+        };
+        let auth = State::new([]).with_mac_auth(&settings, Waits::default());
+        let state = Shared::new(auth);
+        let writing = Arc::clone(&state.read().mac_auth.as_ref().unwrap().writing);
+        let failed = || state.read().mac_auth.as_ref().unwrap().error.is_some();
+        let change = writing.lock().await;
+        tokio::spawn(supervise(state.clone()));
+        sleep(Duration::from_millis(100)).await;
+        assert!(!failed(), "read beside a change");
+        drop(change);
+        for _ in 0..100 {
+            if failed() {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        panic!("not read after it");
+    }
+
     #[test]
     fn a_description_has_no_control_or_format_character() {
         // An admin's: format characters dropped, a control character or
         // over 64 refused.
-        assert_eq!(description(" tv\u{200b}\u{202e} ").as_deref(), Ok("tv"));
+        assert_eq!(description(" tv\u{200b}\u{202e} "), Ok("tv".into()));
         assert_eq!(
             description(&"\u{feff}x".repeat(64)).map(|d| d.len()),
             Ok(64)

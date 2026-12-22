@@ -39,6 +39,8 @@ pub struct Store {
     pub races: u32,
     pub lost_writes: u32,
     pub lost_answers: u32,
+    /// Writes taken and answered without saying which version they made.
+    pub mute_answers: u32,
 }
 
 /// Serves `store` until the process ends; its address.
@@ -124,7 +126,11 @@ fn answer(store: &mut Store, head: &str, body: &str) -> Option<(u16, Value)> {
         store.lost_writes -= 1;
         return None;
     }
-    let answer = kv(store, head, body);
+    let mut answer = kv(store, head, body);
+    if post && store.mute_answers > 0 {
+        store.mute_answers -= 1;
+        answer.1 = json!({});
+    }
     if post && store.lost_answers > 0 {
         store.lost_answers -= 1;
         return None;
