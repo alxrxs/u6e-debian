@@ -42,7 +42,7 @@ The QoS tag of the same NSS rule stays u6e-shaper's, so a rate-limited client's 
 
 One nftables `netdev` table, `u6e-qos`, holds every client's classification. Each request replaces it whole, in one transaction, and the clients it changed are then decelerated (`defunct_by_mac`), so ECM accelerates their connections again under the new rules.
 
-- **MSCS.** An uplink frame of the client whose UP is in its bitmap adds its stream to the set of the mirrored UP (the UP, at most the limit): the fields the TCLAS mask names, source and destination swapped. The entry lasts for the stream timeout from the last such frame the CPU saw. A downlink frame of a stream in a set gets that set's DSCP. The uplink UP is read where the frame enters, on the BSS's netdev, from the PCP of the 802.1Q tag the NSS fills in with the received frame's UP.
+- **MSCS.** An uplink frame of the client whose UP is in its bitmap adds its stream to the set of the mirrored UP (the UP, at most the limit): the fields the TCLAS mask names, source and destination swapped. The entry lasts for the stream timeout from the last such frame the CPU saw, or until the next request of any client, which replaces the sets with the table: a stream still on the CPU is learned again from its next uplink frame. A downlink frame of a stream in a set gets that set's DSCP. The uplink UP is read where the frame enters, on the BSS's netdev, from the PCP of the 802.1Q tag the NSS fills in with the received frame's UP.
 - **SCS.** A downlink frame matching a classifier gets its UP's DSCP. The uplink frames of the same stream are marked too, so the connection opts in whichever side ECM sees first. SCS comes after MSCS, so it decides for a frame both classify.
 
 Downlink frames are read as they come in from the uplink, on the VLAN's netdev (`vlan<id>`): traffic between two clients of the access point is not classified. The chains run before [u6e-capture](../u6e-capture/README.md)'s, whose mark keeps a captured client's flows on the CPU, where these rules still rewrite each frame.
@@ -72,7 +72,7 @@ What hostapd sends is checked before anything runs:
 | Request line | 4096 bytes |
 | SCS classifiers per client | 32 (hostapd keeps 8 streams of up to 4) |
 | Clients | 512 |
-| Streams per MSCS set | 4096 |
+| Streams per MSCS set (one of a client's per DSCP and IP version) | 512; one past it keeps the priority it had |
 
 ## Failure behaviour
 

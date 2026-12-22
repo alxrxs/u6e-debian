@@ -35,8 +35,11 @@ use crate::spec::{
 pub const TABLE: &str = "netdev u6e-qos";
 /// Before u6e-capture's chains (priority 0) and u6e-shaper's.
 const PRIORITY: i32 = -10;
-/// Streams one station's MSCS set of one DSCP and family holds.
-const SET_SIZE: u32 = 4096;
+/// Streams one station's MSCS set of one DSCP and family holds. A station
+/// opens streams at will and has up to 16 sets (a DSCP for each UP, both
+/// families): at some 150 bytes an entry it fills no more than about 1 MB of
+/// the kernel's memory. A stream past it keeps the priority it had.
+const SET_SIZE: u32 = 512;
 
 /// The DSCP the radio's DSCP-to-TID table (ath11k patch 0187, RFC 8325)
 /// maps to each UP: CS0, CS1, 17, AF21, CS4, CS5, EF, CS6. No standard code
@@ -248,7 +251,7 @@ mod tests {
         // UPs 4 and 5 are mirrored as they are, 6 and 7 at the limit, 6.
         assert!(b.contains(
             "\tset mscs_020000000061_ip_46 {\n\t\ttypeof ip saddr . ip daddr . ip protocol . th sport . th dport\n\
-             \t\tflags dynamic, timeout\n\t\ttimeout 61440ms\n\t\tsize 4096\n\t}\n"
+             \t\tflags dynamic, timeout\n\t\ttimeout 61440ms\n\t\tsize 512\n\t}\n"
         ), "{b}");
         assert!(b.contains(
             "\t\tether saddr 02:00:00:00:00:61 vlan type ip vlan pcp { 6, 7 } update @mscs_020000000061_ip_46 \
