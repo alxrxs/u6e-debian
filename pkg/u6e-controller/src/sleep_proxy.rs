@@ -15,11 +15,12 @@
 //! goes on the proxy's and the owner's timelines once: at most [`PAIRS`]
 //! pairs, the least recently reported dropped.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
 use u6e_proto::msg::{Binding, Guard, MdnsAddr, Violation};
 
+use crate::room::make_room;
 use crate::services::Site;
 
 /// The service type a sleep proxy advertises.
@@ -77,7 +78,7 @@ pub struct Turn {
 /// Which clients answer for which address, as their last report had it.
 #[derive(Debug, Default)]
 pub struct Pairs {
-    answering: HashMap<([u8; 6], Ipv4Addr), ([u8; 6], u64)>,
+    answering: BTreeMap<([u8; 6], Ipv4Addr), ([u8; 6], u64)>,
 }
 
 impl Pairs {
@@ -100,13 +101,8 @@ impl Pairs {
                 answering: false,
             });
         };
+        make_room(&mut self.answering, &key, PAIRS, |(_, at)| *at);
         let was = self.answering.insert(key, (owner, at_ms));
-        if self.answering.len() > PAIRS {
-            let oldest = self.answering.iter().min_by_key(|(_, (_, at))| *at);
-            if let Some(k) = oldest.map(|(k, _)| *k) {
-                self.answering.remove(&k);
-            }
-        }
         (was.map(|(o, _)| o) != Some(owner)).then_some(Turn {
             proxy,
             owner,
@@ -323,5 +319,9 @@ mod tests {
         }
         // The least recently reported went first.
         assert!(!p.answering.contains_key(&(PROXY, ip())));
+        // A report of an AP whose clock runs behind the others' is kept: told
+        // once, not at each.
+        assert_eq!(p.report(PROXY, ip(), Some(OWNER), 7), Some(turn(true)));
+        assert_eq!(p.report(PROXY, ip(), Some(OWNER), 8), None);
     }
 }

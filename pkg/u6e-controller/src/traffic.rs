@@ -21,13 +21,14 @@
 //! shown), 24 hourly volumes a day, a day's
 //! [`DESTS_KEPT`] largest destinations (the smallest dropped for a new one,
 //! its bytes left to "other"), and [`CONNS`] connections' last counters
-//! (forgotten after [`CONN_IDLE_MS`] unlisted, the oldest first beyond).
+//! (forgotten after [`CONN_IDLE_MS`] unlisted, or at the end of a summary
+//! that brings more, those listed longest ago first).
 //! Kept in one file (`traffic_path`, 0600: it says where people go online),
 //! written whole beside the old and renamed over it (`u6e_proto::file`)
 //! every [`SAVE_EVERY`] when it changed and when the controller stops; a
 //! file that does not decode is set aside as `<name>.corrupt-<ms>`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::net::IpAddr;
@@ -41,6 +42,7 @@ use u6e_proto::msg::{Flows, Snapshot};
 use u6e_proto::{file, mac};
 
 use crate::names::Name;
+use crate::room::make_room;
 use crate::state::Shared;
 use crate::store;
 use crate::time::{DAY_MS, HOUR_MS, now_ms, unix_ms};
@@ -127,7 +129,7 @@ pub struct Client {
 }
 
 /// One connection of one client on one AP.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ConnKey {
     ap: String,
     mac: [u8; 6],
@@ -146,10 +148,10 @@ struct Seen {
 
 #[derive(Default)]
 pub struct Traffic {
-    clients: HashMap<[u8; 6], Client>,
-    conns: HashMap<ConnKey, Seen>,
+    clients: BTreeMap<[u8; 6], Client>,
+    conns: BTreeMap<ConnKey, Seen>,
     /// When each AP's previous summary came.
-    flows_at: HashMap<String, u64>,
+    flows_at: BTreeMap<String, u64>,
     pub dirty: bool,
 }
 
@@ -160,15 +162,10 @@ struct Saved {
 }
 
 impl Traffic {
-    /// The client `mac`'s day at `now_ms`, made (and the oldest client
-    /// dropped beyond [`CLIENTS`], the days past [`DAYS`]) if it is new.
+    /// The client `mac`'s day at `now_ms`, made (and the days past [`DAYS`]
+    /// dropped) if it is new.
     fn day(&mut self, mac: [u8; 6], now_ms: u64) -> &mut Day {
-        if !self.clients.contains_key(&mac) && self.clients.len() >= CLIENTS {
-            let oldest = self.clients.iter().min_by_key(|(_, c)| c.last_ms);
-            if let Some(m) = oldest.map(|(m, _)| *m) {
-                self.clients.remove(&m);
-            }
-        }
+        make_room(&mut self.clients, &mac, CLIENTS, |c| c.last_ms);
         self.dirty = true;
         let c = self.clients.entry(mac).or_default();
         c.last_ms = c.last_ms.max(now_ms);
@@ -289,11 +286,19 @@ impl Traffic {
     fn prune_conns(&mut self, now_ms: u64) {
         self.conns
             .retain(|_, s| now_ms.saturating_sub(s.at_ms) <= CONN_IDLE_MS);
-        if self.conns.len() > CONNS {
+        let excess = self.conns.len().saturating_sub(CONNS);
+        if excess > 0 {
             let mut ages: Vec<u64> = self.conns.values().map(|s| s.at_ms).collect();
             ages.sort_unstable();
-            let cut = ages[self.conns.len() - CONNS];
-            self.conns.retain(|_, s| s.at_ms >= cut);
+            // Those older than the cut go, and as many of its time as are
+            // still to go.
+            let cut = ages[excess];
+            let mut ties = excess - ages.partition_point(|t| *t < cut);
+            self.conns.retain(|_, s| {
+                let tied = s.at_ms == cut && ties > 0;
+                ties -= usize::from(tied);
+                s.at_ms >= cut && !tied
+            });
         }
     }
 
@@ -770,11 +775,16 @@ mod tests {
             .map(|p| flow(1, p, 1, 1, 0))
             .collect();
         t.flows("ap1", &summary(flows), T0, named);
-        assert_eq!(t.conns.len(), CONNS + 10);
+        assert_eq!(t.conns.len(), CONNS);
+        // Those of the newest summary stay.
+        let next = summary(vec![flow(2, 1, 1, 1, 0)]);
+        t.flows("ap1", &next, T0 + 1000, named);
+        assert_eq!(t.conns.len(), CONNS);
+        assert!(t.conns.keys().any(|k| k.dst == far(2)));
         t.flows(
             "ap1",
             &summary(vec![flow(1, 1, 1, 1, 0)]),
-            T0 + CONN_IDLE_MS + 1,
+            T0 + 1000 + CONN_IDLE_MS + 1,
             named,
         );
         assert_eq!(t.conns.len(), 1);

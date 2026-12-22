@@ -10,7 +10,7 @@
 //! Bounded: a client's entries are kept for [`KEEP`], at most [`PER_CLIENT`]
 //! of them, and [`TOTAL`] over every client, the oldest going first.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -208,7 +208,7 @@ pub enum ServiceChange {
 /// Every client's entries, each client's sorted by time.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Timeline {
-    clients: HashMap<[u8; 6], VecDeque<Entry>>,
+    clients: BTreeMap<[u8; 6], VecDeque<Entry>>,
     total: usize,
 }
 
@@ -297,7 +297,7 @@ impl Timeline {
         self.clients.contains_key(mac)
     }
 
-    /// Every client with entries, and its entries.
+    /// Every client with entries, by MAC, and its entries.
     pub fn clients(&self) -> impl Iterator<Item = (&[u8; 6], &VecDeque<Entry>)> {
         self.clients.iter()
     }
@@ -334,7 +334,7 @@ impl Timeline {
             .collect();
         let (_, &mut cutoff, _) = times.select_nth_unstable(excess - 1);
         // Entries older than the cutoff go, then as many of its time as are
-        // still to go.
+        // still to go, client by client.
         let mut left = excess;
         for list in self.clients.values_mut() {
             let old = list.partition_point(|e| e.at_ms < cutoff);

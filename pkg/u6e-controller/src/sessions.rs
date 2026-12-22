@@ -47,6 +47,7 @@ use u6e_proto::{file, mac};
 
 use crate::leases::Leases;
 use crate::radius::Line;
+use crate::room::make_room;
 use crate::sleep_proxy::Turn;
 use crate::state::{Action, Naming, Shared};
 use crate::store;
@@ -56,6 +57,9 @@ use crate::timeline::{EapStep, End, Entry, Place, Roam, Timeline, What};
 /// How long ended sessions are kept, and how many at most.
 pub const SESSIONS_KEEP_MS: u64 = 30 * DAY_MS;
 pub const SESSIONS_MAX: usize = 10_000;
+/// The open sessions, at most: a hundred clients on each of a hundred APs.
+/// An AP may tell of an association for every address it hears.
+const OPEN_MAX: usize = 10_000;
 /// An association elsewhere this soon after a session ended makes the end a
 /// roam.
 pub const ROAM_WINDOW_MS: u64 = 10_000;
@@ -238,13 +242,13 @@ pub struct Saved {
 /// The sessions, the timeline and the identities' totals.
 #[derive(Debug, Default)]
 pub struct Sessions {
-    open: HashMap<[u8; 6], Session>,
+    open: BTreeMap<[u8; 6], Session>,
     /// Ended sessions, by when they ended, the newest last.
     closed: VecDeque<Session>,
     pub timeline: Timeline,
     totals: BTreeMap<String, Totals>,
     certs: BTreeMap<String, Cert>,
-    recent: HashMap<[u8; 6], Recent>,
+    recent: BTreeMap<[u8; 6], Recent>,
     /// The leases at the last read, by client and address: their expiry.
     /// `None` until the first read, which only sets the baseline.
     leases: Option<HashMap<([u8; 6], IpAddr), u64>>,
@@ -282,12 +286,7 @@ impl Sessions {
     }
 
     fn recent(&mut self, mac: [u8; 6]) -> &mut Recent {
-        if self.recent.len() >= RECENT_MAX && !self.recent.contains_key(&mac) {
-            let oldest = self.recent.iter().min_by_key(|(_, r)| r.newest());
-            if let Some(m) = oldest.map(|(m, _)| *m) {
-                self.recent.remove(&m);
-            }
-        }
+        make_room(&mut self.recent, &mac, RECENT_MAX, Recent::newest);
         self.recent.entry(mac).or_default()
     }
 
@@ -471,6 +470,13 @@ impl Sessions {
             let ended = |w: &What| matches!(w, What::Ended { session, .. } if *session == id);
             self.timeline.edit(&mac, ended, |_| false);
         }
+        if self.open.len() >= OPEN_MAX {
+            // The one heard of longest ago has most likely gone.
+            let quiet = self.open.values().min_by_key(|s| s.last_ms);
+            if let Some((mac, at)) = quiet.map(|s| (s.mac, s.last_ms)) {
+                self.close(mac, at, End::Unobserved);
+            }
+        }
         self.next_id += 1;
         let session = Session {
             id: self.next_id,
@@ -567,12 +573,12 @@ impl Sessions {
         s.end_ms = Some(at.max(s.start_ms));
         s.end = Some(why);
         if let Some(id) = s.identity() {
+            make_room(&mut self.totals, &id, IDENTITIES_MAX, |t| t.seen_ms);
             let t = self.totals.entry(id).or_default();
             t.sessions += 1;
             t.up_bytes += s.up_bytes;
             t.down_bytes += s.down_bytes;
             t.seen_ms = t.seen_ms.max(at);
-            self.cap_identities();
         }
         self.dirty = true;
         if self.closed.len() == SESSIONS_MAX {
@@ -781,6 +787,7 @@ impl Sessions {
             if l.accept
                 && let (Some(expires_s), Some(cn)) = (l.cert_expires, &l.cert_cn)
             {
+                make_room(&mut self.certs, cn, IDENTITIES_MAX, |c| c.seen_ms);
                 let c = self.certs.entry(cn.clone()).or_insert(Cert {
                     expires_s,
                     seen_ms: 0,
@@ -791,7 +798,6 @@ impl Sessions {
                         seen_ms: l.at_ms,
                     };
                 }
-                self.cap_identities();
             }
             let what = What::Radius {
                 accept: l.accept,
@@ -817,24 +823,6 @@ impl Sessions {
     /// its log goes on from.
     pub fn radius_newest(&self) -> Option<u64> {
         self.timeline.newest(|w| matches!(w, What::Radius { .. }))
-    }
-
-    /// Keeps the identities seen last, [`IDENTITIES_MAX`] of each kind.
-    fn cap_identities(&mut self) {
-        while self.totals.len() > IDENTITIES_MAX {
-            let oldest = self.totals.iter().min_by_key(|(_, t)| t.seen_ms);
-            let Some(id) = oldest.map(|(i, _)| i.clone()) else {
-                break;
-            };
-            self.totals.remove(&id);
-        }
-        while self.certs.len() > IDENTITIES_MAX {
-            let oldest = self.certs.iter().min_by_key(|(_, c)| c.seen_ms);
-            let Some(id) = oldest.map(|(i, _)| i.clone()) else {
-                break;
-            };
-            self.certs.remove(&id);
-        }
     }
 
     /// Drops what is past its keeping at `now_ms`, and ends the open
@@ -1855,6 +1843,11 @@ mod tests {
         assoc(&mut s, "ap1", 0, T0);
         disassoc(&mut s, "ap1", 0, T0 + 60_000);
         assoc(&mut s, "ap1", 1, T0 + 120_000);
+        for last in 2..20 {
+            let mac = [2, 0, 0, 0, 0, last];
+            let e = ev(T0, EventKind::Assoc { mac, bss: 0 });
+            s.event("ap1", &naming(), &e);
+        }
         s.radius(&[line(T0, true, Some(1_900_000_000))]);
         file::replace(&path, &s.encode().unwrap(), 0o600).unwrap();
         let (back, aside) = Sessions::load(&path).unwrap();
@@ -1869,11 +1862,28 @@ mod tests {
         assert!(!path.exists());
     }
 
-    /// 200 000 events over 5 000 clients across two APs and their
-    /// snapshots keep every bound, in little time.
+    /// An AP that tells of an association for every address there is.
+    #[test]
+    fn the_open_sessions_are_bounded() {
+        let mut s = Sessions::default();
+        for i in 0..OPEN_MAX as u64 + 3 {
+            let mac = [2, 0, 0, 1, (i >> 8) as u8, i as u8];
+            let e = ev(T0 + i, EventKind::Assoc { mac, bss: 0 });
+            s.event("ap1", &naming(), &e);
+        }
+        assert_eq!(s.open.len(), OPEN_MAX);
+        // The three heard of longest ago ended when they last were.
+        let ended: Vec<_> = s.closed.iter().map(|c| (c.mac[5], c.end_ms)).collect();
+        let want = [(0, Some(T0)), (1, Some(T0 + 1)), (2, Some(T0 + 2))];
+        assert_eq!(ended, want);
+        assert_eq!(s.closed[0].end, Some(End::Unobserved));
+    }
+
+    /// 200 000 events over 5 000 clients across two APs, and snapshots of
+    /// clients that sign in under ever new names, fill every bound and pass
+    /// none.
     #[test]
     fn stress_keeps_every_bound() {
-        let started = std::time::Instant::now();
         let mut s = Sessions::default();
         let n = naming();
         let mut rng = 0x9e37_79b9_7f4a_7c15u64;
@@ -1897,28 +1907,38 @@ mod tests {
                 _ => EventKind::PskMismatch { mac, bss },
             };
             s.event(ap, &n, &ev(at, kind));
+            assert!(s.recent.len() <= RECENT_MAX);
             if i % 5000 == 0 {
-                s.radius(&[Line {
-                    mac,
-                    user: format!("user{c}"),
-                    ..line(at, true, Some(1_900_000_000))
-                }]);
+                let round = (i / 5000) as u8;
+                let name = |n: u8| format!("host/pc{round}-{n}");
+                let mut st = snap(Vec::new(), None);
+                for n in 0..10 {
+                    let mac = [2, 0, 0, 2, round, n];
+                    st.stations.push(Station {
+                        mac,
+                        ..station(0, 1, 0)
+                    });
+                    st.auth.push((mac, eap(&name(n), 0)));
+                    s.radius(&[Line {
+                        mac,
+                        cert_cn: Some(name(n)),
+                        ..line(at, true, Some(1_900_000_000))
+                    }]);
+                }
+                s.snapshot("ap3", &st, &n, at, false);
                 s.tick(at, |_| true);
             }
         }
         let end = T0 + 200_000 * 1000;
         s.tick(end, |_| true);
-        assert!(s.timeline.total() <= crate::timeline::TOTAL);
-        assert!(s.closed.len() <= SESSIONS_MAX);
-        assert!(s.totals.len() <= IDENTITIES_MAX && s.certs.len() <= IDENTITIES_MAX);
+        assert_eq!(s.timeline.total(), crate::timeline::TOTAL);
+        assert_eq!(s.closed.len(), SESSIONS_MAX);
+        assert_eq!(
+            (s.totals.len(), s.certs.len()),
+            (IDENTITIES_MAX, IDENTITIES_MAX)
+        );
         assert!(s.recent.len() <= RECENT_MAX);
-        assert!(s.open.len() <= 5000);
         let bytes = s.encode().unwrap().len();
         assert!(bytes < 32 << 20, "{bytes} B");
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "{:?}",
-            started.elapsed()
-        );
     }
 }

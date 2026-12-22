@@ -744,6 +744,7 @@ A controller fed by two simulated access points (`ap1`, `ap2`) that dial it over
 | `rf/` | The RF planner |
 | `presence.rs`, `macauth.rs`, `fetch.rs`, `mtls.rs` | Integrations and their HTTP/TLS clients |
 | `metrics.rs` | Prometheus |
+| `time.rs`, `room.rs`, `secret.rs`, `frames.rs` | What the others share: Unix time, bounded maps, secrets in RAM, the local socket's frames |
 | `ui/` | The embedded web UI |
 | `examples/replay/` | The simulated site |
 | `tests/` | Integration tests (controller, mutual TLS, RF planner) |

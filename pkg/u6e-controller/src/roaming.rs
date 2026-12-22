@@ -25,6 +25,7 @@ use serde_json::{Map, Value, json};
 use u6e_proto::mac;
 use u6e_proto::msg::{AuthKind, Band, Event, EventKind, Snapshot, StationAuth};
 
+use crate::room::make_room;
 use crate::sessions::{self, Roamed, Session, Sessions};
 use crate::state::{Action, Naming};
 use crate::time::{DAY_MS, HOUR_MS, unix_ms};
@@ -479,7 +480,7 @@ struct AdminSteer {
 #[derive(Debug)]
 pub struct Roaming {
     sticky_dbm: i8,
-    clients: HashMap<[u8; 6], Client>,
+    clients: BTreeMap<[u8; 6], Client>,
     /// When each AP's radio on a band last went down.
     downs: HashMap<(String, Band), u64>,
     roams: VecDeque<Roam>,
@@ -504,7 +505,7 @@ impl Roaming {
     pub fn new(sticky_dbm: i8) -> Self {
         Roaming {
             sticky_dbm,
-            clients: HashMap::new(),
+            clients: BTreeMap::new(),
             downs: HashMap::new(),
             roams: VecDeque::new(),
             steers: VecDeque::new(),
@@ -528,15 +529,9 @@ impl Roaming {
         self.steers.iter().find(|s| s.id == id)
     }
 
-    /// The entry of `mac`, made when there is none, the least recently
-    /// heard client dropped past [`CLIENTS_MAX`].
+    /// The entry of `mac`, made when there is none.
     fn client(&mut self, mac: [u8; 6]) -> &mut Client {
-        if !self.clients.contains_key(&mac) && self.clients.len() >= CLIENTS_MAX {
-            let oldest = self.clients.iter().min_by_key(|(m, c)| (c.newest(), **m));
-            if let Some(m) = oldest.map(|(m, _)| *m) {
-                self.clients.remove(&m);
-            }
-        }
+        make_room(&mut self.clients, &mac, CLIENTS_MAX, Client::newest);
         self.clients.entry(mac).or_default()
     }
 

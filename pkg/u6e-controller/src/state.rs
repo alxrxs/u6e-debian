@@ -64,6 +64,7 @@ use crate::presence::{self, Presence};
 use crate::radius::{self, Line};
 use crate::rf::history::{self, History};
 use crate::roaming::Roaming;
+use crate::room::make_room;
 use crate::services::{self, Services};
 use crate::sessions::Sessions;
 use crate::sleep_proxy;
@@ -102,6 +103,9 @@ pub const HOLD_TTL: Duration = Duration::from_secs(30 * 60);
 /// How long a client's addresses are remembered after its flows last showed
 /// them, so that a client quiet for a while keeps its name.
 const ADDRESSES_KEPT: Duration = Duration::from_secs(3600);
+/// The clients whose addresses are, at most: as many as four APs may list
+/// together. A client past them goes by its lease or its MAC.
+const ADDRESSES_MAX: usize = 4096;
 const CHANGES_CAP: usize = 256;
 /// Messages queued for a session; a session that far behind is stalled.
 const OUTBOX_CAP: usize = 64;
@@ -612,7 +616,7 @@ pub struct State {
     /// Operator requests by action and result, for the metrics.
     pub action_counts: BTreeMap<(&'static str, &'static str), u64>,
     names: Names,
-    addresses: HashMap<[u8; 6], Addresses>,
+    addresses: BTreeMap<[u8; 6], Addresses>,
     /// The DHCP servers' leases, as their exporters last gave them.
     pub leases: Leases,
     /// How the APs' client guards run.
@@ -687,7 +691,7 @@ impl State {
             actions: VecDeque::new(),
             action_counts: BTreeMap::new(),
             names: Names::default(),
-            addresses: HashMap::new(),
+            addresses: BTreeMap::new(),
             leases: Leases::default(),
             guards: GuardConfig::default(),
             spectrum: Limits::default(),
@@ -2054,6 +2058,7 @@ impl State {
             .filter(|(_, ips)| !ips.is_empty())
             .collect();
         for (mac, ips) in learnt {
+            make_room(&mut self.addresses, &mac, ADDRESSES_MAX, |a| a.at);
             self.addresses.insert(mac, Addresses { ips, at: now });
         }
         let kept = |a: &Addresses| now.duration_since(a.at).is_ok_and(|d| d < ADDRESSES_KEPT);
@@ -2235,14 +2240,20 @@ impl traffic::Look for State {
         self.names.get(ip).cloned()
     }
 
+    /// An address handed on is the client's whose flows showed it last, or
+    /// whose lease of it runs longest.
     fn client_at(&self, ip: &IpAddr) -> Option<([u8; 6], Option<String>)> {
-        let seen = self.addresses.iter().find(|(_, a)| a.ips.contains(ip));
+        let had = self.addresses.iter().filter(|(_, a)| a.ips.contains(ip));
+        let seen = had.max_by_key(|(_, a)| a.at).map(|(m, _)| *m);
         let leased = || {
-            let mut all = self.leases.all(SystemTime::now());
-            all.find(|(_, l)| l.addresses.iter().any(|(a, _)| a == ip))
-                .map(|(m, _)| m)
+            let all = self.leases.all(SystemTime::now());
+            let until = all.filter_map(|(m, l)| {
+                let lease = l.addresses.iter().find(|(a, _)| a == ip)?;
+                Some((lease.1, m))
+            });
+            until.max().map(|(_, m)| m)
         };
-        let mac = seen.map(|(m, _)| *m).or_else(leased)?;
+        let mac = seen.or_else(leased)?;
         Some((mac, self.identity(&mac).name().map(str::to_owned)))
     }
 }
@@ -2678,6 +2689,23 @@ mod tests {
         assert!(!tick.has_changed().unwrap());
         drop(ap);
         assert_eq!(*tick.borrow_and_update(), TICK_IDLE);
+    }
+
+    /// An address handed on within the hour is its newer holder's.
+    #[test]
+    fn an_address_is_the_client_seen_with_it_last() {
+        let mut s = state(&["ap1"]);
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let t0 = SystemTime::now();
+        for (last, secs) in [(3, 0), (9, 20), (1, 10)] {
+            let seen = Addresses {
+                ips: vec![ip],
+                at: t0 + Duration::from_secs(secs),
+            };
+            s.addresses.insert([2, 0, 0, 0, 0, last], seen);
+        }
+        let holder = traffic::Look::client_at(&s, &ip).unwrap().0;
+        assert_eq!(holder, [2, 0, 0, 0, 0, 9]);
     }
 
     fn result(id: u64) -> AgentMsg {

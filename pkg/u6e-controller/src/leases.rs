@@ -184,7 +184,7 @@ pub struct Exporter {
 #[derive(Debug, Default)]
 pub struct Leases {
     pub exporters: BTreeMap<String, Exporter>,
-    by_mac: HashMap<[u8; 6], Leased>,
+    by_mac: BTreeMap<[u8; 6], Leased>,
 }
 
 impl Leases {
@@ -195,7 +195,7 @@ impl Leases {
             .map(|e| (e.to_string(), Exporter::default()));
         Leases {
             exporters: exporters.collect(),
-            by_mac: HashMap::new(),
+            by_mac: BTreeMap::new(),
         }
     }
 
@@ -235,15 +235,15 @@ impl Leases {
 
 /// The leases by client: each address once, with its newest expiry; the
 /// host name and device of the lease that expires last.
-fn union<'a>(leases: impl Iterator<Item = &'a Lease>) -> HashMap<[u8; 6], Leased> {
-    let mut newest: HashMap<([u8; 6], IpAddr), &Lease> = HashMap::new();
+fn union<'a>(leases: impl Iterator<Item = &'a Lease>) -> BTreeMap<[u8; 6], Leased> {
+    let mut newest: BTreeMap<([u8; 6], IpAddr), &Lease> = BTreeMap::new();
     for l in leases {
         let e = newest.entry((l.mac, l.ip)).or_insert(l);
         if l.expires > e.expires {
             *e = l;
         }
     }
-    let mut by_mac: HashMap<[u8; 6], Vec<&Lease>> = HashMap::new();
+    let mut by_mac: BTreeMap<[u8; 6], Vec<&Lease>> = BTreeMap::new();
     for l in newest.into_values() {
         by_mac.entry(l.mac).or_default().push(l);
     }

@@ -58,6 +58,7 @@ pub mod radius;
 pub mod rf;
 pub mod roaming;
 pub mod rollout;
+mod room;
 pub mod script;
 pub mod secret;
 pub mod services;
