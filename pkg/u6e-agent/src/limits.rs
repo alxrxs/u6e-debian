@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use u6e_proto::frame::{read_frame, write_frame};
+use u6e_proto::log::Failures;
 use u6e_proto::msg::{
     AgentMsg, CommandResult, Limit, LimitState, LimitStatus, LimitTarget, Rate, Snapshot,
     check_limits,
@@ -81,7 +82,7 @@ pub struct Limits {
     sent: Option<Vec<LimitState>>,
     pending: Option<Pending>,
     count: Option<Count>,
-    failure: String,
+    failure: Failures,
 }
 
 impl Default for Limits {
@@ -228,7 +229,7 @@ impl Limits {
             sent: None,
             pending: None,
             count: None,
-            failure: String::new(),
+            failure: Failures::new("u6e-agent: rate limits"),
         }
     }
 
@@ -333,17 +334,6 @@ impl Limits {
         }
     }
 
-    fn note(&mut self, failure: Option<String>) {
-        match failure {
-            Some(e) if e != self.failure => {
-                eprintln!("u6e-agent: rate limits: {e}");
-                self.failure = e;
-            }
-            Some(_) => {}
-            None => self.failure.clear(),
-        }
-    }
-
     fn ask(&self, req: &Request) -> io::Result<(UnixStream, Reply)> {
         let mut sock = UnixStream::connect(&self.socket)?;
         sock.set_read_timeout(Some(WAIT))?;
@@ -379,7 +369,7 @@ impl Limits {
                         wrote: false,
                     });
                 }
-                self.note(None);
+                self.failure.note(None);
                 Ok(outcomes)
             }
             Ok((_, Reply::Refused(why))) => Err(format!("the shaper refused: {why}")),
@@ -387,7 +377,7 @@ impl Limits {
             Err(e) => Err(format!("no shaper: {e}")),
         };
         if let Err(e) = &outcomes {
-            self.note(Some(e.clone()));
+            self.failure.note(Some(e.clone()));
         }
         // A failure is not tried again every tick: the next change of the
         // AP or of the set is.
@@ -425,8 +415,16 @@ impl Limits {
     fn counted(&mut self, snap: &Snapshot) {
         let outcomes = match self.ask(&Request::Counters) {
             Ok((_, Reply::Counters(o))) => o,
-            Ok((_, other)) => return self.note(Some(format!("the shaper's counters: {other:?}"))),
-            Err(e) => return self.note(Some(format!("the shaper's counters: {e}"))),
+            Ok((_, other)) => {
+                return self
+                    .failure
+                    .note(Some(format!("the shaper's counters: {other:?}")));
+            }
+            Err(e) => {
+                return self
+                    .failure
+                    .note(Some(format!("the shaper's counters: {e}")));
+            }
         };
         let prev = self.count.take();
         let mut count = Count {
@@ -476,7 +474,7 @@ impl Limits {
             }
         }
         self.count = Some(count);
-        self.note(None);
+        self.failure.note(None);
     }
 
     /// The states, if this session has not had them as they are.
@@ -524,7 +522,9 @@ impl Limits {
                 .and_then(|()| read_frame::<_, Reply>(&mut p.conn));
             match done {
                 Ok(Reply::Done) => {}
-                other => self.note(Some(format!("the shaper's confirmation: {other:?}"))),
+                other => self
+                    .failure
+                    .note(Some(format!("the shaper's confirmation: {other:?}"))),
             }
         } else if p.since.elapsed() >= CONFIRM_WAIT {
             self.undone();

@@ -24,6 +24,7 @@ pub mod frame;
 mod golden;
 pub mod guard;
 pub mod local;
+pub mod log;
 pub mod mac;
 pub mod msg;
 pub mod netdev;

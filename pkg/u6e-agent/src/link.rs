@@ -47,6 +47,7 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
 use u6e_proto::frame::{decode_frame, frame_body, write_frame, zeroize};
 use u6e_proto::local::{poll, pollfd};
+use u6e_proto::log::Failures;
 use u6e_proto::msg::{
     AgentMsg, Command, CommandKind, CommandResult, ConfigApplied, CtlMsg, Event, Flows, Hello,
     SignedConfig, Snapshot,
@@ -216,17 +217,13 @@ fn run_with(
     };
     let mut ring = None;
     let mut backoff = *cfg.backoff.start();
-    // A failure that repeats is logged once, not at every attempt.
-    let (mut failed, mut relay_failed) = (String::new(), String::new());
+    let mut failed = Failures::new(format!("u6e-agent: link to {}", cfg.controller));
+    let mut relay_failed = Failures::new("u6e-agent: link events");
     loop {
         if ring.is_none() {
             match relay() {
                 Ok(r) => ring = Some(r),
-                Err(e) if e.to_string() != relay_failed => {
-                    relay_failed = e.to_string();
-                    eprintln!("u6e-agent: link events: {e}; snapshots only until they start");
-                }
-                Err(_) => {}
+                Err(e) => relay_failed.note(Some(format!("{e}; snapshots only until they start"))),
             }
         }
         // A session the controller said nothing in counts as a failed dial.
@@ -244,7 +241,6 @@ fn run_with(
                 if s.heard {
                     eprintln!("u6e-agent: link to {} down: {e}", cfg.controller);
                     backoff = *cfg.backoff.start();
-                    failed.clear();
                     None
                 } else {
                     Some(format!(
@@ -254,10 +250,7 @@ fn run_with(
             }
             Err(e) => Some(e.to_string()),
         };
-        if let Some(e) = failure.filter(|e| *e != failed) {
-            eprintln!("u6e-agent: link to {}: {e}", cfg.controller);
-            failed = e;
-        }
+        failed.note(failure);
         wait_away(backoff, &mut snapshot, &mut held);
         backoff = (backoff * 2).min(*cfg.backoff.end());
     }

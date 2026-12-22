@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use u6e_proto::frame::{read_frame, write_frame};
 use u6e_proto::guard::{Reply, Request};
+use u6e_proto::log::Failures;
 use u6e_proto::msg::{AgentMsg, Binding, Guard, GuardConfig, Services};
 
 /// The longest a request may take: the guards answer from memory.
@@ -28,6 +29,9 @@ const WAIT: Duration = Duration::from_secs(2);
 /// Where the place reached in the violations is kept: a directory of the
 /// agent's that outlives it, until the AP reboots (prep-rootfs.sh).
 pub const CURSOR: &str = "/run/u6e-agent-state/guards";
+
+/// What the log lines of the guards start with.
+const LOG: &str = "u6e-agent: client guards";
 
 pub struct Guards {
     socket: PathBuf,
@@ -45,22 +49,10 @@ pub struct Guards {
     services: Option<(u64, u64)>,
     config: Option<GuardConfig>,
     seed: Option<Vec<Binding>>,
-    failed: String,
+    failed: Failures,
     /// The last failure of a read of the mDNS table, logged apart: the
     /// other reads working must not make it log again every tick.
-    services_failed: String,
-}
-
-/// Logs `failure` once, until another or a success clears `slot`.
-fn log_once(slot: &mut String, failure: Option<String>) {
-    match failure {
-        Some(e) if e != *slot => {
-            eprintln!("u6e-agent: client guards: {e}");
-            *slot = e;
-        }
-        Some(_) => {}
-        None => slot.clear(),
-    }
+    services_failed: Failures,
 }
 
 /// The guards' start and the last violation read, as `cursor` keeps them.
@@ -83,8 +75,8 @@ impl Guards {
             services: None,
             config: None,
             seed: None,
-            failed: String::new(),
-            services_failed: String::new(),
+            failed: Failures::new(LOG),
+            services_failed: Failures::new(LOG),
         }
     }
 
@@ -97,7 +89,7 @@ impl Guards {
         let failure = written
             .err()
             .map(|e| format!("{}: {e}", self.cursor.display()));
-        self.note(failure);
+        self.failed.note(failure);
     }
 
     fn ask(&self, req: &Request) -> io::Result<Reply> {
@@ -108,11 +100,6 @@ impl Guards {
         read_frame(&mut sock)
     }
 
-    /// Logs a failure once, until another or a success.
-    fn note(&mut self, failure: Option<String>) {
-        log_once(&mut self.failed, failure);
-    }
-
     /// Hands the guards `req`, which they answer with `Done`.
     fn tell(&mut self, req: Request) {
         let failure = match self.ask(&req) {
@@ -121,7 +108,7 @@ impl Guards {
             Ok(other) => Some(format!("unexpected answer {other:?}")),
             Err(e) => Some(e.to_string()),
         };
-        self.note(failure);
+        self.failed.note(failure);
     }
 
     /// The mode the controller sent.
@@ -156,15 +143,16 @@ impl Guards {
                 dropped,
             }) => (started_ms, generation, bindings, dropped),
             Ok(other) => {
-                self.note(Some(format!("unexpected answer {other:?}")));
+                self.failed
+                    .note(Some(format!("unexpected answer {other:?}")));
                 return Ok(());
             }
             Err(e) => {
-                self.note(Some(e.to_string()));
+                self.failed.note(Some(e.to_string()));
                 return Ok(());
             }
         };
-        self.note(None);
+        self.failed.note(None);
         if self.started != Some(started) {
             // Restarted guards number their violations afresh, and hold
             // neither the seed nor the mode.
@@ -212,7 +200,7 @@ impl Guards {
             Ok(other) => Some(format!("mDNS table: unexpected answer {other:?}")),
             Err(e) => Some(format!("mDNS table: {e}")),
         };
-        log_once(&mut self.services_failed, failure);
+        self.services_failed.note(failure);
         Ok(())
     }
 }
@@ -522,17 +510,13 @@ pub mod tests {
         let mut g = guards(&fake, &dir);
         let mut out = Vec::new();
         g.read_into(&mut out).unwrap();
-        assert!(
-            g.services_failed.contains("mDNS table"),
-            "{:?}",
-            g.services_failed
-        );
+        assert!(g.services_failed.last().unwrap().contains("mDNS table"));
         // The other reads working leave it as it was, so it logs no more.
         g.read_into(&mut out).unwrap();
-        assert!(!g.services_failed.is_empty() && g.failed.is_empty());
+        assert!(g.services_failed.last().is_some() && g.failed.last().is_none());
         fake.state.lock().unwrap().refuse = false;
         g.read_into(&mut out).unwrap();
-        assert!(g.services_failed.is_empty());
+        assert_eq!(g.services_failed.last(), None);
     }
 
     #[test]
@@ -543,6 +527,6 @@ pub mod tests {
         g.read_into(&mut out).unwrap();
         g.configure(GuardConfig::default());
         assert!(out.is_empty());
-        assert!(!g.failed.is_empty());
+        assert!(g.failed.last().is_some());
     }
 }
