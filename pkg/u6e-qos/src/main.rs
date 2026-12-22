@@ -101,8 +101,8 @@ impl Host for System {
     }
 }
 
-/// Applies `req`: the table first, then the state, then the deceleration of
-/// the stations it changed. A deceleration that fails is only reported: the
+/// Applies `req`: the table and the state, then the deceleration of the
+/// stations it changed. A deceleration that fails is only reported: the
 /// classification is applied, and ECM's connections of the station follow it
 /// once they end.
 fn handle<H: Host>(h: &mut H, dir: &Path, req: Request) -> Result<(), String> {
@@ -136,8 +136,13 @@ fn handle<H: Host>(h: &mut H, dir: &Path, req: Request) -> Result<(), String> {
             gone
         }
     };
+    // Written before the table changes and put in place after: a state that
+    // cannot be written leaves both as they were.
+    let lines: String = stas.iter().map(|s| format!("{s}\n")).collect();
+    let failed = |e| format!("{}: {e}", path.display());
+    file::write_new(&path, lines.as_bytes(), 0o600).map_err(failed)?;
     h.nft(&nft::replace(render::TABLE, &render::body(&stas)))?;
-    store(&path, &stas).map_err(|e| format!("{}: {e}", path.display()))?;
+    fs::rename(file::temp_of(&path), &path).map_err(failed)?;
     for m in changed {
         if let Err(e) = h.decelerate(m) {
             eprintln!("u6e-qos: {e}");
@@ -159,12 +164,6 @@ fn load(path: &Path) -> io::Result<Vec<Sta>> {
             _ => Err(io::Error::other(format!("a bad line {l:?}"))),
         })
         .collect()
-}
-
-/// Writes the state whole, replacing the old one only once it is written.
-fn store(path: &Path, stas: &[Sta]) -> io::Result<()> {
-    let lines: String = stas.iter().map(|s| format!("{s}\n")).collect();
-    file::replace(path, lines.as_bytes(), 0o600)
 }
 
 #[cfg(test)]
@@ -319,5 +318,15 @@ mod tests {
         assert_eq!(req(&mut h, &d, B), Err("Error: refused".into()));
         assert_eq!(state(&d), format!("{A}\n"));
         assert_eq!(h.decelerated, [MA]);
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_written_leaves_everything_as_it_was() {
+        let (mut h, d) = (Fake::default(), TestDir::new());
+        req(&mut h, &d, A).unwrap();
+        // What a full /run would do to the new state.
+        fs::create_dir(file::temp_of(&d.path().join("state"))).unwrap();
+        assert!(req(&mut h, &d, B).is_err());
+        assert_eq!((h.scripts.len(), state(&d)), (1, format!("{A}\n")));
     }
 }
