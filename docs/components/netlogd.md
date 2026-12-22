@@ -20,4 +20,4 @@ It sends the whole journal to `LOG_SERVER` over UDP in RFC 5424 format, starting
 | Package version | `1.4.4-1+u6e1` |
 | Build options | `nocheck nodoc` |
 
-To build a new version, change `VER` and `DEB` (and the checksums) in the script; `deploy.sh` rebuilds when the version changes.
+To build a new version, change `VER` and `DEB` (and the checksums), or `REV` for a change to the patch, in the script; `deploy.sh` rebuilds when the version changes.

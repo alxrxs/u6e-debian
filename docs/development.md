@@ -59,7 +59,7 @@ The kernel configuration is `config-u6e.sh`: arm64 `defconfig` plus the IPQ5018 
 
 ## Changing the Debian packages
 
-hostapd, `iproute2` and `systemd-netlogd` are Debian source packages, fetched by `pkg/fetch-debian.sh` from snapshot.debian.org at a pinned time and checked against their SHA-256 (the snapshot keeps every file the archive had). Each `build.sh` adds our patches and builds in a clean `mmdebstrap` chroot.
+hostapd, `iproute2` and `systemd-netlogd` are Debian source packages, fetched by `pkg/fetch-debian.sh` from snapshot.debian.org at a pinned time and checked against their SHA-256 (the snapshot keeps every file the archive had). Each `build.sh` adds our patches and builds in a clean `mmdebstrap` chroot; those of `iproute2` and `systemd-netlogd`, one patch each, do it through `pkg/build-debian.sh`.
 
 To add a hostapd patch:
 

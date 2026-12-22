@@ -47,7 +47,10 @@ step() {
 	echo "$inputs" > "$stamp"
 	echo "$name: built"
 }
-pkg_version() { sed -n "s/.*\b$2=\([^ ]*\).*/\1/p" "pkg/$1/build.sh" | head -1; }
+# pkg_version <dir>: the version pkg/<dir>/build.sh gives build-debian.sh.
+pkg_version() {
+	sed -n 's/^export NAME=[^ ]* VER=\([^ ]*\) DEB=\([^ ]*\) REV=\([^ ]*\)$/\1-\2\3/p' "pkg/$1/build.sh"
+}
 # arm64 <result> <command> <input>...: run a build that needs arm64 userland
 # and leaves <result>. When NATIVE_BUILD ("<ssh login> <OrbStack machine>", an
 # Apple silicon Mac) answers, it runs in that machine (OrbStack started and the
@@ -94,15 +97,15 @@ step kernel "$kernel" as_owner sh -c './config-u6e.sh &&
 step nss "$kernel/$(head_of backports-7.2)/$(head_of . HEAD:nss)" as_owner nss/build.sh
 
 hostapd=$(sed -n 's/.* VER=2:\([^ ]*\).*/\1/p' pkg/hostapd/build.sh)
-iproute2=$(pkg_version iproute2-nss VER)-$(pkg_version iproute2-nss DEB)+nss1
-netlogd=$(pkg_version netlogd VER)-$(pkg_version netlogd DEB)+u6e1
-[ -n "$hostapd" ] && [ "$iproute2" != -+nss1 ] && [ "$netlogd" != -+u6e1 ] || fail "no package versions in pkg/*/build.sh"
+iproute2=$(pkg_version iproute2-nss)
+netlogd=$(pkg_version netlogd)
+[ -n "$hostapd" ] && [ -n "$iproute2" ] && [ -n "$netlogd" ] || fail "no package versions in pkg/*/build.sh"
 ap_deb=pkg/hostapd/out/hostapd_${hostapd}_arm64.deb
 [ -f "$ap_deb" ] || step hostapd "$hostapd" arm64 "$ap_deb" 'rm -rf pkg/hostapd/work && pkg/hostapd/build.sh' pkg/hostapd pkg/fetch-debian.sh
 tc_deb=pkg/iproute2-nss/out/iproute2_${iproute2}_arm64.deb
-[ -f "$tc_deb" ] || step iproute2 "$iproute2" arm64 "$tc_deb" 'rm -rf pkg/iproute2-nss/work && pkg/iproute2-nss/build.sh' pkg/iproute2-nss pkg/fetch-debian.sh
+[ -f "$tc_deb" ] || step iproute2 "$iproute2" arm64 "$tc_deb" 'rm -rf pkg/iproute2-nss/work && pkg/iproute2-nss/build.sh' pkg/iproute2-nss pkg/build-debian.sh pkg/fetch-debian.sh
 nl_deb=pkg/netlogd/out/systemd-netlogd_${netlogd}_arm64.deb
-[ -f "$nl_deb" ] || step netlogd "$netlogd" arm64 "$nl_deb" 'rm -rf pkg/netlogd/work && pkg/netlogd/build.sh' pkg/netlogd pkg/fetch-debian.sh
+[ -f "$nl_deb" ] || step netlogd "$netlogd" arm64 "$nl_deb" 'rm -rf pkg/netlogd/work && pkg/netlogd/build.sh' pkg/netlogd pkg/build-debian.sh pkg/fetch-debian.sh
 # The rootfs gets exactly the builds pkg/*/build.sh pin: out/ keeps older and
 # newer ones (another checkout's), so only these three are sent and named.
 step rootfs "$hostapd/$iproute2/$netlogd/$(head_of . HEAD:mkrootfs.sh)" arm64 rootfs \

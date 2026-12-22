@@ -9,7 +9,7 @@
 # binaries' tests and examples go into no image, so a commit touching only
 # those reboots no access point. A new input of the image goes into this list.
 IMAGE_PATHS=(deploy.sh ap-image.sh prep-rootfs.sh mkrootfs.sh config-u6e.sh u6e-caldata
-	boot/wifi-up.sh boot/lib.sh kernel backports nss fw shim pkg/hostapd pkg/iproute2-nss pkg/netlogd
+	boot/wifi-up.sh boot/lib.sh kernel backports nss fw shim pkg/hostapd pkg/iproute2-nss pkg/netlogd pkg/build-debian.sh
 	Cargo.toml .cargo rust-toolchain.toml toolchain.env
 	pkg/u6e-agent/Cargo.toml pkg/u6e-agent/src pkg/u6e-spectral/Cargo.toml pkg/u6e-spectral/src
 	pkg/u6e-guard/Cargo.toml pkg/u6e-guard/src pkg/u6e-shaper/Cargo.toml pkg/u6e-shaper/src

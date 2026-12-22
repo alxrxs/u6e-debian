@@ -18,4 +18,4 @@ OpenWrt's `400-add-nss-qdisc.patch` (`pkg/iproute2-nss/nss-qdisc.patch`) teaches
 | Package version | `6.15.0-1+nss1` |
 | Build options | `nocheck nodoc` |
 
-To build a new version, change `VER` and `DEB` (and the checksums) in the script; `deploy.sh` rebuilds when the version changes.
+To build a new version, change `VER` and `DEB` (and the checksums), or `REV` for a change to the patch, in the script; `deploy.sh` rebuilds when the version changes.
