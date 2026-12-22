@@ -1,7 +1,7 @@
 //! The AP's state as a `Snapshot`: nl80211 for the interfaces, stations and
 //! survey, hostapd for whether a radio is up, sysfs and procfs for the rest.
-//! A source that is missing or odd reads as zeros and empty lists; collecting
-//! never fails. Station rates go through `rates`, which keeps a client's
+//! A source that is missing reads as zeros and empty lists, and a dump that
+//! fails leaves what the last one said; collecting never fails. Station rates go through `rates`, which keeps a client's
 //! HT/VHT/HE rate over the legacy samples between its data frames. A radio
 //! seen once stays in every snapshot, down while its BSSs are gone, so a
 //! hostapd that exits reads as radios down rather than as no radios. The
@@ -15,7 +15,7 @@
 //! (`stainfo`), asked once per association, again each tick until hostapd
 //! has authorized it, and again when its BSS changes width.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -161,8 +161,8 @@ impl<T> Source<T> {
 /// How long the interface list stands without a notification; the transmit
 /// power, which nothing announces, is at most this old.
 const IFACES_FOR: Duration = Duration::from_secs(60);
-/// How long a radio's channels and regulatory rules are taken as read: they
-/// change with the regulatory domain alone.
+/// How long a radio's channels and regulatory rules are taken as read: a
+/// change of either is announced, so this only bounds a missed one.
 const REGS_FOR: Duration = Duration::from_secs(600);
 
 /// The interfaces as of their last dump. A dump costs a firmware round trip
@@ -195,6 +195,50 @@ impl Ifaces {
     }
 }
 
+/// What each interface's dump last said, by its index. It stands in for a dump
+/// that fails: a list of stations read as empty would say that every client
+/// left, and a survey as zeros that its counters went back.
+#[derive(Default)]
+struct Dumps<T>(HashMap<u32, T>);
+
+impl<T: Clone + Default> Dumps<T> {
+    fn take(&mut self, ifindex: u32, dump: io::Result<T>, failed: &mut Option<io::Error>) -> T {
+        match dump {
+            Ok(v) => drop(self.0.insert(ifindex, v)),
+            Err(e) => *failed = Some(e),
+        }
+        self.0.get(&ifindex).cloned().unwrap_or_default()
+    }
+}
+
+/// A radio's channels and the regulatory rules it is under.
+type Reg = (regdomain::BandCaps, Vec<regdomain::RegRule>);
+
+/// Each radio's, by wiphy, and when they were read.
+#[derive(Default)]
+struct Regs(HashMap<u32, (Instant, Reg)>);
+
+impl Regs {
+    /// Those of `wiphy`, by `read` if they are not known or [`REGS_FOR`] old;
+    /// a read that fails leaves the last, to be tried again.
+    fn get(
+        &mut self,
+        wiphy: u32,
+        now: Instant,
+        read: impl FnOnce() -> io::Result<Reg>,
+        failed: &mut Option<io::Error>,
+    ) -> Option<&Reg> {
+        let known = self.0.get(&wiphy);
+        if known.is_none_or(|(at, _)| now.duration_since(*at) >= REGS_FOR) {
+            match read() {
+                Ok(r) => drop(self.0.insert(wiphy, (now, r))),
+                Err(e) => *failed = Some(e),
+            }
+        }
+        self.0.get(&wiphy).map(|(_, r)| r)
+    }
+}
+
 /// Collects the state; whatever cannot be read yet reads as empty, so the
 /// agent's other duties never depend on the collectors.
 pub struct Collector {
@@ -215,8 +259,9 @@ pub struct Collector {
     seen: BTreeMap<String, Radio>,
     rates: RateHold,
     config: ConfigHash,
-    /// Each radio's channels and regulatory rules, by wiphy, and when read.
-    regs: HashMap<u32, (Instant, regdomain::BandCaps, Vec<regdomain::RegRule>)>,
+    stations: Dumps<Vec<Station>>,
+    surveys: Dumps<Vec<Survey>>,
+    regs: Regs,
     /// How each station authenticated, by MAC, and where among the
     /// stations to ask about the next tick starts.
     auth: HashMap<[u8; 6], Known>,
@@ -267,7 +312,9 @@ impl Collector {
             seen: BTreeMap::new(),
             rates: RateHold::default(),
             config: ConfigHash::default(),
-            regs: HashMap::new(),
+            stations: Dumps::default(),
+            surveys: Dumps::default(),
+            regs: Regs::default(),
             auth: HashMap::new(),
             ask_from: 0,
         }
@@ -293,23 +340,31 @@ impl Collector {
         // brings the next.
         let watch = self.watch.get(|| nl.watch());
         let reconfigured = watch.is_some_and(|w| w.reconfigured());
+        if reconfigured {
+            self.regs = Regs::default();
+        }
         let now = Instant::now();
         if !self.ifaces.stale(order, reconfigured, now) {
             return;
         }
         match nl.interfaces() {
             Ok(list) => {
+                let there = |i: &u32| list.iter().any(|l| l.ifindex == *i);
+                self.stations.0.retain(|i, _| there(i));
+                self.surveys.0.retain(|i, _| there(i));
                 self.ifaces.store(list, order.to_vec(), now);
-                self.nl.ok();
             }
-            // A socket that fails a dump (the family registered again under
-            // a new id, say) is opened afresh, its watch too.
-            Err(e) => {
-                self.ifaces = Ifaces::default();
-                self.nl.fail(&e);
-                self.watch.inner = None;
-            }
+            Err(e) => self.nl_failed(&e),
         }
+    }
+
+    /// A dump failed (the family registered again under a new id, say, or an
+    /// interface gone since the list): the socket and its watch are opened
+    /// afresh, and the interfaces listed again.
+    fn nl_failed(&mut self, e: &io::Error) {
+        self.ifaces = Ifaces::default();
+        self.nl.fail(e);
+        self.watch.inner = None;
     }
 
     pub fn snapshot(&mut self, seq: u64) -> Snapshot {
@@ -322,34 +377,46 @@ impl Collector {
             .count() as u64;
         let order = bss_order(&self.paths.hostapd);
         self.refresh_ifaces(&order);
-        let mut nl = self.nl.inner.as_mut();
+        let (mut nl, mut failed) = (self.nl.inner.as_mut(), None);
         let ifaces = &self.ifaces.list;
         let bsss = bsss(&sys, &order, ifaces);
-        let per_iface: Vec<_> = ifaces
-            .iter()
-            .filter(|i| i.kind == nl80211::IFTYPE_AP || i.kind == nl80211::IFTYPE_AP_VLAN)
-            .map(|i| {
-                let stas = nl.as_mut().and_then(|nl| nl.stations(i.ifindex).ok());
-                (i.name.as_str(), stas.unwrap_or_default())
-            })
-            .collect();
+        let mut per_iface = Vec::new();
+        for i in ifaces {
+            if matches!(i.kind, nl80211::IFTYPE_AP | nl80211::IFTYPE_AP_VLAN)
+                && let Some(nl) = &mut nl
+            {
+                let dump = nl.stations(i.ifindex);
+                let stas = self.stations.take(i.ifindex, dump, &mut failed);
+                per_iface.push((i.name.as_str(), stas));
+            }
+        }
         let mut stations = stations(&sys, &order, per_iface);
         self.rates.apply(&mut stations, Instant::now());
         let (run, dir) = (&self.paths.run, &self.paths.hostapd);
         let mut hostapd = self.hostapd.get(|| Hostapd::bind(run, "collect", dir));
-        let radios = radios(
+        // One that did not answer in time is asked nothing more this tick.
+        let mut silent = false;
+        let mut ask = |iface: &str, cmd: &str| {
+            let h = hostapd.as_mut().ok_or(io::ErrorKind::NotFound)?;
+            if silent {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let answer = h.request(iface, cmd);
+            let timed_out = |e: &io::Error| e.kind() == io::ErrorKind::TimedOut;
+            silent = answer.as_ref().is_err_and(timed_out);
+            answer
+        };
+        let mut radios = radios(
             &bsss,
             ifaces,
-            |i| {
-                let survey = nl.as_mut().and_then(|nl| nl.survey(i.ifindex).ok());
-                survey.unwrap_or_default()
+            |i| match &mut nl {
+                Some(nl) => self
+                    .surveys
+                    .take(i.ifindex, nl.survey(i.ifindex), &mut failed),
+                None => Vec::new(),
             },
             |bss| {
-                let answer = hostapd.as_mut().map_or_else(
-                    || Err(io::ErrorKind::NotFound.into()),
-                    |h| h.request(bss, "STATUS"),
-                );
-                let up = radio_up(answer, self.up.get(bss).copied());
+                let up = radio_up(ask(bss, "STATUS"), self.up.get(bss).copied());
                 self.up.insert(bss.to_owned(), up);
                 up
             },
@@ -361,36 +428,26 @@ impl Collector {
             Some((r.band, r.width_mhz))
         };
         let ask = |bss, mac| {
-            let h = hostapd.as_mut().ok_or(io::ErrorKind::NotFound)?;
             let ifname = order.get(usize::from(bss)).ok_or(io::ErrorKind::NotFound)?;
-            h.request(ifname, &format!("STA {}", mac::format(mac)))
+            ask(ifname, &format!("STA {}", mac::format(mac)))
         };
         let (auth, caps) =
             authentications(&mut self.auth, &stations, &mut self.ask_from, channel, ask);
         vlans(&self.auth, &mut stations);
-        let mut radios = radios;
         let asked = wificonf::read_asked(&self.paths.wifi);
         let mut power_limits = Vec::new();
         for r in &mut radios {
-            let first = bsss.iter().find(|b| b.phy == r.phy);
-            let Some(iface) = first.and_then(|b| ifaces.iter().find(|i| i.name == b.ifname)) else {
+            let (Some(iface), Some(nl)) = (on_channel(&r.phy, &bsss, ifaces), &mut nl) else {
                 continue;
             };
-            let now = Instant::now();
-            let fresh = self
+            let read = || {
+                let caps = nl80211::parse_band(nl.dump_wiphy(iface.wiphy)?, r.band);
+                Ok((caps, nl80211::parse_reg(nl.get_reg(iface.wiphy)?)))
+            };
+            let regs = self
                 .regs
-                .get(&iface.wiphy)
-                .is_some_and(|(at, _, _)| now.duration_since(*at) < REGS_FOR);
-            if !fresh && let Some(nl) = nl.as_mut() {
-                let caps = nl
-                    .dump_wiphy(iface.wiphy)
-                    .map(|raw| nl80211::parse_band(raw, r.band));
-                let caps = caps.unwrap_or_default();
-                let rules = nl.get_reg(iface.wiphy).map(nl80211::parse_reg);
-                self.regs
-                    .insert(iface.wiphy, (now, caps, rules.unwrap_or_default()));
-            }
-            let Some((_, caps, rules)) = self.regs.get(&iface.wiphy) else {
+                .get(iface.wiphy, Instant::now(), read, &mut failed);
+            let Some((caps, rules)) = regs else {
                 continue;
             };
             power_limits.extend(regdomain::power_limits(r.band, caps, rules));
@@ -398,6 +455,11 @@ impl Collector {
             let asked = asked.iter().find(|(b, _)| *b == r.band).map(|(_, d)| *d);
             let sends = i8::try_from((r.txpower_mbm + 50).div_euclid(100)).unwrap_or(0);
             r.max_txpower_dbm = limit.map_or(0, |l| regdomain::held_to(l, asked, sends));
+        }
+        match failed {
+            Some(e) => self.nl_failed(&e),
+            None if self.nl.inner.is_some() => self.nl.ok(),
+            None => {}
         }
         let radios = with_gone(&mut self.seen, radios);
         let root = &self.paths.root;
@@ -617,10 +679,9 @@ fn temps(sys: &Path, radios: &[Radio]) -> Vec<Temp> {
                 .to_string_lossy()
                 .into_owned();
         }
-        out.push(Temp {
-            zone,
-            milli_c: milli_c(z.join("temp")).unwrap_or(0),
-        });
+        // One that cannot be read is left out, as a radio's sensor is: 0 is a
+        // temperature.
+        out.extend(milli_c(z.join("temp")).map(|milli_c| Temp { zone, milli_c }));
     }
     for r in radios {
         if taken(&out, &r.phy) {
@@ -706,28 +767,29 @@ fn stations(sys: &Path, order: &[String], per_iface: Vec<(&str, Vec<Station>)>) 
     out
 }
 
-/// One radio per phy that has a BSS, by phy name. Its channel, width and power
-/// are its first BSS's that is on a channel (hostapd brings them up one by
-/// one); the survey of the channel in use gives the noise and the times, and
-/// that BSS's hostapd says whether it is up.
+/// The interface that says where the radio `phy` operates: its first BSS's that
+/// is on a channel, as hostapd brings them up one by one.
+fn on_channel<'a>(phy: &str, bsss: &[Bss], ifaces: &'a [Iface]) -> Option<&'a Iface> {
+    let own = bsss.iter().filter(|b| b.phy == phy);
+    own.filter_map(|b| ifaces.iter().find(|i| i.name == b.ifname))
+        .find(|i| i.freq_mhz != 0)
+}
+
+/// One radio per phy with a BSS on a channel, by phy name; one without is not
+/// told by its frequency, and is taken for gone ([`with_gone`]). The survey of
+/// the channel in use gives the noise and the times, and that BSS's hostapd
+/// says whether it is up.
 fn radios(
     bsss: &[Bss],
     ifaces: &[Iface],
     mut survey: impl FnMut(&Iface) -> Vec<Survey>,
     mut enabled: impl FnMut(&str) -> bool,
 ) -> Vec<Radio> {
-    let on_channel = |b: &Bss| ifaces.iter().any(|i| i.name == b.ifname && i.freq_mhz != 0);
-    let mut firsts: BTreeMap<&str, &Bss> = BTreeMap::new();
-    for b in bsss.iter().filter(|b| !b.phy.is_empty()) {
-        let first = firsts.entry(&b.phy).or_insert(b);
-        if !on_channel(first) && on_channel(b) {
-            *first = b;
-        }
-    }
-    firsts
-        .into_iter()
-        .filter_map(|(phy, bss)| {
-            let iface = ifaces.iter().find(|i| i.name == bss.ifname)?;
+    let phys: BTreeSet<&str> = bsss.iter().map(|b| b.phy.as_str()).collect();
+    phys.into_iter()
+        .filter(|phy| !phy.is_empty())
+        .filter_map(|phy| {
+            let iface = on_channel(phy, bsss, ifaces)?;
             let s = survey(iface)
                 .into_iter()
                 .find(|s| s.in_use)
@@ -743,7 +805,7 @@ fn radios(
                 busy_ms: s.busy_ms,
                 rx_ms: s.rx_ms,
                 tx_ms: s.tx_ms,
-                up: enabled(&bss.ifname),
+                up: enabled(&iface.name),
                 max_txpower_dbm: 0,
             })
         })
@@ -1280,6 +1342,69 @@ mod tests {
             (all[1].phy.as_str(), all[1].band, all[1].channel),
             ("radio5", Band::B5, 149)
         );
+    }
+
+    /// Until a radio is on a channel, its band is not known: it is left out,
+    /// and so stays as it was last seen, down.
+    #[test]
+    fn a_radio_on_no_channel_is_not_taken_for_a_2_4_ghz_one() {
+        let t = TestDir::new();
+        let mut ifaces = nl80211::parse_interfaces(INTERFACES);
+        let live = |ifaces: &[Iface]| {
+            let all_bsss = bsss(&sys(&t), &order(), ifaces);
+            radios(&all_bsss, ifaces, |_| Vec::new(), |_| true)
+        };
+        let mut seen = BTreeMap::new();
+        with_gone(&mut seen, live(&ifaces));
+        fs::remove_dir_all(t.path().join("sys")).unwrap();
+        for i in ifaces.iter_mut().filter(|i| i.name.starts_with("wlan5")) {
+            i.freq_mhz = 0;
+        }
+        let now = live(&ifaces);
+        assert_eq!(now.len(), 2);
+        let all = with_gone(&mut seen, now);
+        assert_eq!(
+            (all[1].phy.as_str(), all[1].band, all[1].up),
+            ("radio5", Band::B5, false)
+        );
+    }
+
+    /// A dump that fails leaves what the last said, and is reported.
+    #[test]
+    fn a_failed_dump_leaves_the_last() {
+        let (mut d, mut failed) = (Dumps::default(), None);
+        let broken = || Err(io::Error::other("broken"));
+        assert_eq!(d.take(1, Ok(vec![7]), &mut failed), [7]);
+        assert!(failed.is_none());
+        assert_eq!(d.take(1, broken(), &mut failed), [7]);
+        assert!(failed.is_some());
+        assert_eq!(d.take(2, broken(), &mut failed), [0; 0]);
+        assert_eq!(d.take(1, Ok(vec![]), &mut failed), [0; 0]);
+    }
+
+    /// A radio's rules are read once in a while, and again at once after a
+    /// read that failed.
+    #[test]
+    fn a_failed_read_of_the_rules_is_not_kept() {
+        let (mut regs, mut failed) = (Regs::default(), None);
+        let (t0, reads) = (Instant::now(), std::cell::Cell::new(0));
+        let mut get = |s: u64, ok: bool| {
+            let read = || {
+                reads.set(reads.get() + 1);
+                let rules = vec![regdomain::RegRule::default(); reads.get()];
+                ok.then(|| (regdomain::BandCaps::default(), rules))
+                    .ok_or(io::Error::other("broken"))
+            };
+            let now = t0 + Duration::from_secs(s);
+            let got = regs.get(0, now, read, &mut failed);
+            (got.map(|(_, rules)| rules.len()), reads.get())
+        };
+        assert_eq!(get(0, false), (None, 1));
+        assert_eq!(get(15, true), (Some(2), 2));
+        assert_eq!(get(599, true), (Some(2), 2));
+        assert_eq!(get(615, false), (Some(2), 3));
+        assert_eq!(get(630, true), (Some(4), 4));
+        assert!(failed.is_some());
     }
 
     #[test]

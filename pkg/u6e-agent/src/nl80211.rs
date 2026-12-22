@@ -29,8 +29,9 @@ const CTRL_ATTR_MCAST_GROUPS: u16 = 7;
 const CTRL_ATTR_MCAST_GRP_NAME: u16 = 1;
 const CTRL_ATTR_MCAST_GRP_ID: u16 = 2;
 /// The multicast groups that announce new, removed and reconfigured
-/// interfaces, APs starting and stopping, and channel switches.
-const WATCHED_GROUPS: [&str; 2] = ["config", "mlme"];
+/// interfaces, APs starting and stopping, channel switches, and changes of
+/// the regulatory rules.
+const WATCHED_GROUPS: [&str; 3] = ["config", "mlme", "regulatory"];
 
 const CMD_GET_WIPHY: u8 = 1;
 const CMD_NEW_WIPHY: u8 = 3;
@@ -43,12 +44,14 @@ const CMD_START_AP: u8 = 15;
 const CMD_STOP_AP: u8 = 16;
 const CMD_GET_STATION: u8 = 17;
 const CMD_GET_REG: u8 = 31;
+const CMD_REG_CHANGE: u8 = 36;
 #[cfg(test)]
 const CMD_NEW_STATION: u8 = 19;
 #[cfg(test)]
 const CMD_DEL_STATION: u8 = 20;
 const CMD_GET_SURVEY: u8 = 50;
 const CMD_CH_SWITCH_NOTIFY: u8 = 88;
+const CMD_WIPHY_REG_CHANGE: u8 = 113;
 
 const ATTR_WIPHY: u16 = 1;
 const ATTR_IFINDEX: u16 = 3;
@@ -338,7 +341,8 @@ impl Nl80211 {
 }
 
 /// nl80211's notifications, read without blocking: whether anything that
-/// changes what an interface dump says happened since the last look.
+/// changes what a dump of the interfaces or of the rules says happened since
+/// the last look.
 pub struct Watch {
     fd: OwnedFd,
     family: u16,
@@ -385,6 +389,8 @@ impl Watch {
                         | CMD_START_AP
                         | CMD_STOP_AP
                         | CMD_CH_SWITCH_NOTIFY
+                        | CMD_REG_CHANGE
+                        | CMD_WIPHY_REG_CHANGE
                 );
         }
     }

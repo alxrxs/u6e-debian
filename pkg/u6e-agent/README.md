@@ -85,9 +85,9 @@ One thread owns the connection and waits with `poll` for the socket, an event, a
 
 **Snapshots.** Radios, BSSs and stations from nl80211 (interfaces, stations, survey), hostapd (whether a radio is up), sysfs and procfs (load, memory, temperatures, NSS load), the installed configuration's hash and each radio's asked-for power, whether the clock is synchronized and whether a capture holds the offload back. The `Hello` carries the image's identity from `/etc/u6e-image`.
 
-A radio seen once stays in every snapshot, reported down while it serves no network, so a hostapd that exits reads as radios down rather than no radios. A source that is missing reads as zeros; collecting never fails.
+A radio seen once stays in every snapshot, reported down while it serves no network or is on no channel, so a hostapd that exits reads as radios down rather than no radios. A source that is missing reads as zeros, a temperature that cannot be read is left out, and a dump of nl80211 that fails leaves what the last one said and is logged; collecting never fails. A radio's channels and rules are read again when nl80211 announces a change of them, and every 10 minutes.
 
-**How each station authenticated**, from hostapd's `STA` answer, asked once per association and again each tick until hostapd authorizes it, and once more when its BSS changes width (at most 16 a tick, the stations taking turns, nothing more that tick from a hostapd that did not answer in time; an answer about another station is not taken):
+**How each station authenticated**, from hostapd's `STA` answer, asked once per association and again each tick until hostapd authorizes it, and once more when its BSS changes width (at most 16 a tick, the stations taking turns, nothing more that tick from a hostapd that did not answer in time, STATUS included; an answer about another station is not taken):
 
 - its AKM suite, whether the association was a fast transition, whether hostapd authorized it;
 - over 802.1X, the EAP identity, the EAP method and the reauthentication period RADIUS set;
@@ -222,6 +222,7 @@ hostapd's own `RELOAD` and `RELOAD_CONFIG` are not used: `RELOAD` deauthenticate
 | hostapd restarts | The events thread re-attaches; blocks go back onto its BSSs |
 | The agent restarts | Limits are not touched until the controller gives a set; guard violations are not sent twice |
 | A snapshot source is missing | It reads as zeros or empty lists |
+| An nl80211 dump fails | What the last one said stands, and nl80211 is opened afresh |
 | A configuration step fails | It is undone, and the previous configuration put back |
 
 ## Source layout
