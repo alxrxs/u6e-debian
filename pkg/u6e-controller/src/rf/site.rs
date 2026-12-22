@@ -10,11 +10,13 @@
 //! `planner: fixed` on its line: on an AP's own line it keeps all of the AP's
 //! radios, on a radio's line the radio, on its `channel` line its channel and
 //! width, and on a `txpower` line the power of the bands that line holds.
-//! A radio with `no_pri_sec_switch: 1` keeps its primary channel: hostapd
-//! would otherwise not move it off a clash, and the site states it fixed.
+//! A radio with `no_pri_sec_switch: 1` keeps its primary channel: the site
+//! tells hostapd to stay on it beside a neighbour's 40 MHz network, where it
+//! would else swap it with the secondary, so the primary is the site's choice
+//! and only the width is the planner's.
 //! An edit changes only the keys that state what changed (the channel's and
-//! width's, or the AP's own power for that band), adding those missing; it
-//! is checked against what the plan read, so a file changed since is refused.
+//! width's, or the AP's own power for that band), adding those missing; it is
+//! refused when the file states another setting than the change is from.
 
 use std::collections::BTreeMap;
 
@@ -108,16 +110,15 @@ pub fn read(text: &str) -> Result<Site, Error> {
             let Some((path, inherited)) = radio_path(&doc, &ap, key)? else {
                 continue;
             };
-            let at = |k: &'static str| [path.as_slice(), &[k]].concat();
-            let Some(channel) = number(&doc, &at("channel"))? else {
+            let Some(channel) = number(&doc, &at(&path, "channel"))? else {
                 return Err(Error(format!("{} has no channel", path.join("."))));
             };
-            let width = channels::width_of(band, |k| doc.get(&at_key(&path, k)).ok().flatten());
+            let width = channels::width_of(band, |k| doc.get(&at(&path, k)))?;
             let power_at = power_path(&doc, &ap, key)?;
             let pins = Pins {
                 radio: ap_pinned || pinned(&doc, &path)?,
-                channel: pinned(&doc, &at("channel"))?,
-                primary: doc.get(&at("no_pri_sec_switch"))?.as_deref() == Some("1"),
+                channel: pinned(&doc, &at(&path, "channel"))?,
+                primary: doc.get(&at(&path, "no_pri_sec_switch"))?.as_deref() == Some("1"),
                 power: pinned(&doc, &power_at)?,
             };
             radios.push(SiteRadio {
@@ -134,7 +135,8 @@ pub fn read(text: &str) -> Result<Site, Error> {
     Ok(Site { country, aps })
 }
 
-fn at_key<'a>(path: &[&'a str], key: &'a str) -> Vec<&'a str> {
+/// The path of `key` below `path`.
+fn at<'a>(path: &[&'a str], key: &'a str) -> Vec<&'a str> {
     [path, &[key]].concat()
 }
 
@@ -183,7 +185,7 @@ pub fn edit(text: &str, changes: &[Change]) -> Result<String, Error> {
             if now.inherited {
                 // The AP gets its own copy of the fleet's radio first.
                 for (k, raw) in doc.entries(&[ROOT, "wifi", "radios", key])? {
-                    doc.set(&at_key(&own, &k), &raw)?;
+                    doc.set(&at(&own, &k), &raw)?;
                 }
             }
             let chans = channels::block(c.band, c.to.channel, c.to.width).ok_or_else(|| {
@@ -193,16 +195,15 @@ pub fn edit(text: &str, changes: &[Change]) -> Result<String, Error> {
                 ))
             })?;
             for k in channels::keys(c.band, &chans, c.to.channel) {
-                let path = at_key(&own, k.name);
-                let needed = c.to.width > 20 || matches!(k.name, "channel" | "op_class");
-                if needed || doc.has(&path)? {
+                let path = at(&own, k.name);
+                if k.required || doc.has(&path)? {
                     doc.set(&path, &k.value)?;
                 }
             }
             if c.band == Band::B5 {
-                let path = at_key(&own, "ht_capab");
+                let path = at(&own, "ht_capab");
                 let old = doc.get(&path)?.unwrap_or_default();
-                let new = channels::ht_capab(&old, c.band, c.to.channel, c.to.width);
+                let new = channels::ht_capab(&old, &chans, c.to.channel);
                 if new != old {
                     doc.set(&path, &yaml::quoted(&new))?;
                 }

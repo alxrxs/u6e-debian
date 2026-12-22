@@ -71,27 +71,18 @@ pub fn psc(ch: u16) -> bool {
 pub struct Key {
     pub name: &'static str,
     pub value: String,
+    /// Whether the file must state it: at 20 MHz, a width left out is that.
+    pub required: bool,
 }
 
-fn key(name: &'static str, value: impl ToString) -> Key {
-    Key {
-        name,
-        value: value.to_string(),
-    }
-}
-
-/// `ht_capab` with its HT40 flag as `primary` at `width` needs it: `[HT40+]`
-/// when the primary is the lower half of its 40 MHz pair, `[HT40-]` when the
-/// upper, none at 20 MHz; its other flags are kept.
-pub fn ht_capab(old: &str, band: Band, primary: u16, width: u16) -> String {
+/// `ht_capab` with its HT40 flag as `primary` in the block `chans` needs it:
+/// `[HT40+]` when the primary is the lower half of its 40 MHz pair, `[HT40-]`
+/// when the upper, none at 20 MHz; its other flags are kept.
+pub fn ht_capab(old: &str, chans: &[u16], primary: u16) -> String {
     let mut out = old.replace("[HT40+]", "").replace("[HT40-]", "");
-    if width >= 40 {
-        let pair = block(band, primary, 40).unwrap_or_default();
-        let flag = if pair.first() == Some(&primary) {
-            "[HT40+]"
-        } else {
-            "[HT40-]"
-        };
+    if chans.len() > 1 {
+        let below = chans.iter().filter(|&&c| c < primary).count();
+        let flag = if below % 2 == 0 { "[HT40+]" } else { "[HT40-]" };
         out.insert_str(0, flag);
     }
     out
@@ -107,50 +98,57 @@ pub fn keys(band: Band, chans: &[u16], primary: u16) -> Vec<Key> {
         160 => 2,
         _ => 0,
     };
+    let key = |name, value: u16, required| Key {
+        name,
+        value: value.to_string(),
+        required,
+    };
+    let wide = |name, value| key(name, value, width > 20);
     match band {
-        Band::B24 => vec![key("channel", primary)],
+        Band::B24 => vec![key("channel", primary, true)],
         Band::B5 => vec![
-            key("channel", primary),
-            key("vht_oper_chwidth", chwidth),
-            key("vht_oper_centr_freq_seg0_idx", seg0),
-            key("he_oper_chwidth", chwidth),
-            key("he_oper_centr_freq_seg0_idx", seg0),
+            key("channel", primary, true),
+            wide("vht_oper_chwidth", chwidth),
+            wide("vht_oper_centr_freq_seg0_idx", seg0),
+            wide("he_oper_chwidth", chwidth),
+            wide("he_oper_centr_freq_seg0_idx", seg0),
         ],
         Band::B6 => vec![
-            key("op_class", 131 + (width / 20).trailing_zeros()),
-            key("channel", primary),
-            key("he_oper_chwidth", chwidth),
-            key("he_oper_centr_freq_seg0_idx", seg0),
+            key("op_class", 131 + (width / 20).ilog2() as u16, true),
+            key("channel", primary, true),
+            wide("he_oper_chwidth", chwidth),
+            wide("he_oper_centr_freq_seg0_idx", seg0),
         ],
     }
 }
 
 /// The width the site file's keys of a radio state, MHz, or `None` when they
-/// state one the planner does not handle (80+80, or 40 MHz on 2.4 GHz).
-pub fn width_of(band: Band, get: impl Fn(&str) -> Option<String>) -> Option<u16> {
-    let num = |k: &str| get(k).and_then(|v| v.parse::<u16>().ok());
-    let ht40 = get("ht_capab").is_some_and(|v| v.contains("[HT40"));
-    let chwidth = |k| match num(k) {
-        None | Some(0) => Some(if ht40 { 40 } else { 20 }),
-        Some(1) => Some(80),
-        Some(2) => Some(160),
+/// state one the planner does not handle (80+80, or 40 MHz on 2.4 GHz); the
+/// error of `get`, which reads a key, when it has one.
+pub fn width_of<E>(
+    band: Band,
+    get: impl Fn(&str) -> Result<Option<String>, E>,
+) -> Result<Option<u16>, E> {
+    let ht40 = get("ht_capab")?.is_some_and(|v| v.contains("[HT40"));
+    let chwidth = |v: Option<String>| match v.as_deref() {
+        None | Some("0") => Some(if ht40 { 40 } else { 20 }),
+        Some("1") => Some(80),
+        Some("2") => Some(160),
         _ => None,
     };
-    match band {
+    let he = get("he_oper_chwidth")?;
+    Ok(match band {
         Band::B24 => (!ht40).then_some(20),
         // HE's width is the one an HE radio runs; VHT's stands without it.
-        Band::B5 if get("he_oper_chwidth").is_some() => chwidth("he_oper_chwidth"),
-        Band::B5 => chwidth("vht_oper_chwidth"),
-        Band::B6 => match num("op_class") {
-            Some(c @ 131..=134) => Some(20 << (c - 131)),
-            Some(_) => None,
-            None => match num("he_oper_chwidth") {
-                Some(1) => Some(80),
-                Some(2) => Some(160),
-                _ => Some(20),
-            },
+        Band::B5 if he.is_none() => chwidth(get("vht_oper_chwidth")?),
+        Band::B5 => chwidth(he),
+        Band::B6 => match get("op_class")? {
+            None => chwidth(he),
+            Some(c) => (c.parse().ok())
+                .filter(|c| (131..=134).contains(c))
+                .map(|c: u16| 20 << (c - 131)),
         },
-    }
+    })
 }
 
 #[cfg(test)]
@@ -198,43 +196,50 @@ mod tests {
         assert_eq!((op[0].name, op[0].value.as_str()), ("op_class", "133"));
         assert_eq!(op[3].value, "39");
         assert_eq!(
-            ht_capab("[HT40+][SHORT-GI-40]", Band::B5, 48, 80),
+            ht_capab("[HT40+][SHORT-GI-40]", &[36, 40, 44, 48], 48),
             "[HT40-][SHORT-GI-40]"
         );
-        assert_eq!(ht_capab("[HT40+]", Band::B5, 44, 20), "");
-        assert_eq!(ht_capab("", Band::B5, 149, 40), "[HT40+]");
+        assert_eq!(ht_capab("[HT40+]", &[44], 44), "");
+        assert_eq!(ht_capab("", &[149, 153], 149), "[HT40+]");
     }
 
     #[test]
     fn widths_read_back_from_the_keys() {
-        fn site(pairs: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
-            move |k| {
-                pairs
-                    .iter()
-                    .find(|(n, _)| *n == k)
-                    .map(|(_, v)| v.to_string())
-            }
-        }
+        let width = |band, pairs: &[(&str, &str)]| {
+            let get = |k: &str| {
+                let of = pairs.iter().find(|(n, _)| *n == k);
+                Ok::<_, ()>(of.map(|(_, v)| v.to_string()))
+            };
+            width_of(band, get).unwrap()
+        };
         const W5: [(&str, &str); 3] = [
             ("ht_capab", "[HT40+]"),
             ("vht_oper_chwidth", "1"),
             ("he_oper_chwidth", "1"),
         ];
-        assert_eq!(width_of(Band::B5, site(&W5)), Some(80));
-        assert_eq!(
-            width_of(Band::B5, site(&[("ht_capab", "[HT40-]")])),
-            Some(40)
-        );
-        assert_eq!(width_of(Band::B5, site(&[])), Some(20));
-        assert_eq!(width_of(Band::B5, site(&[("he_oper_chwidth", "3")])), None);
-        assert_eq!(width_of(Band::B6, site(&[("op_class", "134")])), Some(160));
-        assert_eq!(width_of(Band::B24, site(&[("channel", "13")])), Some(20));
-        assert_eq!(width_of(Band::B24, site(&[("ht_capab", "[HT40+]")])), None);
+        assert_eq!(width(Band::B5, &W5), Some(80));
+        assert_eq!(width(Band::B5, &[("ht_capab", "[HT40-]")]), Some(40));
+        assert_eq!(width(Band::B5, &[]), Some(20));
+        assert_eq!(width(Band::B5, &[("he_oper_chwidth", "3")]), None);
+        assert_eq!(width(Band::B6, &[("op_class", "134")]), Some(160));
+        // Without its operating class, a 6 GHz radio's width reads as 5
+        // GHz's does; what is no width is none, not 20 MHz.
+        assert_eq!(width(Band::B6, &[("he_oper_chwidth", "2")]), Some(160));
+        assert_eq!(width(Band::B6, &[("ht_capab", "[HT40+]")]), Some(40));
+        assert_eq!(width(Band::B6, &[]), Some(20));
+        for odd in ["3", "x"] {
+            assert_eq!(width(Band::B6, &[("he_oper_chwidth", odd)]), None);
+        }
+        for odd in ["137", "x"] {
+            assert_eq!(width(Band::B6, &[("op_class", odd)]), None);
+        }
+        assert_eq!(width(Band::B24, &[("channel", "13")]), Some(20));
+        assert_eq!(width(Band::B24, &[("ht_capab", "[HT40+]")]), None);
         for w in WIDTHS {
             let b = block(Band::B6, 37, w).unwrap();
             let k = keys(Band::B6, &b, 37);
-            let get = |n: &str| k.iter().find(|k| k.name == n).map(|k| k.value.clone());
-            assert_eq!(width_of(Band::B6, get), Some(w));
+            let pairs: Vec<_> = k.iter().map(|k| (k.name, k.value.as_str())).collect();
+            assert_eq!(width(Band::B6, &pairs), Some(w));
         }
     }
 }
