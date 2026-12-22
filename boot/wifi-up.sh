@@ -342,7 +342,7 @@ radio_lines() { # <band>
 	24) printf '%s\nhe_bss_color=%s\n' "$(ht "$WIFI_24" "$HT_CAPS")" "$COLOR_24" ;;
 	5) printf '%s\n%s\nvht_capab=%s\nhe_bss_color=%s\n' "$dot11h" "$(ht "$WIFI_5" "${HT_CAPS}[MAX-AMSDU-7935]")" "$VHT_CAPS_5" "$COLOR_5" ;;
 	6) printf '%s\n%s\nhe_bss_color=%s\n' "$dot11h" "$WIFI_6" "$COLOR_6"
-	   [ "${WIFI_6_MBSSID:-0}" = 0 ] || echo mbssid=1 ;;
+	   [ "${WIFI_6_MBSSID:-0}" != 1 ] || echo mbssid=1 ;;
 	esac
 }
 # A client's pairwise key is rekeyed in place (an EAP reauthentication, the
@@ -377,7 +377,7 @@ bss_extra() { # <band> <kind> <BSS number on the radio>
 	6)
 		printf 'dtim_period=3\nmember_of_colocated_6ghz_ess=1\n'
 		# In a Multiple BSSID set only the transmitted BSS sends FILS Discovery.
-		[ "${WIFI_6_MBSSID:-0}" = 0 ] || [ "$3" = 0 ] &&
+		[ "${WIFI_6_MBSSID:-0}" != 1 ] || [ "$3" = 0 ] &&
 			echo fils_discovery_max_interval=20 ;;
 	esac
 }
