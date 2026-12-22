@@ -35,13 +35,20 @@ free=$(df -B1 --output=avail . | tail -1 | tr -d ' ')
 [ "$free" -ge $(("${MIN_FREE_GIB:-15}" << 30)) ] ||
 	fail "only $((free >> 20)) MiB free on $(df --output=target . | tail -1 | tr -d ' '), less than the ${MIN_FREE_GIB:-15} GiB a build may take; free some first (./prune.sh --dry-run lists the kept images the retention rule would remove, ./prune.sh removes them)"
 as_owner() { sudo -u "$(stat -c %U .)" "$@"; }
-head_of() { git -c safe.directory='*' -C "$1" rev-parse "${2:-HEAD}"; }
+head_of() { git -c safe.directory='*' -C "$1" rev-parse --verify "${2:-HEAD}"; }
+# whole <name> <inputs>: stop when a tree or path among the inputs has no
+# commit. head_of prints nothing for it, which is also what a stamp never
+# written reads as.
+whole() {
+	case /$2/ in *//*) fail "$1: an input has no commit (git's error is above)" ;; esac
+}
 # step <name> <inputs> <command>...: run the command unless stamps/<name>
 # already records these inputs.
 mkdir -p stamps
 step() {
 	local name=$1 stamp=stamps/$1 inputs=$2
 	shift 2
+	whole "$name" "$inputs"
 	[ "$(cat "$stamp" 2>/dev/null)" = "$inputs" ] && return
 	"$@" > "$L/$name.log" 2>&1 || fail "$name: failed, see $L/$name.log"
 	echo "$inputs" > "$stamp"
@@ -145,6 +152,7 @@ tree=$(image_tree) || fail "image_tree: cannot read this checkout's image inputs
 site=$(cat site.conf "$ROOT_AUTHORIZED_KEYS" | sha256sum | cut -c1-16) ||
 	fail "cannot read site.conf or ROOT_AUTHORIZED_KEYS ($ROOT_AUTHORIZED_KEYS)"
 image=$tree/$(head_of "$BLOBS")/$site/$(head_of linux-7.2.8)/$(head_of backports-7.2)
+whole image "$image"
 # One deploy of this tree at a time (prune.sh takes the same lock), so two
 # never have two APs down at once.
 mkdir -p images
