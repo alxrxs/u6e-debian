@@ -67,7 +67,9 @@ arm64() {
 	local result=$1 cmd=$2 mac vm job
 	shift 2
 	read -r mac vm <<<"${NATIVE_BUILD:-}"
-	if [ -z "$mac" ] || ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$mac" true 2>/dev/null; then
+	# A Mac that sleeps or leaves mid-build fails the step within 5 minutes.
+	local remote=(ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=30 -o ServerAliveCountMax=10 "$mac")
+	if [ -z "$mac" ] || ! "${remote[@]}" true 2>/dev/null; then
 		echo "arm64: no native builder, building under emulation"
 		sh -c "$cmd"
 		return
@@ -78,7 +80,7 @@ arm64() {
 		DEBIAN_FRONTEND=noninteractive apt-get install -qq -y git curl xz-utils ca-certificates dpkg-dev mmdebstrap > /dev/null; }'
 	# A machine that does not come up in time (OrbStack can wedge one in
 	# "starting") is no builder: the build runs here instead of hanging.
-	if ! timeout 300 ssh -o BatchMode=yes "$mac" "$orb status | grep -qx Running || open -ga OrbStack
+	if ! timeout 300 "${remote[@]}" "$orb status | grep -qx Running || open -ga OrbStack
 		for _ in \$(seq 60); do $orb status | grep -qx Running && break; sleep 2; done
 		$orb list -q | grep -qx $vm || $orb create -a arm64 debian:trixie $vm
 		$orb start $vm && $orb -m $vm -u root sh -c $(printf %q "$deps")"; then
@@ -90,7 +92,7 @@ arm64() {
 		{ $cmd; } >&2 && tar --xattrs --numeric-owner -cf - $result"
 	rm -rf -- "./$result"
 	tar -cf - --exclude='*/work' "$@" |
-		ssh -o BatchMode=yes "$mac" "$orb -m $vm -u root sh -c $(printf %q "$job")" |
+		"${remote[@]}" "$orb -m $vm -u root sh -c $(printf %q "$job")" |
 		tar --xattrs --xattrs-include='*' --numeric-owner -xpf -
 	local rc="${PIPESTATUS[*]}"
 	[ "$rc" = "0 0 0" ] && [ -e "$result" ]
