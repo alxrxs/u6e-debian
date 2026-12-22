@@ -3,8 +3,8 @@
 //! Each scan is a connection of its own to the helper: the agent sends
 //! `start <radio>` and forwards what comes back, the helper's
 //! `SpectrumState` and its frames. Closing the connection is what stops the
-//! scan, so none outlives the session it was asked in, the agent, or the
-//! limit (10 minutes).
+//! scan, so none outlives the session it was asked in, the agent, or
+//! [`LIMIT`].
 //!
 //! Whatever the helper sends, the agent forwards at most [`FRAMES_PER_S`]
 //! frames a second per radio, each within [`SPECTRUM_FRAME_MAX`], and holds at most
@@ -18,12 +18,13 @@ use std::time::{Duration, Instant};
 
 use u6e_proto::frame::{decode_frame, write_frame};
 use u6e_proto::local::connect;
-use u6e_proto::msg::{AgentMsg, SPECTRUM_FRAME_MAX, radio, spectrum_state as state};
+use u6e_proto::msg::{AgentMsg, SCAN_SECS, SPECTRUM_FRAME_MAX, radio, spectrum_state as state};
 
 /// The helper's socket.
 pub const SOCKET: &str = "/run/u6e-spectral/sock";
-/// A scan's longest run; the controller may start another.
-pub const LIMIT: Duration = Duration::from_secs(600);
+/// A scan's longest run: past the controller's own end of it, whose word that
+/// was comes first.
+pub const LIMIT: Duration = Duration::from_secs(SCAN_SECS + 30);
 /// How long the helper may take to accept a scan: systemd starts it.
 const WAIT: Duration = Duration::from_secs(2);
 /// The helper sends at most eight.

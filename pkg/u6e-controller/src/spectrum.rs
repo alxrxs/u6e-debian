@@ -32,6 +32,9 @@ use crate::state::{Change, Shared, State, Unsent};
 
 /// The version of the binary layout above.
 pub const LAYOUT: u8 = 1;
+/// The most bins of a frame that is passed on: four times an FFT's of the
+/// radios there are.
+pub const BINS_MAX: usize = 1024;
 /// Frames queued per watcher; one further behind skips to the newest.
 const FRAMES_QUEUED: usize = 16;
 
@@ -45,8 +48,9 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
+            // Long enough to load the page again, or to look at another radio.
             linger: Duration::from_secs(4),
-            limit: Duration::from_secs(600),
+            limit: Duration::from_secs(msg::SCAN_SECS),
         }
     }
 }
@@ -171,12 +175,11 @@ pub fn parse(key: &str) -> Option<(&str, &str)> {
     msg::radio(radio).map(|r| (ap, r))
 }
 
-/// One frame of `key` in the layout of the module's table. A key or a frame
-/// too long for its length field is cut short: neither ever is, the key being
-/// a configured AP and a radio, a frame within `SPECTRUM_FRAME_MAX`.
+/// One frame of `key` in the layout of the module's table. Both lengths fit
+/// their fields: an AP's name is bounded by the configuration
+/// (`config::AP_NAME_MAX`), the bins by [`BINS_MAX`].
 pub fn encode(key: &str, f: &SpectrumFrame) -> Vec<u8> {
-    let key = &key.as_bytes()[..key.len().min(usize::from(u8::MAX))];
-    let bins = &f.bins[..f.bins.len().min(usize::from(u16::MAX))];
+    let bins = &f.bins;
     let mut out = Vec::with_capacity(25 + key.len() + bins.len());
     out.push(LAYOUT);
     out.extend(f.noise_dbm.to_le_bytes());
@@ -187,7 +190,7 @@ pub fn encode(key: &str, f: &SpectrumFrame) -> Vec<u8> {
     out.extend(f.step_khz.to_le_bytes());
     out.extend(f.at_ms.to_le_bytes());
     out.push(key.len() as u8);
-    out.extend_from_slice(key);
+    out.extend_from_slice(key.as_bytes());
     out.extend(bins.iter().map(|b| b.to_le_bytes()[0]));
     out
 }

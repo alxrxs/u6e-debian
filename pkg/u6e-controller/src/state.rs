@@ -1109,7 +1109,7 @@ impl State {
             // Frames go to the watchers apart from the changes: they are
             // not part of the view.
             AgentMsg::Spectrum(f) => {
-                if msg::radio(&f.radio).is_some() {
+                if msg::radio(&f.radio).is_some() && f.bins.len() <= spectrum::BINS_MAX {
                     let key = format!("{ap}/{}", f.radio);
                     let scan = entry.scans.entry(f.radio.clone()).or_default();
                     scan.frame(&key, &f);

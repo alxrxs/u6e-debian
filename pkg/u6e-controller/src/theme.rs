@@ -19,8 +19,11 @@ use serde::Deserialize;
 
 use crate::http;
 
-/// The longest brand, in characters.
+/// The longest brand, in characters: what a phone's header has room for, and
+/// some.
 pub const BRAND_MAX: usize = 64;
+/// The longest path of a theme file: the longest name a file may have.
+const PATH_MAX: usize = 255;
 
 /// The `[ui]` section, checked.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -37,8 +40,8 @@ pub struct File {
 }
 
 impl File {
-    /// A brand of 1 to 64 characters, none a control character, and an
-    /// absolute theme directory.
+    /// A brand of 1 to [`BRAND_MAX`] characters, none a control character,
+    /// and an absolute theme directory.
     pub fn check(self) -> Result<Settings, String> {
         if let Some(b) = &self.brand
             && (b.trim().is_empty()
@@ -59,7 +62,8 @@ impl File {
     }
 }
 
-/// `text` safe inside an element or a quoted attribute.
+/// `text` safe inside an element or a quoted attribute, and no placeholder of
+/// the page's template.
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -69,6 +73,7 @@ fn escape(text: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
+            '{' => out.push_str("&#123;"),
             c => out.push(c),
         }
     }
@@ -108,7 +113,7 @@ fn kind(path: &str) -> Option<&'static str> {
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     };
-    if path.len() > 255 || !path.split('/').all(plain) {
+    if path.len() > PATH_MAX || !path.split('/').all(plain) {
         return None;
     }
     Some(match path.rsplit_once('.')?.1 {
@@ -170,8 +175,8 @@ mod tests {
         assert!(check(Some(""), None).is_err());
         assert!(check(Some("  "), None).is_err());
         assert!(check(Some("a\nb"), None).is_err());
-        assert!(check(Some(&"x".repeat(65)), None).is_err());
-        assert!(check(Some(&"é".repeat(64)), None).is_ok());
+        assert!(check(Some(&"x".repeat(BRAND_MAX + 1)), None).is_err());
+        assert!(check(Some(&"é".repeat(BRAND_MAX)), None).is_ok());
         assert!(check(None, Some("theme")).is_err());
     }
 
@@ -185,10 +190,10 @@ mod tests {
         );
         let dir = TestDir::new();
         let ui = Settings {
-            brand: Some("A&B <\"x\">".into()),
+            brand: Some("A&B <\"x\">{{theme}}".into()),
             theme: Some(dir.path().to_owned()),
         };
-        let esc = "A&amp;B &lt;&quot;x&quot;&gt;";
+        let esc = "A&amp;B &lt;&quot;x&quot;&gt;&#123;&#123;theme}}";
         assert_eq!(
             page(TEMPLATE, &ui),
             format!(

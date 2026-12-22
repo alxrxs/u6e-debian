@@ -136,7 +136,7 @@ The controller can ask one client what it hears (an 802.11k Beacon Request: `pas
 
 ## Spectrum scans
 
-The controller starts and stops a radio's scan; [u6e-spectral](../u6e-spectral/README.md) runs it. Each scan is a connection of its own to the helper, and closing it stops the scan, so none outlives the session that asked for it, the agent, or 10 minutes. The agent forwards at most 10 frames a second per radio, each within 600 bytes, and holds at most 4 KiB of a frame not yet whole.
+The controller starts and stops a radio's scan; [u6e-spectral](../u6e-spectral/README.md) runs it. Each scan is a connection of its own to the helper, and closing it stops the scan, so none outlives the session that asked for it, the agent, or the controller's limit of 10 minutes by more than half a minute. The agent forwards at most 10 frames a second per radio, each within 600 bytes, and holds at most 4 KiB of a frame not yet whole.
 
 ## Captures
 

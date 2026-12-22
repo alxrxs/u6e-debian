@@ -68,7 +68,7 @@ The file is TOML. Unknown keys are refused.
 
 ### `[aps.<name>]`
 
-One table per access point. The name is the access point's name in `site.conf` (`ap1`).
+One table per access point. The name is the access point's name in `site.conf` (`ap1`), of at most 64 bytes and without a slash.
 
 | Key | Required | Meaning |
 |---|---|---|

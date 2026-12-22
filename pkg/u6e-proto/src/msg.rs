@@ -1399,6 +1399,11 @@ pub enum MdnsKey {
 /// radios a spectrum scan may be asked of.
 pub const RADIOS: [&str; 3] = ["radio24", "radio5", "radio6"];
 
+/// How long a scan runs, in seconds, before whoever watches it has to ask
+/// again: it costs the radio's clients airtime for as long as it does. The
+/// controller ends it then, and says so.
+pub const SCAN_SECS: u64 = 600;
+
 /// `name` as the one of [`RADIOS`] it is; nothing else names a radio.
 pub fn radio(name: &str) -> Option<&'static str> {
     RADIOS.iter().copied().find(|r| *r == name)

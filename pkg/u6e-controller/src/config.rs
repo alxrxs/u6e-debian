@@ -313,6 +313,9 @@ fn default_entries_max() -> usize {
     macauth::ENTRIES_MAX
 }
 
+/// The longest name of an AP, as long as a host name, which it is unless
+/// `hostname` says another: a page's frames hold it with a byte's length.
+pub const AP_NAME_MAX: usize = HOSTNAME_MAX;
 /// The longest host name an agent may give: Linux's own bound.
 const HOSTNAME_MAX: usize = 64;
 /// Above, a client well served would be called sticky; below, one hardly has
@@ -337,6 +340,9 @@ const ENTRIES: RangeInclusive<usize> = 1..=4096;
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfigError {
     Syntax(String),
+    /// An AP's name is empty, too long, or has what no name or path of the
+    /// API's may: a slash or a control character.
+    BadName(String),
     /// The AP's `public_key` is not 64 lowercase hex digits.
     BadKey(String),
     /// Two APs share a key, so a connection could not be told apart.
@@ -364,6 +370,10 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Syntax(e) => f.write_str(e.trim_end()),
+            Self::BadName(ap) => write!(
+                f,
+                "aps.{ap:.32?}: not a name of 1 to {AP_NAME_MAX} bytes without slashes"
+            ),
             Self::BadKey(ap) => write!(f, "aps.{ap}.public_key is not 64 lowercase hex digits"),
             Self::SharedKey(a, b) => write!(f, "aps.{a} and aps.{b} have the same public_key"),
             Self::BadHostname(ap) => write!(f, "aps.{ap}.hostname is empty or too long"),
@@ -394,6 +404,10 @@ impl Config {
         let mut owner = HashMap::new();
         let mut host_owner = HashMap::new();
         for (name, ap) in file.aps {
+            let odd = |c: char| c == '/' || c.is_control();
+            if name.is_empty() || name.len() > AP_NAME_MAX || name.contains(odd) {
+                return Err(ConfigError::BadName(name));
+            }
             let key = parse_key(&ap.public_key).ok_or_else(|| ConfigError::BadKey(name.clone()))?;
             if let Some(first) = owner.insert(key, name.clone()) {
                 return Err(ConfigError::SharedKey(first, name));
@@ -866,6 +880,14 @@ mod tests {
             two("", "u6e-ap2"),
             Err(ConfigError::BadHostname("ap1".into()))
         );
+        let named = |name: &str| {
+            let text = format!("{ORIGIN}{}", ap(&format!("{name:?}"), KEY1, "u6e-ap1"));
+            Config::parse(&text).map(|c| c.aps.len())
+        };
+        assert_eq!(named(&"a".repeat(AP_NAME_MAX)), Ok(1));
+        for bad in ["", "a/radio5", "a\n", &"a".repeat(AP_NAME_MAX + 1)] {
+            assert_eq!(named(bad), Err(ConfigError::BadName(bad.into())));
+        }
     }
 
     /// Signing and rollouts each come on with their section; rollouts need
