@@ -26,15 +26,19 @@ def beacons(pcap, bssid):
          "radiotap.flags.badfcs == 0", "-T", "json", "-x"],
         capture_output=True, text=True, check=True).stdout
     for frame in json.loads(out or "[]"):
-        raw = bytes.fromhex(frame["_source"]["layers"]["frame_raw"][0])
+        layers = frame["_source"]["layers"]
+        raw = bytes.fromhex(layers["frame_raw"][0])
         radiotap_len = raw[2] | raw[3] << 8
-        yield raw[radiotap_len:-4]  # without the FCS
+        # A card may or may not hand the FCS over; radiotap's flags say.
+        fcs = int(layers["radiotap"]["radiotap.flags"], 16) & 0x10
+        yield raw[radiotap_len:-4 if fcs else None]
 
 
 def main():
     pcap, bssid, key = sys.argv[1], sys.argv[2], bytes.fromhex(sys.argv[3])
     total = valid = 0
     for mpdu in beacons(pcap, bssid):
+        total += 1
         hdr, body = mpdu[:24], bytearray(mpdu[24:])
         if len(body) < 18 or body[-18] != WLAN_EID_MMIE:
             print("beacon without an MME")
@@ -45,9 +49,8 @@ def main():
         body[-8:] = bytes(8)
         cmac = CMAC(algorithms.AES(key))
         cmac.update(aad + bytes(body))
-        total += 1
         valid += cmac.finalize()[:8] == mic
-    print(f"{bssid}: {valid} of {total} beacon MICs verify")
+    print(f"{bssid}: {valid} of {total} beacons verify")
     sys.exit(0 if total and valid == total else 1)
 
 
