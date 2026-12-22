@@ -539,6 +539,7 @@ pub async fn apply(Ext(web): Ext<Web>, req: HeaderMap, body: Bytes) -> Response 
             Err(e @ git::Error::Edit(_)) => Err((StatusCode::CONFLICT, e.to_string())),
             Err(e @ git::Error::Rejected) => Err((StatusCode::SERVICE_UNAVAILABLE, e.to_string())),
             Err(e @ git::Error::Git(_)) => Err((StatusCode::BAD_GATEWAY, e.to_string())),
+            Err(e @ git::Error::Io(_)) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
         }
     }
     .await;

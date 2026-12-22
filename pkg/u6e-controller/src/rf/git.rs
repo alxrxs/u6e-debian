@@ -17,7 +17,7 @@ use std::time::Duration;
 use u6e_git::{Git, Remote};
 
 /// Attempts of a change, each on the branch as it is then, before it is
-/// given up while the branch keeps moving.
+/// given up while the branch keeps moving: someone pushing by hand wins one.
 pub const ATTEMPTS: usize = 3;
 /// The commit's author and committer.
 pub const NAME: &str = "wifi-controller";
@@ -41,6 +41,8 @@ pub struct Repo {
 pub enum Error {
     /// A git command failed: what it was, and why.
     Git(String),
+    /// The clone's file could not be written.
+    Io(String),
     /// The change itself was refused (by the edit).
     Edit(String),
     /// Every push was turned down: the branch kept moving.
@@ -50,7 +52,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Git(e) | Self::Edit(e) => f.write_str(e),
+            Self::Git(e) | Self::Io(e) | Self::Edit(e) => f.write_str(e),
             Self::Rejected => write!(
                 f,
                 "the push was turned down {ATTEMPTS} times: the branch kept moving"
@@ -99,9 +101,11 @@ impl Repo {
         self.git().ok(parent, &args).map(drop).map_err(Error::Git)
     }
 
-    /// Brings the remote branch in.
+    /// Brings the remote branch in, from where the remote is now: the clone
+    /// may have been made of another.
     pub fn fetch(&self) -> Result<(), Error> {
         self.ensure()?;
+        self.here(&["remote", "set-url", "origin", &self.remote.url])?;
         self.here(&["fetch", "--quiet", "origin", &self.branch])
             .map(drop)
     }
@@ -157,7 +161,7 @@ impl Repo {
             let (_, text) = self.read()?;
             let next = edit(&text).map_err(Error::Edit)?;
             let file = self.path.join(&self.file);
-            fs::write(&file, next).map_err(|e| Error::Git(format!("{}: {e}", file.display())))?;
+            fs::write(&file, next).map_err(|e| Error::Io(format!("{}: {e}", file.display())))?;
             self.here(&["add", "--", &self.file])?;
             self.here(&["commit", "--quiet", "--no-verify", "-m", message])?;
             let push = self

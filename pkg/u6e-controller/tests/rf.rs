@@ -295,6 +295,38 @@ fn a_push_the_remote_refuses_is_not_tried_again() {
     assert_eq!(git_in(&repo.path, &["status", "--porcelain"]), "");
 }
 
+/// The site's repository moved: the clone made of the old one reads and
+/// pushes to where the configuration says it is.
+#[test]
+fn a_clone_follows_its_remote() {
+    let (old, new) = (Scratch::new(), Scratch::new());
+    let mut repo = old.repo();
+    repo.fetch().unwrap();
+    new.push_other(FILE, &SITE.replace("country: ZZ", "country: ZY"));
+    repo.remote.url = new.remote().display().to_string();
+    repo.fetch().unwrap();
+    assert!(repo.read().unwrap().1.contains("country: ZY"));
+    repo.land(edit, "wifi: one change\n").unwrap();
+    assert_eq!(old.log(), ["the site"]);
+    assert_eq!(new.log(), ["wifi: one change", "meanwhile", "the site"]);
+}
+
+/// The clone's own disk failing is not the remote's fault.
+#[test]
+fn a_file_that_cannot_be_written_is_told_apart() {
+    let s = Scratch::new();
+    let repo = s.repo();
+    let text = |t: &str| {
+        // In the file's place, something no write replaces.
+        fs::remove_file(repo.path.join(FILE)).unwrap();
+        fs::create_dir(repo.path.join(FILE)).unwrap();
+        edit(t)
+    };
+    let landed = repo.land(text, "x\n");
+    assert!(matches!(landed, Err(git::Error::Io(_))), "{landed:?}");
+    assert_eq!(s.log(), ["the site"]);
+}
+
 #[test]
 fn an_edit_refused_lands_nothing() {
     let s = Scratch::new();
