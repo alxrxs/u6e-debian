@@ -430,9 +430,12 @@ impl Engine {
         manifest: &str,
     ) -> Result<(Option<Adding>, OwnedMutexGuard<()>), String> {
         let held = Arc::clone(&self.0.adding).lock_owned().await;
-        let aps: Vec<&str> = self.0.targets.keys().map(String::as_str).collect();
-        let adding = self.0.images.add(id, manifest, &aps)?;
-        Ok((adding, held))
+        let (inner, id, manifest) = (Arc::clone(&self.0), id.to_owned(), manifest.to_owned());
+        let adding = spawn_blocking(move || {
+            let aps: Vec<&str> = inner.targets.keys().map(String::as_str).collect();
+            inner.images.add(&id, &manifest, &aps)
+        });
+        Ok((adding.await.map_err(|e| e.to_string())??, held))
     }
 
     /// Keeps the image `adding` brought, then prunes; what it says.
@@ -454,21 +457,21 @@ impl Engine {
     async fn prune(&self) {
         let needed = self.0.state.read().images_needed();
         let (images, keep) = (self.0.images.clone(), self.0.settings.keep);
-        let pruned = spawn_blocking(move || {
-            let removed = images.prune(&needed, keep)?;
-            Ok::<_, std::io::Error>((removed, images.index()?))
-        })
-        .await;
-        match pruned {
-            Ok(Ok((removed, index))) => {
-                let mut state = self.0.state.write();
-                for id in removed {
-                    state.record_deploy("image", None, None, true, format!("{id} pruned"));
-                }
-                state.set_kept(index);
-            }
-            Ok(Err(e)) => eprintln!("u6e-controller: the kept images: {e}"),
-            Err(e) => eprintln!("u6e-controller: the kept images: {e}"),
+        let pruned = spawn_blocking(move || (images.prune(&needed, keep), images.index())).await;
+        let ((removed, mut failed), index) = match pruned {
+            Ok(p) => p,
+            Err(e) => return eprintln!("u6e-controller: the kept images: {e}"),
+        };
+        let mut state = self.0.state.write();
+        for id in removed {
+            state.record_deploy("image", None, None, true, format!("{id} pruned"));
+        }
+        match index {
+            Ok(index) => state.set_kept(index),
+            Err(e) => failed.push(e),
+        }
+        for e in failed {
+            eprintln!("u6e-controller: the kept images: {e}");
         }
     }
 }

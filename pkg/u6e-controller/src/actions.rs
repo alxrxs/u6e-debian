@@ -550,24 +550,6 @@ mod tests {
     }
 
     #[test]
-    fn an_image_is_named_by_one_plain_path_component() {
-        assert!(image_name("20261025-120000-abc1234-def5678-ap1"));
-        for bad in [
-            "",
-            ".",
-            "..",
-            ".hidden",
-            "a/b",
-            "../ap1",
-            "a b",
-            "ä",
-            &"a".repeat(129),
-        ] {
-            assert!(!image_name(bad), "{bad}");
-        }
-    }
-
-    #[test]
     fn the_admin_group_is_one_of_the_listed_groups() {
         let g = |v: &'static str| headers(&[(GROUPS_HEADER, v)]);
         assert!(is_admin(&g("wifi-admins"), "wifi-admins"));

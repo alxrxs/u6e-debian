@@ -27,8 +27,10 @@ use u6e_proto::mac;
 
 /// The files a staging boots, in the order it stages them.
 pub const PAYLOADS: [&str; 4] = ["shim.bin", "u6e.dtb", "u6e.initrd", "Image"];
-/// The largest `MANIFEST` read.
+/// The largest `MANIFEST` read: a real one is a few kB.
 pub const MANIFEST_MAX: usize = 64 * 1024;
+/// The longest an image's name may be: a build's is about 50.
+const ID_MAX: usize = 128;
 /// The most an image's files may hold together: a real one is under 100 MB.
 pub const IMAGE_MAX: u64 = 256 * 1024 * 1024;
 
@@ -36,7 +38,7 @@ pub const IMAGE_MAX: u64 = 256 * 1024 * 1024;
 /// digits, `.`, `_` and `-`, not starting with a dot.
 pub fn image_name(id: &str) -> bool {
     let ok = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
-    (1..=128).contains(&id.len()) && !id.starts_with('.') && id.chars().all(ok)
+    (1..=ID_MAX).contains(&id.len()) && !id.starts_with('.') && id.chars().all(ok)
 }
 
 /// The AP a `MANIFEST` names: the first word of its `ap:` line.
@@ -95,25 +97,36 @@ pub struct Images {
     dir: PathBuf,
 }
 
-/// The SHA-256 of what `r` holds, at most `max` bytes; `None` past it.
-fn sha256_of(mut r: impl Read, max: u64) -> io::Result<Option<[u8; 32]>> {
+/// The SHA-256 of what `r` holds, which counts off `left`; `None` when that
+/// is more.
+fn sha256_of(mut r: impl Read, left: &mut u64) -> io::Result<Option<[u8; 32]>> {
     let mut ctx = digest::Context::new(&digest::SHA256);
     let mut buf = vec![0; 1 << 16];
-    let mut total = 0u64;
     loop {
         let n = r.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        total += n as u64;
-        if total > max {
-            return Ok(None);
+        match left.checked_sub(n as u64) {
+            Some(rest) => *left = rest,
+            None => return Ok(None),
         }
         ctx.update(&buf[..n]);
     }
     let mut h = [0; 32];
     h.copy_from_slice(ctx.finish().as_ref());
     Ok(Some(h))
+}
+
+/// The text of a `MANIFEST`; why it can be none.
+pub fn read_manifest(f: File) -> Result<String, String> {
+    let mut text = String::new();
+    let read = f.take(MANIFEST_MAX as u64 + 1).read_to_string(&mut text);
+    read.map_err(|e| format!("MANIFEST: {e}"))?;
+    if text.len() > MANIFEST_MAX {
+        return Err("the MANIFEST is too long to be one".into());
+    }
+    Ok(text)
 }
 
 /// A regular file at `p`, opened without following a link.
@@ -152,10 +165,7 @@ impl Images {
     }
 
     fn manifest(&self, id: &str) -> Option<String> {
-        let mut text = String::new();
-        let f = open_file(&self.dir.join(id).join("MANIFEST")).ok()?;
-        f.take(MANIFEST_MAX as u64).read_to_string(&mut text).ok()?;
-        Some(text)
+        read_manifest(open_file(&self.dir.join(id).join("MANIFEST")).ok()?).ok()
     }
 
     /// Every kept image by the AP it is for, oldest first.
@@ -197,9 +207,10 @@ impl Images {
             dir: self.dir.join(id),
             files: listed(&manifest).map_err(|e| format!("{id}: {e}"))?,
         };
+        let mut left = IMAGE_MAX;
         for (name, want) in &kept.files {
             let sha = open_file(&kept.file(name))
-                .and_then(|f| sha256_of(f, IMAGE_MAX))
+                .and_then(|f| sha256_of(f, &mut left))
                 .map_err(|e| format!("{id}/{name}: {e}"))?;
             if sha.as_ref() != Some(want) {
                 return Err(format!("{id}/{name} is not the file its MANIFEST lists"));
@@ -254,19 +265,28 @@ impl Images {
     }
 
     /// Removes every image but those of `keep` and the newest `newest` of
-    /// each AP; the ids removed.
-    pub fn prune(&self, keep: &BTreeSet<String>, newest: usize) -> io::Result<Vec<String>> {
-        let mut removed = Vec::new();
-        for ids in self.index()?.into_values() {
+    /// each AP; the ids gone, and what kept others of them, or their files,
+    /// from going.
+    pub fn prune(&self, keep: &BTreeSet<String>, newest: usize) -> (Vec<String>, Vec<io::Error>) {
+        let (mut removed, mut failed) = (Vec::new(), Vec::new());
+        let index = self.index().unwrap_or_else(|e| {
+            failed.push(e);
+            BTreeMap::new()
+        });
+        for ids in index.into_values() {
             let old = ids.len().saturating_sub(newest);
             for id in ids.into_iter().take(old).filter(|id| !keep.contains(id)) {
                 let aside = self.dir.join(format!(".{id}.pruning"));
-                fs::rename(self.dir.join(&id), &aside)?;
-                fs::remove_dir_all(&aside)?;
-                removed.push(id);
+                match fs::rename(self.dir.join(&id), &aside) {
+                    Ok(()) => {
+                        removed.push(id);
+                        failed.extend(fs::remove_dir_all(&aside).err());
+                    }
+                    Err(e) => failed.push(e),
+                }
             }
         }
-        Ok(removed)
+        (removed, failed)
     }
 }
 
@@ -302,11 +322,11 @@ impl Adding {
         let Some((name, want)) = self.files.get(self.next).cloned() else {
             return Err("more than the MANIFEST lists".into());
         };
+        let (mut f, mut ctx) = match self.current.take() {
+            Some(c) => c,
+            None => (self.create(&name)?, digest::Context::new(&digest::SHA256)),
+        };
         if bytes.is_empty() {
-            let (f, ctx) = match self.current.take() {
-                Some(c) => c,
-                None => (self.create(&name)?, digest::Context::new(&digest::SHA256)),
-            };
             f.sync_all().map_err(|e| format!("{name}: {e}"))?;
             if ctx.finish().as_ref() != want {
                 return Err(format!("{name} is not the file the MANIFEST lists"));
@@ -318,15 +338,9 @@ impl Adding {
         if self.total > IMAGE_MAX {
             return Err(format!("its files hold more than {IMAGE_MAX} B"));
         }
-        if self.current.is_none() {
-            let f = self.create(&name)?;
-            self.current = Some((f, digest::Context::new(&digest::SHA256)));
-        }
-        let Some((f, ctx)) = self.current.as_mut() else {
-            return Err("no file".into());
-        };
         ctx.update(bytes);
         f.write_all(bytes).map_err(|e| format!("{name}: {e}"))?;
+        self.current = Some((f, ctx));
         Ok(false)
     }
 
@@ -473,9 +487,57 @@ pub(crate) mod tests {
             add(&images, id, ap).unwrap();
         }
         let keep = BTreeSet::from(["1-ap1".to_owned()]);
-        assert_eq!(images.prune(&keep, 3).unwrap(), ["2-ap1"]);
+        let (removed, failed) = images.prune(&keep, 3);
+        assert_eq!(removed, ["2-ap1"]);
+        assert!(failed.is_empty(), "{failed:?}");
         let index = images.index().unwrap();
         assert_eq!(index["ap1"], ["1-ap1", "3-ap1", "4-ap1", "5-ap1"]);
         assert_eq!(index["ap2"], ["1-ap2"]);
+    }
+
+    /// An image that cannot be removed keeps no other from going, and what
+    /// went is told with why it did not.
+    #[test]
+    fn a_prune_goes_past_what_it_cannot_remove() {
+        let t = TestDir::new();
+        let dir = t.path().join("images");
+        let images = Images::open(&dir).unwrap();
+        for id in ["1-ap1", "2-ap1", "3-ap1"] {
+            add(&images, id, "ap1").unwrap();
+        }
+        // What an earlier prune left, in the way of the rename.
+        fs::create_dir_all(dir.join(".1-ap1.pruning/left")).unwrap();
+        let (removed, failed) = images.prune(&BTreeSet::new(), 1);
+        assert_eq!((removed, failed.len()), (vec!["2-ap1".to_owned()], 1));
+        assert_eq!(images.index().unwrap()["ap1"], ["1-ap1", "3-ap1"]);
+    }
+
+    #[test]
+    fn an_image_is_named_by_one_plain_path_component() {
+        assert!(image_name("20261025-120000-abc1234-def5678-ap1"));
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "a/b",
+            "../ap1",
+            "a b",
+            "ä",
+            &"a".repeat(ID_MAX + 1),
+        ] {
+            assert!(!image_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_is_read_whole_or_refused() {
+        let t = TestDir::new();
+        let path = t.path().join("MANIFEST");
+        let read = || read_manifest(File::open(&path).unwrap());
+        fs::write(&path, "x".repeat(MANIFEST_MAX)).unwrap();
+        assert_eq!(read().map(|m| m.len()), Ok(MANIFEST_MAX));
+        fs::write(&path, "x".repeat(MANIFEST_MAX + 1)).unwrap();
+        assert!(read().is_err());
     }
 }

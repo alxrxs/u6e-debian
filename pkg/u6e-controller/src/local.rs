@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 use u6e_proto::config::config_sha256;
 use u6e_proto::mac;
@@ -22,7 +23,7 @@ use u6e_proto::msg::{ConfigApplied, RadioConfig};
 
 use crate::accept_failed;
 use crate::frames;
-use crate::images::{self, MANIFEST_MAX, image_name};
+use crate::images::{self, image_name};
 use crate::policy::Store;
 use crate::rollout::Engine;
 use crate::state::{Shared, mechanism_name};
@@ -194,10 +195,19 @@ async fn add(engine: &Engine, conn: &mut UnixStream, id: &str, manifest: &str) -
             Ok(Err(e)) => return done(false, format!("the image did not come whole: {e}")),
             Err(_) => return done(false, "the image stopped coming".into()),
         };
-        match adding.chunk(&chunk) {
-            Ok(false) => {}
-            Ok(true) => break,
-            Err(why) => return done(false, why),
+        // Off the runtime: a file of the image is synced as it ends.
+        let taken = spawn_blocking(move || {
+            let taken = adding.chunk(&chunk);
+            (adding, taken)
+        });
+        match taken.await {
+            Ok((rest, Ok(false))) => adding = rest,
+            Ok((whole, Ok(true))) => {
+                adding = whole;
+                break;
+            }
+            Ok((_, Err(why))) => return done(false, why),
+            Err(e) => return done(false, e.to_string()),
         }
     }
     match engine.added(adding).await {
@@ -280,11 +290,8 @@ pub async fn add_image(socket: &Path, dir: &Path) -> Result<String, String> {
         .and_then(|n| n.to_str())
         .filter(|n| image_name(n))
         .ok_or_else(|| format!("{} is not named as a kept image", dir.display()))?;
-    let manifest = fs::read(dir.join("MANIFEST")).map_err(|e| format!("MANIFEST: {e}"))?;
-    if manifest.len() > MANIFEST_MAX {
-        return Err("the MANIFEST is too long to be one".into());
-    }
-    let manifest = String::from_utf8(manifest).map_err(|_| "the MANIFEST is not text")?;
+    let manifest = fs::File::open(dir.join("MANIFEST")).map_err(|e| format!("MANIFEST: {e}"))?;
+    let manifest = images::read_manifest(manifest)?;
     let files = images::listed(&manifest)?;
     let mut conn = connect(socket).await?;
     let fail = |e: io::Error| format!("the controller: {e}");
