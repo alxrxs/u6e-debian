@@ -450,7 +450,7 @@ dtim_period=3
 member_of_colocated_6ghz_ess=1
 nas_identifier=192.0.2.16-wlan6-1
 EOF
-echo 20 > /run/u6e-wifi/wlan24.txpower; echo 23 > /run/u6e-wifi/wlan5.txpower; echo 23 > /run/u6e-wifi/wlan6.txpower
+echo 22 > /run/u6e-wifi/wlan24.txpower; echo 26 > /run/u6e-wifi/wlan5.txpower; echo 26 > /run/u6e-wifi/wlan6.txpower
 }
 prepare() {
 mkdir -p /run/hostapd-u6e && chmod 700 /run/hostapd-u6e && rm -f /run/hostapd-u6e/*.conf /run/hostapd-u6e/*.vlan

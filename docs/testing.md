@@ -60,7 +60,8 @@ test/ap-image.sh
 - no BSS offers WNM sleep mode;
 - every radio has the country (802.11d), and only the 5 and 6 GHz ones have the 802.11h options;
 - an `ent` SSID sets transition disable only with the option `td`, which no other kind takes;
-- the OCE IP subnet identifier is the same on every access point of a site and differs between VLANs and between sites.
+- the OCE IP subnet identifier is the same on every access point of a site and differs between VLANs and between sites;
+- the lines that install the radios' configurations are those of the script the controller's tests read (`pkg/u6e-controller/tests/fixtures/u6e-wifi.sh`).
 
 ```sh
 test/wifi-up.sh

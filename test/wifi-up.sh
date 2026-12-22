@@ -39,6 +39,11 @@ example=$(render) || { echo "FAIL: site.conf.example does not render"; exit 1; }
 for b in 24 5 6; do
 	check "wlan$b has a BSS" 1 "$(conf $b <<<"$example" | grep -c '^interface=')"
 done
+# frame: the lines of the script on stdin that install the configurations,
+# without what is in them.
+frame() { sed -n '/^install_confs() {$/,/^}$/p' | sed "/<<'EOF'\$/,/^EOF\$/{/EOF/!d}"; }
+check "the controller's tests read a script of this shape" "$(frame <<<"$example")" \
+	"$(frame < "$repo/pkg/u6e-controller/tests/fixtures/u6e-wifi.sh")"
 check "no BSS offers WNM sleep mode, which the driver has no state for" 0 \
 	"$(grep -c '^wnm_sleep_mode=1' <<<"$example")"
 for b in 24 5 6; do

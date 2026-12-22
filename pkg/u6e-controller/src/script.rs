@@ -8,16 +8,9 @@
 
 use u6e_proto::msg::{Band, RadioConfig};
 
-const DIR: &str = "/run/u6e-wifi/wlan";
+use crate::rf::channels::{BANDS, from_site_key as band};
 
-fn band(name: &str) -> Option<Band> {
-    match name {
-        "24" => Some(Band::B24),
-        "5" => Some(Band::B5),
-        "6" => Some(Band::B6),
-        _ => None,
-    }
-}
+const DIR: &str = "/run/u6e-wifi/wlan";
 
 /// Every radio's configuration in `script`, in band order.
 pub fn radios(script: &str) -> Result<Vec<RadioConfig>, String> {
@@ -65,6 +58,9 @@ pub fn radios(script: &str) -> Result<Vec<RadioConfig>, String> {
                     });
                 let (dbm, b) =
                     power.ok_or_else(|| format!("line {}: not a radio's power", n + 1))?;
+                if powers.iter().any(|(x, _)| *x == b) {
+                    return Err(format!("line {}: a radio's power twice", n + 1));
+                }
                 powers.push((b, dbm));
             }
         } else {
@@ -72,7 +68,7 @@ pub fn radios(script: &str) -> Result<Vec<RadioConfig>, String> {
         }
     }
     let mut out = Vec::new();
-    for b in [Band::B24, Band::B5, Band::B6] {
+    for b in BANDS {
         let text = texts
             .iter()
             .position(|(x, _)| *x == b)
@@ -110,7 +106,7 @@ mod tests {
     fn the_radios_of_a_rendered_script() {
         let radios = radios(SCRIPT).unwrap();
         let bands: Vec<_> = radios.iter().map(|r| (r.radio, r.txpower_dbm)).collect();
-        assert_eq!(bands, [(Band::B24, 20), (Band::B5, 23), (Band::B6, 23)]);
+        assert_eq!(bands, [(Band::B24, 22), (Band::B5, 26), (Band::B6, 26)]);
         for (r, iface) in radios.iter().zip(["wlan24", "wlan5", "wlan6"]) {
             assert!(
                 r.text.starts_with(&format!("interface={iface}\n")),
@@ -140,6 +136,10 @@ mod tests {
             (
                 format!("{head}{conf}{conf}{power}}}\n"),
                 "a radio's file twice",
+            ),
+            (
+                format!("{head}{conf}{power}{power}}}\n"),
+                "a radio's power twice",
             ),
             (
                 format!("{head}cat > /run/u6e-wifi/wlan7.conf <<'EOF'\nEOF\n}}\n"),
