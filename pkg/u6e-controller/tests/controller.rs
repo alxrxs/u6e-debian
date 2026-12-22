@@ -4200,7 +4200,7 @@ fn a_step_that_cannot_be_saved_is_not_taken() {
     assert_eq!(result["outcome"], "failed", "{result}");
     assert_eq!(
         result["detail"],
-        "the policy file could not be saved, so the health gate was not taken"
+        "the policy file could not be saved, so the step \"gate\" was not taken"
     );
     assert!(step_of(&r, id) != "gate");
     let (status, v) = upgrade(&r, "ap1", "img-2-slow-ap1");
@@ -4475,7 +4475,11 @@ fn a_gate_resumed_with_no_ap_back_is_rolled_back() {
     fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
     let started = Instant::now();
     let r = managed(timing, dir.path(), 420, Arc::clone(&stage));
-    assert_eq!(wait_result(&r, id)["outcome"], "rolled_back");
+    assert_eq!(
+        wait_result(&r, id),
+        json!({"outcome": "rolled_back",
+               "detail": "no healthy gate in 1s since the restart; img-1-ap1 is staged again"})
+    );
     assert!(started.elapsed() >= Duration::from_millis(1400));
     assert_eq!(
         *stage.staged.lock().unwrap(),

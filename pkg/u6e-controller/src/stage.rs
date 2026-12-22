@@ -127,14 +127,22 @@ pub struct Waits {
     pub poll: Duration,
 }
 
-impl Default for Waits {
-    fn default() -> Self {
-        Waits {
-            settle: Duration::from_secs(30),
-            stock: Duration::from_secs(400),
-            image: Duration::from_secs(600),
-            poll: Duration::from_secs(10),
-        }
+impl Waits {
+    /// The access points': `boot/stage.sh` waits as long.
+    pub const AP: Waits = Waits {
+        settle: secs(30),
+        stock: secs(400),
+        image: secs(600),
+        poll: secs(10),
+    };
+
+    /// The longest a staging waits for the AP to come back: from its image to
+    /// stock, and from there to the image.
+    pub const fn reboots(&self) -> Duration {
+        self.settle
+            .saturating_mul(2)
+            .saturating_add(self.stock)
+            .saturating_add(self.image)
     }
 }
 
@@ -468,7 +476,7 @@ impl Ssh {
     }
 }
 
-fn secs(n: u64) -> Duration {
+const fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
 }
 

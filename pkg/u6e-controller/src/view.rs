@@ -246,12 +246,13 @@ fn rollout(r: &Rollout, log: usize) -> Value {
 /// A rollout's step, by the name the policy file gives it, and its gate's
 /// deadline.
 fn phase(p: &Phase) -> Value {
+    let mut o = json!({ "step": p.name() });
     match p {
-        Phase::Checking => json!({ "step": "checking" }),
-        Phase::Staging => json!({ "step": "staging" }),
-        Phase::Gate { deadline_ms } => json!({ "step": "gate", "deadline": deadline_ms }),
-        Phase::RollingBack { why } => json!({ "step": "rolling_back", "why": why }),
+        Phase::Checking | Phase::Staging => {}
+        Phase::Gate { deadline_ms } => o["deadline"] = (*deadline_ms).into(),
+        Phase::RollingBack { why } => o["why"] = why.as_str().into(),
     }
+    o
 }
 
 /// Every AP's configuration, by AP, as `config_of` shows it.

@@ -110,6 +110,18 @@ pub enum Phase {
     RollingBack { why: String },
 }
 
+impl Phase {
+    /// The step as the policy file, the API and a rollout's log name it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Phase::Checking => "checking",
+            Phase::Staging => "staging",
+            Phase::Gate { .. } => "gate",
+            Phase::RollingBack { .. } => "rolling_back",
+        }
+    }
+}
+
 /// One image rollout, from an admin's request to its end.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -535,6 +547,22 @@ mod tests {
         }
         let unknown = serde_json::from_value::<Outcome>("aborted".into());
         assert_eq!(unknown.unwrap(), Outcome::Failed);
+    }
+
+    /// A step's name is the policy file's: its value, or the key its values
+    /// are under.
+    #[test]
+    fn a_step_is_spelled_one_way() {
+        for p in [
+            Phase::Checking,
+            Phase::Staging,
+            Phase::Gate { deadline_ms: 1 },
+            Phase::RollingBack { why: "x".into() },
+        ] {
+            let v = serde_json::to_value(&p).unwrap();
+            let key = v.as_object().and_then(|o| o.keys().next());
+            assert_eq!(v.as_str().or(key.map(String::as_str)), Some(p.name()));
+        }
     }
 
     #[test]

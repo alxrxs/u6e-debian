@@ -519,7 +519,7 @@ With `[rollouts]` (without it, `address` is not needed):
 | Step | Behaviour |
 |---|---|
 | Check | Both images (the new one, and the one it runs as its way back, which must also be kept) are checked against their `MANIFEST`s |
-| Stage | Over SSH as the controller's own user: into stock, write only the changed 64 KiB chunks of each payload (checked), map their ext4 extents, arm one CRC-gated self-disarming boot, reboot. A fixed few commands, each bounded; 45 minutes in all. |
+| Stage | Over SSH as the controller's own user: into stock, write only the changed 64 KiB chunks of each payload (checked), map their ext4 extents, arm one CRC-gated self-disarming boot, reboot. A fixed few commands, each bounded; 48 minutes in all. |
 | Gate | Healthy once a new session runs the image with as many radios up as before (at least one) and, if the site had clients, at least half as many on any access point. Fails at once on another protocol. `gate_secs` (7 minutes) to pass. |
 | Roll back | The image it ran before is staged again when the gate fails or times out, or the staging fails part way. If that fails too, the rollout ends failed. |
 

@@ -45,18 +45,23 @@ use tokio::time::{sleep, timeout};
 
 use crate::images::{Adding, Images, Kept};
 use crate::policy::{Outcome, Phase, Store, Verdict};
-use crate::stage::{Credentials, Stage, Staged, Target};
+use crate::stage::{Credentials, Stage, Staged, Target, Waits};
 use crate::state::Shared;
 use crate::time::now_ms;
 
-/// The longest gate.
+/// The longest gate: an AP that takes longer than half an hour to come back
+/// will not.
 pub const GATE_MAX: Duration = Duration::from_secs(30 * 60);
-/// The longest a staging may take: `boot/stage.sh` waits up to 400 s for
-/// stock and 600 s for the image, around the payloads' writes.
-pub const STAGE_MAX: Duration = Duration::from_secs(45 * 60);
-/// How often a gate's verdict is looked for.
+/// The longest a staging's payloads may take to be compared, written and
+/// checked over SSH: minutes, when every chunk changed.
+const WRITES_MAX: Duration = Duration::from_secs(30 * 60);
+/// The longest a staging may take, once the AP answers.
+pub const STAGE_MAX: Duration = Waits::AP.reboots().saturating_add(WRITES_MAX);
+/// How often a gate's verdict is looked for: one look at the state, and an
+/// admin watching sees it end at once.
 const POLL: Duration = Duration::from_millis(250);
-/// The waits before each try of a policy save.
+/// The waits before each try of a policy save: a full disk does not empty in
+/// a second, a slow one answers.
 const SAVE_TRIES: [Duration; 3] = [
     Duration::ZERO,
     Duration::from_millis(500),
@@ -143,16 +148,6 @@ impl File {
                 known_hosts: self.known_hosts,
             },
         })
-    }
-}
-
-/// What a log line calls `phase`.
-fn phase_name(phase: &Phase) -> &'static str {
-    match phase {
-        Phase::Checking => "check",
-        Phase::Staging => "staging",
-        Phase::Gate { .. } => "health gate",
-        Phase::RollingBack { .. } => "rollback",
     }
 }
 
@@ -291,9 +286,7 @@ impl Engine {
                     };
                     match self.stage(id, &r.ap, &r.image_id, wait).await {
                         Staged::Done => {
-                            let gate =
-                                u64::try_from(self.0.settings.gate.as_millis()).unwrap_or(u64::MAX);
-                            let deadline_ms = now_ms().saturating_add(gate);
+                            let deadline_ms = now_ms() + self.0.settings.gate.as_millis() as u64;
                             Next::Phase(Phase::Gate { deadline_ms })
                         }
                         Staged::Untouched(why) if !resumed => Next::End(Outcome::Refused, why),
@@ -305,11 +298,12 @@ impl Engine {
                     }
                 }
                 Phase::Gate { deadline_ms } => {
-                    let wait = Duration::from_millis(deadline_ms.saturating_sub(now_ms()));
-                    let wait = if resumed {
-                        wait.max(self.0.resume)
+                    let left = Duration::from_millis(deadline_ms.saturating_sub(now_ms()));
+                    let (wait, given) = if resumed {
+                        let wait = left.max(self.0.resume);
+                        (wait, format!("{}s since the restart", wait.as_secs()))
                     } else {
-                        wait
+                        (left, format!("{:?}", self.0.settings.gate))
                     };
                     self.log(
                         id,
@@ -324,7 +318,7 @@ impl Engine {
                             why: format!("unhealthy: {}", v.detail),
                         }),
                         None => Next::Phase(Phase::RollingBack {
-                            why: format!("no healthy gate in {:?}", self.0.settings.gate),
+                            why: format!("no healthy gate in {given}"),
                         }),
                     }
                 }
@@ -347,7 +341,7 @@ impl Engine {
             resumed = false;
             match next {
                 Next::Phase(phase) => {
-                    let step = phase_name(&phase);
+                    let step = phase.name();
                     self.0.state.write().set_phase(id, phase);
                     if !self.save().await {
                         // Untaken, a step a restart would not know of.
@@ -358,7 +352,7 @@ impl Engine {
                             Outcome::Failed
                         };
                         let why = format!(
-                            "the policy file could not be saved, so the {step} was not taken"
+                            "the policy file could not be saved, so the step {step:?} was not taken"
                         );
                         self.0.state.write().rollout_end(id, outcome, why);
                         self.save().await;
@@ -395,9 +389,10 @@ impl Engine {
         };
         let log = |line: String| self.log(id, line);
         let staging = self.0.stager.stage(target, &kept, wait, &log);
-        match timeout(STAGE_MAX + wait, staging).await {
+        let most = STAGE_MAX + wait;
+        match timeout(most, staging).await {
             Ok(staged) => staged,
-            Err(_) => Staged::Failed(format!("the staging took longer than {STAGE_MAX:?}")),
+            Err(_) => Staged::Failed(format!("the staging took longer than {most:?}")),
         }
     }
 

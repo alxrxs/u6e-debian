@@ -257,8 +257,7 @@ pub async fn start(
                 (ap.clone(), target)
             });
             let (state, policy) = (state.clone(), store.clone());
-            let ssh =
-                || -> Arc<dyn Stage> { Arc::new(Ssh::new(settings.ssh.clone(), Waits::default())) };
+            let ssh = || -> Arc<dyn Stage> { Arc::new(Ssh::new(settings.ssh.clone(), Waits::AP)) };
             let stager = stager.unwrap_or_else(ssh);
             Engine::new(
                 state,
