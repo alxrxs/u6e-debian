@@ -1,4 +1,4 @@
-From fbe4c9b1c4a887c8c4711e87528d897c18fb2464 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrei-Alexandru Bleortu <me@andrei-z.com>
 Date: Sat, 3 Oct 2026 22:00:13 +0300
 Subject: [PATCH] WNM: Include a candidate list when answering a BSS TM Query
@@ -21,15 +21,27 @@ database is kept; otherwise channels the STA reported as non-operable
 renumbered from 255. With a list, the request stays valid for 255 TBTTs
 instead of one, so that the STA has time to scan the candidates.
 
+The AP is also to evaluate the BSSs a STA proposes in its query or
+response (11.21.7.3). Rank the ones in the list of the query above the
+other BSSs without a preference of the network's own, in the order the
+STA prefers them. A proposed BSS that the database does not have is not
+listed, since the AP cannot tell whether it belongs to the ESS. The list
+in a response is not the last word before a request hostapd makes itself
+(it makes one only to answer the next query), so add it to the BSS-TM-RESP
+event, as BSS-TM-QUERY has it, for what sends requests with BSS_TM_REQ.
+
+The preference subelement is placed by its ID among the subelements that
+the neighbor report has (9.4.3).
+
 Assisted-by: LLM
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 ---
- src/ap/wnm_ap.c         | 156 +++++++++++++++++++++++++++++++++++++++-
- tests/hwsim/test_wnm.py |  33 +++++++++
- 2 files changed, 187 insertions(+), 2 deletions(-)
+ src/ap/wnm_ap.c         | 270 +++++++++++++++++++++++++++++++++++++---
+ tests/hwsim/test_wnm.py | 113 +++++++++++++++++
+ 2 files changed, 363 insertions(+), 20 deletions(-)
 
 diff --git a/src/ap/wnm_ap.c b/src/ap/wnm_ap.c
-index 37c85f851..2c8511b1c 100644
+index 37c85f851..2d2e781ee 100644
 --- a/src/ap/wnm_ap.c
 +++ b/src/ap/wnm_ap.c
 @@ -11,6 +11,7 @@
@@ -40,7 +52,7 @@ index 37c85f851..2c8511b1c 100644
  #include "common/wpa_ctrl.h"
  #include "common/ocv.h"
  #include "ap/hostapd.h"
-@@ -379,6 +380,146 @@ static void ieee802_11_rx_wnmsleep_req(struct hostapd_data *hapd,
+@@ -379,18 +380,217 @@ static void ieee802_11_rx_wnmsleep_req(struct hostapd_data *hapd,
  }
  
  
@@ -93,21 +105,94 @@ index 37c85f851..2c8511b1c 100644
 +
 +
 +/*
++ * The STA's own preference for a BSS: 1..255 from the BSS Transition Candidate
++ * List Entries field cand of its query, 0 for a BSS that is not in the list.
++ */
++static int wnm_bss_tm_sta_pref(const u8 *cand, size_t cand_len,
++			       const u8 *bssid)
++{
++	const struct element *elem;
++	const u8 *sub;
++
++	for_each_element_id(elem, WLAN_EID_NEIGHBOR_REPORT, cand, cand_len) {
++		if (elem->datalen < 13 || !ether_addr_equal(elem->data, bssid))
++			continue;
++		sub = get_ie(elem->data + 13, elem->datalen - 13,
++			     WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE);
++		return sub && sub[1] >= 1 && sub[2] ? sub[2] : 1;
++	}
++
++	return 0;
++}
++
++
++/* Copy the subelements of a neighbor report with IDs from first to last */
++static u8 * wnm_bss_tm_add_subelems(u8 *pos, const struct wpabuf *nr,
++				    u8 first, u8 last)
++{
++	const struct element *sub;
++
++	for_each_element(sub, wpabuf_head_u8(nr) + 13, wpabuf_len(nr) - 13) {
++		if (sub->id < first || sub->id > last)
++			continue;
++		os_memcpy(pos, sub, 2 + sub->datalen);
++		pos += 2 + sub->datalen;
++	}
++
++	return pos;
++}
++
++
++/*
++ * Add a Neighbor Report element with a BSS Transition Candidate Preference
++ * subelement, which replaces one in nr. Subelements are ordered by their IDs
++ * (IEEE Std 802.11-2024, 9.4.3).
++ */
++static u8 * wnm_bss_tm_add_candidate(u8 *pos, const u8 *end,
++				     const struct wpabuf *nr, u8 pref)
++{
++	u8 *elem = pos;
++
++	if (wpabuf_len(nr) + 3 > 255 ||
++	    (size_t) (end - pos) < 2 + wpabuf_len(nr) + 3)
++		return pos;
++
++	*pos++ = WLAN_EID_NEIGHBOR_REPORT;
++	pos++; /* Length */
++	os_memcpy(pos, wpabuf_head(nr), 13);
++	pos += 13;
++	pos = wnm_bss_tm_add_subelems(
++		pos, nr, 0, WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE - 1);
++	*pos++ = WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE;
++	*pos++ = 1;
++	*pos++ = pref;
++	pos = wnm_bss_tm_add_subelems(
++		pos, nr, WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE + 1, 255);
++	elem[1] = pos - elem - 2;
++
++	return pos;
++}
++
++
++/*
 + * BSS Transition Candidate List Entries for a BSS Transition Management
 + * Request that answers a BSS Transition Management Query (IEEE Std
 + * 802.11-2024, 11.21.7.3; Wi-Fi Agile Multiband 3.5.1.2): a Neighbor Report
 + * element for every BSS of this ESS in the neighbor report database, the own
 + * BSS included, each with a BSS Transition Candidate Preference subelement. A
 + * preference configured in the database is used, else one from
-+ * wnm_bss_tm_cand_pref(); the values are then renumbered so that the most
-+ * preferred is 255 and each lower level is one less, 0 staying 0.
++ * wnm_bss_tm_cand_pref(), with the BSSs from the candidate list of the query
++ * (sta_cand) ranked above the others in the order the STA prefers them. The
++ * values are then renumbered so that the most preferred is 255 and each lower
++ * level is one less, 0 staying 0.
 + */
 +static size_t wnm_bss_tm_candidates(struct hostapd_data *hapd,
-+				    struct sta_info *sta, u8 *pos,
++				    struct sta_info *sta, const u8 *sta_cand,
++				    size_t sta_cand_len, u8 *pos,
 +				    size_t max_len)
 +{
 +	struct hostapd_neighbor_entry *nr;
-+	u8 used[256 / 8];
++	u8 used[512 / 8];
 +	bool own = false;
 +	u8 *start = pos;
 +	int pass;
@@ -117,7 +202,6 @@ index 37c85f851..2c8511b1c 100644
 +		dl_list_for_each(nr, &hapd->nr_db,
 +				 struct hostapd_neighbor_entry, list) {
 +			const u8 *nr_pos, *sub;
-+			size_t len;
 +			int pref, v, higher;
 +
 +			if (!nr->nr || wpabuf_len(nr->nr) < 13 ||
@@ -127,17 +211,17 @@ index 37c85f851..2c8511b1c 100644
 +				continue;
 +
 +			nr_pos = wpabuf_head_u8(nr->nr);
-+			len = wpabuf_len(nr->nr);
 +			pref = wnm_bss_tm_cand_pref(hapd, sta, nr_pos);
 +			if (pref < 0)
 +				continue;
-+			sub = get_ie(nr_pos + 13, len - 13,
++			sub = get_ie(nr_pos + 13, wpabuf_len(nr->nr) - 13,
 +				     WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE);
-+			/* Empty: left as it is, another one added */
-+			if (sub && sub[1] < 1)
-+				sub = NULL;
-+			if (sub)
++			if (sub && sub[1] >= 1)
 +				pref = sub[2];
++			else if (pref == 255)
++				pref += wnm_bss_tm_sta_pref(sta_cand,
++							    sta_cand_len,
++							    nr_pos);
 +
 +			if (pass == 0) {
 +				used[pref / 8] |= BIT(pref % 8);
@@ -149,29 +233,14 @@ index 37c85f851..2c8511b1c 100644
 +
 +			/* Renumber: one level below 255 per higher value */
 +			higher = 0;
-+			for (v = pref + 1; pref && v < 256; v++)
++			for (v = pref + 1; pref && v < 512; v++)
 +				if (used[v / 8] & BIT(v % 8))
 +					higher++;
 +			if (pref)
-+				pref = 255 - higher;
++				pref = higher < 255 ? 255 - higher : 1;
 +
-+			if (!sub)
-+				len += 3;
-+			if (len > 255 ||
-+			    (size_t) (pos - start) + 2 + len > max_len)
-+				continue;
-+
-+			*pos++ = WLAN_EID_NEIGHBOR_REPORT;
-+			*pos++ = len;
-+			os_memcpy(pos, nr_pos, wpabuf_len(nr->nr));
-+			if (sub)
-+				pos[sub - nr_pos + 2] = pref;
-+			pos += wpabuf_len(nr->nr);
-+			if (!sub) {
-+				*pos++ = WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE;
-+				*pos++ = 1;
-+				*pos++ = pref;
-+			}
++			pos = wnm_bss_tm_add_candidate(pos, start + max_len,
++						       nr->nr, pref);
 +		}
 +
 +		/* The list has to include the own BSS (Wi-Fi Agile Multiband
@@ -186,8 +255,11 @@ index 37c85f851..2c8511b1c 100644
 +
  static int ieee802_11_send_bss_trans_mgmt_request(struct hostapd_data *hapd,
  						  const u8 *addr,
- 						  u8 dialog_token)
-@@ -386,11 +527,11 @@ static int ieee802_11_send_bss_trans_mgmt_request(struct hostapd_data *hapd,
+-						  u8 dialog_token)
++						  u8 dialog_token,
++						  const u8 *sta_cand,
++						  size_t sta_cand_len)
+ {
  	struct ieee80211_mgmt *mgmt;
  	const u8 *own_addr;
  	struct sta_info *sta;
@@ -201,11 +273,11 @@ index 37c85f851..2c8511b1c 100644
  	if (mgmt == NULL)
  		return -1;
  
-@@ -410,6 +551,17 @@ static int ieee802_11_send_bss_trans_mgmt_request(struct hostapd_data *hapd,
+@@ -410,6 +610,17 @@ static int ieee802_11_send_bss_trans_mgmt_request(struct hostapd_data *hapd,
  	mgmt->u.action.u.bss_tm_req.validity_interval = 1;
  	pos = mgmt->u.action.u.bss_tm_req.variable;
  
-+	cand_len = wnm_bss_tm_candidates(hapd, sta, pos,
++	cand_len = wnm_bss_tm_candidates(hapd, sta, sta_cand, sta_cand_len, pos,
 +					 (u8 *) mgmt + IEEE80211_MAX_MMPDU_SIZE -
 +					 pos);
 +	if (cand_len) {
@@ -219,11 +291,108 @@ index 37c85f851..2c8511b1c 100644
  	wpa_printf(MSG_DEBUG, "WNM: Send BSS Transition Management Request to "
  		   MACSTR " dialog_token=%u req_mode=0x%x disassoc_timer=%u "
  		   "validity_interval=%u",
+@@ -426,6 +637,26 @@ static int ieee802_11_send_bss_trans_mgmt_request(struct hostapd_data *hapd,
+ }
+ 
+ 
++/* BSS Transition Candidate List Entries for an event: " neighbor=<hexdump>",
++ * or NULL without them */
++static char * wnm_cand_event(const u8 *cand, size_t len)
++{
++	static const char prefix[] = " neighbor=";
++	size_t buf_len = sizeof(prefix) + 2 * len;
++	char *buf;
++
++	if (!len)
++		return NULL;
++	buf = os_malloc(buf_len);
++	if (!buf)
++		return NULL;
++	os_memcpy(buf, prefix, sizeof(prefix));
++	wpa_snprintf_hex(buf + sizeof(prefix) - 1,
++			 buf_len - (sizeof(prefix) - 1), cand, len);
++	return buf;
++}
++
++
+ static void ieee802_11_rx_bss_trans_mgmt_query(struct hostapd_data *hapd,
+ 					       const u8 *addr, const u8 *frm,
+ 					       size_t len)
+@@ -433,8 +664,7 @@ static void ieee802_11_rx_bss_trans_mgmt_query(struct hostapd_data *hapd,
+ 	u8 dialog_token, reason;
+ 	const u8 *pos, *end;
+ 	int enabled = hapd->conf->bss_transition;
+-	char *hex = NULL;
+-	size_t hex_len;
++	char *cand;
+ 
+ #ifdef CONFIG_MBO
+ 	if (hapd->conf->mbo_enabled)
+@@ -467,18 +697,13 @@ static void ieee802_11_rx_bss_trans_mgmt_query(struct hostapd_data *hapd,
+ 	wpa_hexdump(MSG_DEBUG, "WNM: BSS Transition Candidate List Entries",
+ 		    pos, end - pos);
+ 
+-	hex_len = 2 * (end - pos) + 1;
+-	if (hex_len > 1) {
+-		hex = os_malloc(hex_len);
+-		if (hex)
+-			wpa_snprintf_hex(hex, hex_len, pos, end - pos);
+-	}
+-	wpa_msg(hapd->msg_ctx, MSG_INFO,
+-		BSS_TM_QUERY MACSTR " reason=%u%s%s",
+-		MAC2STR(addr), reason, hex ? " neighbor=" : "", hex ? hex : "");
+-	os_free(hex);
++	cand = wnm_cand_event(pos, end - pos);
++	wpa_msg(hapd->msg_ctx, MSG_INFO, BSS_TM_QUERY MACSTR " reason=%u%s",
++		MAC2STR(addr), reason, cand ? cand : "");
++	os_free(cand);
+ 
+-	ieee802_11_send_bss_trans_mgmt_request(hapd, addr, dialog_token);
++	ieee802_11_send_bss_trans_mgmt_request(hapd, addr, dialog_token,
++					       pos, end - pos);
+ }
+ 
+ 
+@@ -503,6 +728,7 @@ static void ieee802_11_rx_bss_trans_mgmt_resp(struct hostapd_data *hapd,
+ 	const u8 *pos, *end;
+ 	int enabled = hapd->conf->bss_transition;
+ 	struct sta_info *sta;
++	char *cand;
+ 
+ #ifdef CONFIG_MBO
+ 	if (hapd->conf->mbo_enabled)
+@@ -553,18 +779,22 @@ static void ieee802_11_rx_bss_trans_mgmt_resp(struct hostapd_data *hapd,
+ 				       hapd, sta);
+ 		wpa_printf(MSG_DEBUG, "WNM: Target BSSID: " MACSTR,
+ 			   MAC2STR(pos));
++		cand = wnm_cand_event(pos + ETH_ALEN, end - pos - ETH_ALEN);
+ 		wpa_msg(hapd->msg_ctx, MSG_INFO, BSS_TM_RESP MACSTR
+ 			" status_code=%u bss_termination_delay=%u target_bssid="
+-			MACSTR,
++			MACSTR "%s",
+ 			MAC2STR(addr), status_code, bss_termination_delay,
+-			MAC2STR(pos));
++			MAC2STR(pos), cand ? cand : "");
+ 		pos += ETH_ALEN;
+ 	} else {
+ 		sta->agreed_to_steer = 0;
++		cand = wnm_cand_event(pos, end - pos);
+ 		wpa_msg(hapd->msg_ctx, MSG_INFO, BSS_TM_RESP MACSTR
+-			" status_code=%u bss_termination_delay=%u",
+-			MAC2STR(addr), status_code, bss_termination_delay);
++			" status_code=%u bss_termination_delay=%u%s",
++			MAC2STR(addr), status_code, bss_termination_delay,
++			cand ? cand : "");
+ 	}
++	os_free(cand);
+ 
+ 	wpa_hexdump(MSG_DEBUG, "WNM: BSS Transition Candidate List Entries",
+ 		    pos, end - pos);
 diff --git a/tests/hwsim/test_wnm.py b/tests/hwsim/test_wnm.py
-index 1591719ac..bbc876e46 100644
+index 1591719ac..47e45ea7d 100644
 --- a/tests/hwsim/test_wnm.py
 +++ b/tests/hwsim/test_wnm.py
-@@ -1969,6 +1969,39 @@ def test_wnm_bss_transition_mgmt_query_disabled_on_ap(dev, apdev):
+@@ -1969,6 +1969,119 @@ def test_wnm_bss_transition_mgmt_query_disabled_on_ap(dev, apdev):
      if ev is not None:
          raise Exception("Unexpected BSS TM Response reported")
  
@@ -260,6 +429,89 @@ index 1591719ac..bbc876e46 100644
 +    if dev[0].get_status_field("bssid") != bssid1:
 +        raise Exception("STA did not move to the preferred candidate")
 +
++def parse_nr_elems(buf):
++    """Parse Neighbor Report elements into a dict of subelement (ID, data)
++    lists by BSSID"""
++    nr = {}
++    while len(buf) >= 2:
++        eid, elen, elem, buf = buf[0], buf[1], buf[2:2 + buf[1]], buf[2 + buf[1]:]
++        if eid != 52 or elen < 13 or elen != len(elem):
++            raise Exception("Invalid Neighbor Report element")
++        subs = []
++        sub = elem[13:]
++        while len(sub) >= 2:
++            subs.append((sub[0], sub[2:2 + sub[1]]))
++            sub = sub[2 + sub[1]:]
++        ids = [i for i, data in subs]
++        if ids != sorted(ids):
++            raise Exception("Subelements not ordered by ID: " + str(ids))
++        nr[elem[0:6].hex(':')] = subs
++    return nr
++
++def test_wnm_bss_transition_mgmt_query_sta_candidates(dev, apdev):
++    """WNM BSS Transition Management query with candidates from the STA"""
++    params = {"ssid": "test-wnm", "bss_transition": "1",
++              "rrm_neighbor_report": "1"}
++    hapd = hostapd.add_ap(apdev[0], params)
++    bssid = hapd.own_addr()
++    neighbors = {}
++    # Subelements in the database: Wide Bandwidth Channel (6) and, for the
++    # last BSS, a configured preference (3)
++    for i, sub in enumerate(["0603000100", "0603000100", "",
++                             "060300010003010a"]):
++        addr = "02:00:00:00:99:0%d" % i
++        neighbors[i] = addr
++        nr = addr.replace(':', '') + "0f000000" + "51" + "01" + "07" + sub
++        if "OK" not in hapd.request("SET_NEIGHBOR " + addr +
++                                    " ssid=\"test-wnm\" nr=" + nr):
++            raise Exception("SET_NEIGHBOR failed")
++
++    dev[0].connect("test-wnm", key_mgmt="NONE", scan_freq="2412")
++    hapd.wait_sta()
++    dev[0].set("ext_mgmt_frame_handling", "1")
++    # The STA prefers BSS 1 to BSS 0. BSS 9 is not known to the AP and the AP
++    # has a preference of its own for BSS 3.
++    cmd = "WNM_BSS_QUERY 0"
++    for addr, pref in [(neighbors[0], 1), (neighbors[1], 200),
++                       ("02:00:00:00:99:09", 255), (neighbors[3], 255)]:
++        cmd += " neighbor=%s,0x0000,81,1,7,0301%02x" % (addr, pref)
++    if "OK" not in dev[0].request(cmd):
++        raise Exception("WNM_BSS_QUERY failed")
++    ev = hapd.wait_event(["BSS-TM-QUERY"], timeout=5)
++    if ev is None or " neighbor=34" not in ev:
++        raise Exception("Candidates of the STA not reported: " + str(ev))
++    msg = dev[0].mgmt_rx()
++    dev[0].set("ext_mgmt_frame_handling", "0")
++    if msg is None or msg['payload'][0:2] != b'\x0a\x07':
++        raise Exception("No BSS Transition Management Request frame")
++    nr = parse_nr_elems(msg['payload'][7:])
++    prefs = {}
++    for addr, subs in nr.items():
++        prefs[addr] = [data[0] for i, data in subs if i == 3]
++    expected = {neighbors[1]: [255], neighbors[0]: [254], bssid: [253],
++                neighbors[2]: [253], neighbors[3]: [252]}
++    if prefs != expected:
++        raise Exception("Unexpected preferences: " + str(prefs))
++
++    # The candidates in a response are reported as well
++    ap = bssid.replace(':', '')
++    sta = dev[0].own_addr().replace(':', '')
++    cand = "3410" + neighbors[1].replace(':', '') + "000000005101070301ff"
++    hapd.dump_monitor()
++    hapd.set("ext_mgmt_frame_handling", "1")
++    if "OK" not in hapd.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" +
++                                "d0003a01" + ap + sta + ap + "1000" +
++                                "0a08010100" + cand):
++        raise Exception("MGMT_RX_PROCESS failed")
++    hapd.set("ext_mgmt_frame_handling", "0")
++    ev = hapd.wait_event(["BSS-TM-RESP"], timeout=5)
++    if ev is None or "status_code=1" not in ev or \
++       " neighbor=" + cand not in ev:
++        raise Exception("Candidates in the response not reported: " + str(ev))
++
  def test_wnm_bss_transition_mgmt_query_mbo(dev, apdev):
      """WNM BSS Transition Management query - TM only due to MBO on AP"""
      hapd = start_wnm_ap(apdev[0], bss_transition=False, mbo=True)
+-- 
+2.47.3
+

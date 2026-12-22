@@ -46,11 +46,11 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 | Patch | What it does |
 |---|---|
 | `roam-prune` | `prune_roamed_sta`: remove a client that associated with another access point of the ESS when that access point's Layer 2 Update frame arrives from the wire (a port of the bridge the client's interface is in that is neither a wireless interface nor a VLAN device on one), unless the client still transmits here in the two seconds after the next one |
-| `btm-query-candidates` | BSS Transition Management Query candidates |
+| `btm-query-candidates` | A BSS Transition Management Query is answered with the network's BSSs as candidates, each with a preference; the BSSs the client itself proposes come first, in its order, unless the neighbor report database has a preference of its own for one, and a proposed BSS the database does not have is not listed. The client's candidates are in the events of its query and its response. |
 | `rrm-link-measurement-responder` | A Link Measurement responder |
 | `nr-mobility-domain` | The Mobility Domain bit in neighbor reports |
 | `nr-ftm-responder` | The FTM bit in the own neighbor report of an FTM responder, so every neighbor report, candidate list and ANQP neighbor report entry marks it |
-| `anqp-neighbor-report` | The Neighbor Report ANQP element |
+| `anqp-neighbor-report` | The Neighbor Report ANQP-element: the network's BSSs, each with a preference, and on 2.4 and 5 GHz every 6 GHz BSS of the access point, whatever its SSID, with its SSID |
 | `ft-pmksa-xxkey` | An FT 4-way handshake keeps the key it took from a PMKSA cache entry, which a client returning to a stale association would otherwise replace mid-handshake |
 | `sa-query-replace-assoc` | A client returning after the SA Query timed out starts a new association instead of being refused or disconnected |
 

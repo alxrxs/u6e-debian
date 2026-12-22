@@ -23,9 +23,11 @@ sed -i '/^Bump-DEFAULT_BSS_MAX_COUNT-to-1000.patch$/d; /^CVE-2024-5290-lib_engin
 	/^upstream-fixes\/0001-nl80211-add-extra-ies-only-if-allowed-by-driver.patch$/d;
 	/^0014-sae_pk_gen-needs-random_get_bytes-wpa_key_mgmt_txt-w.patch$/d;
 	/^systemd-add-reload-support.patch$/d; /^wpa_service_netdev.patch$/d' $D/patches/series
-# Ours, for upstream (each patch's message says what and why): no_pri_sec_switch, RNR 6 GHz PSD, BSS TM Query candidates,
-# Link Measurement responder, DSCP policy fixes, the Mobility Domain bit, the
-# ESP element, the Neighbor Report ANQP-element, FILS Request Parameters
+# Ours, for upstream (each patch's message says what and why): no_pri_sec_switch, RNR 6 GHz PSD, BSS TM Query candidates
+# (the ones a STA proposes first), Link Measurement responder, DSCP policy
+# fixes, the Mobility Domain bit, the
+# ESP element, the Neighbor Report ANQP-element (with the SSIDs of all
+# co-located 6 GHz BSSs), FILS Request Parameters
 # parsing, and OCE AP: probe handling, Transmit Power and IP Subnet attributes,
 # co-located RNR and AP Channel Report, and a single MBO-OCE element on RSSI
 # rejection; the BTM cellular preference only for cellular STAs; a zero

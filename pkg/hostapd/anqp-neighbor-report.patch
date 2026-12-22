@@ -1,4 +1,4 @@
-From c4ecfe29769e3f137b75584ab22d89d60b8c1e7b Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrei-Alexandru Bleortu <me@andrei-z.com>
 Date: Sun, 4 Oct 2026 03:04:25 +0300
 Subject: [PATCH] AP: Generate the Neighbor Report ANQP-element
@@ -17,18 +17,27 @@ report database has the own BSS (rrm_neighbor_report=1). With no STA
 associated, the preferences come from the database alone. The element
 is also listed in the ANQP Capability List then.
 
+A 2.4 or 5 GHz AP is to give in this element at least the SSIDs of all
+co-located 6 GHz APs that are to be discovered (IEEE Std 802.11-2024,
+11.53), since a Reduced Neighbor Report element has only their short
+SSIDs. Add an SSID subelement for each 6 GHz BSS and list the 6 GHz BSSs
+of the same hostapd process, also those with another SSID, from their own
+neighbor reports. A BSS with another SSID ranks after the candidates of
+the ESS, and one with a hidden SSID is left out.
+
 Assisted-by: LLM
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 ---
- src/ap/gas_serv.c       |  49 +++++++++++++-
- src/ap/neighbor_db.c    | 144 ++++++++++++++++++++++++++++++++++++++++
- src/ap/neighbor_db.h    |   3 +
- src/ap/wnm_ap.c         | 143 +--------------------------------------
- tests/hwsim/test_mbo.py |  47 +++++++++++++
- 5 files changed, 244 insertions(+), 142 deletions(-)
+ src/ap/gas_serv.c            |  51 +++++-
+ src/ap/neighbor_db.c         | 308 +++++++++++++++++++++++++++++++++++
+ src/ap/neighbor_db.h         |   4 +
+ src/ap/wnm_ap.c              | 204 +----------------------
+ src/common/ieee802_11_defs.h |   1 +
+ tests/hwsim/test_mbo.py      |  70 ++++++++
+ 6 files changed, 437 insertions(+), 201 deletions(-)
 
 diff --git a/src/ap/gas_serv.c b/src/ap/gas_serv.c
-index 9c2c7fe2f..061849261 100644
+index 9c2c7fe2f..84f9e9a0f 100644
 --- a/src/ap/gas_serv.c
 +++ b/src/ap/gas_serv.c
 @@ -19,6 +19,7 @@
@@ -67,7 +76,7 @@ index 9c2c7fe2f..061849261 100644
  		wpabuf_put_le16(buf, ANQP_NEIGHBOR_REPORT);
  #ifdef CONFIG_FILS
  	if (!dl_list_empty(&hapd->conf->fils_realms) ||
-@@ -401,6 +414,26 @@ static void anqp_add_venue_name(struct hostapd_data *hapd, struct wpabuf **buf)
+@@ -401,6 +414,28 @@ static void anqp_add_venue_name(struct hostapd_data *hapd, struct wpabuf **buf)
  }
  
  
@@ -79,8 +88,10 @@ index 9c2c7fe2f..061849261 100644
 +	u8 *len;
 +
 +	/* The candidates with preferences, the own BSS included (Wi-Fi Agile
-+	 * Multiband 3.5.1.1, 4.3.3); no STA is associated yet */
-+	nr_len = hostapd_neighbor_candidates(hapd, NULL, nr, sizeof(nr));
++	 * Multiband 3.5.1.1, 4.3.3), and the co-located 6 GHz BSSs (IEEE Std
++	 * 802.11-2024, 11.53); no STA is associated yet */
++	nr_len = hostapd_neighbor_candidates(hapd, NULL, NULL, 0, nr,
++					     sizeof(nr));
 +	if (!nr_len)
 +		return;
 +	if (wpabuf_resize(buf, 4 + nr_len) < 0)
@@ -94,7 +105,7 @@ index 9c2c7fe2f..061849261 100644
  static void anqp_add_venue_url(struct hostapd_data *hapd, struct wpabuf **buf)
  {
  	if (anqp_add_override(hapd, buf, ANQP_VENUE_URL))
-@@ -1114,6 +1147,16 @@ gas_serv_build_gas_resp_payload(struct hostapd_data *hapd,
+@@ -1114,6 +1149,16 @@ gas_serv_build_gas_resp_payload(struct hostapd_data *hapd,
  			continue;
  		}
  #endif /* CONFIG_FILS */
@@ -111,7 +122,7 @@ index 9c2c7fe2f..061849261 100644
  		if (extra_req[i] == ANQP_VENUE_URL) {
  			anqp_add_venue_url(hapd, &buf);
  			if (wpabuf_len(buf) > max_len) {
-@@ -1307,6 +1350,10 @@ static void rx_anqp_query_list_id(struct hostapd_data *hapd, u16 info_id,
+@@ -1307,6 +1352,10 @@ static void rx_anqp_query_list_id(struct hostapd_data *hapd, u16 info_id,
  		if (info_id == ANQP_VENUE_URL && hapd->conf->venue_url) {
  			wpa_printf(MSG_DEBUG,
  				   "ANQP: Venue URL (local)");
@@ -123,7 +134,7 @@ index 9c2c7fe2f..061849261 100644
  			wpa_printf(MSG_DEBUG, "ANQP: Unsupported Info Id %u",
  				   info_id);
 diff --git a/src/ap/neighbor_db.c b/src/ap/neighbor_db.c
-index 93203c5d2..9e727aaea 100644
+index 93203c5d2..72049c8a8 100644
 --- a/src/ap/neighbor_db.c
 +++ b/src/ap/neighbor_db.c
 @@ -11,8 +11,10 @@
@@ -137,7 +148,7 @@ index 93203c5d2..9e727aaea 100644
  #include "neighbor_db.h"
  
  
-@@ -374,3 +376,145 @@ int hostapd_neighbor_sync_own_report(struct hostapd_data *hapd)
+@@ -374,3 +376,309 @@ int hostapd_neighbor_sync_own_report(struct hostapd_data *hapd)
  
  	return 0;
  }
@@ -192,6 +203,202 @@ index 93203c5d2..9e727aaea 100644
 +
 +
 +/*
++ * The STA's own preference for a BSS: 1..255 from the BSS Transition Candidate
++ * List Entries field cand of its query, 0 for a BSS that is not in the list.
++ */
++static int neighbor_sta_pref(const u8 *cand, size_t cand_len, const u8 *bssid)
++{
++	const struct element *elem;
++	const u8 *sub;
++
++	for_each_element_id(elem, WLAN_EID_NEIGHBOR_REPORT, cand, cand_len) {
++		if (elem->datalen < 13 || !ether_addr_equal(elem->data, bssid))
++			continue;
++		sub = get_ie(elem->data + 13, elem->datalen - 13,
++			     WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE);
++		return sub && sub[1] >= 1 && sub[2] ? sub[2] : 1;
++	}
++
++	return 0;
++}
++
++
++/* Copy the subelements of a neighbor report with IDs from first to last */
++static u8 * neighbor_add_subelems(u8 *pos, const struct wpabuf *nr,
++				  u8 first, u8 last)
++{
++	const struct element *sub;
++
++	for_each_element(sub, wpabuf_head_u8(nr) + 13, wpabuf_len(nr) - 13) {
++		if (sub->id < first || sub->id > last)
++			continue;
++		os_memcpy(pos, sub, 2 + sub->datalen);
++		pos += 2 + sub->datalen;
++	}
++
++	return pos;
++}
++
++
++/*
++ * Add a Neighbor Report element with a BSS Transition Candidate Preference
++ * subelement and, unless ssid is NULL, an SSID subelement, which replace those
++ * in nr. Subelements are ordered by their IDs (IEEE Std 802.11-2024, 9.4.3).
++ */
++static u8 * neighbor_add_candidate(u8 *pos, const u8 *end,
++				   const struct wpabuf *nr, u8 pref,
++				   const struct wpa_ssid_value *ssid)
++{
++	size_t max_len = wpabuf_len(nr) + 3 + (ssid ? 2 + ssid->ssid_len : 0);
++	u8 *elem = pos;
++
++	if (max_len > 255 || (size_t) (end - pos) < 2 + max_len)
++		return pos;
++
++	*pos++ = WLAN_EID_NEIGHBOR_REPORT;
++	pos++; /* Length */
++	os_memcpy(pos, wpabuf_head(nr), 13);
++	pos += 13;
++	pos = neighbor_add_subelems(pos, nr, 0,
++				    WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE - 1);
++	*pos++ = WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE;
++	*pos++ = 1;
++	*pos++ = pref;
++	pos = neighbor_add_subelems(pos, nr,
++				    WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE + 1,
++				    WNM_NEIGHBOR_SSID - 1);
++	if (ssid) {
++		*pos++ = WNM_NEIGHBOR_SSID;
++		*pos++ = ssid->ssid_len;
++		os_memcpy(pos, ssid->ssid, ssid->ssid_len);
++		pos += ssid->ssid_len;
++	}
++	pos = neighbor_add_subelems(pos, nr,
++				    WNM_NEIGHBOR_SSID + (ssid ? 1 : 0), 255);
++	elem[1] = pos - elem - 2;
++
++	return pos;
++}
++
++
++struct neighbor_candidates {
++	struct hostapd_data *hapd;
++	struct sta_info *sta;
++	const u8 *sta_cand;
++	size_t sta_cand_len;
++	bool write; /* the second pass */
++	u8 used[512 / 8]; /* preferences before they are renumbered */
++	u8 *pos, *end;
++};
++
++
++/*
++ * One candidate: note its preference in the first pass, add its element with
++ * the renumbered preference in the second one. Returns false if it is skipped.
++ */
++static bool neighbor_candidate(struct neighbor_candidates *c,
++			       const struct wpabuf *nr,
++			       const struct wpa_ssid_value *ssid)
++{
++	const u8 *nr_pos = wpabuf_head_u8(nr), *sub;
++	int pref, v, higher = 0;
++
++	pref = neighbor_cand_pref(c->hapd, c->sta, nr_pos);
++	if (pref < 0)
++		return false;
++	sub = get_ie(nr_pos + 13, wpabuf_len(nr) - 13,
++		     WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE);
++	if (sub && sub[1] >= 1)
++		pref = sub[2];
++	else if (pref == 255)
++		pref += neighbor_sta_pref(c->sta_cand, c->sta_cand_len, nr_pos);
++	/* A BSS of another ESS ranks after all candidates of this one */
++	if (ssid->ssid_len != c->hapd->conf->ssid.ssid_len ||
++	    os_memcmp(ssid->ssid, c->hapd->conf->ssid.ssid,
++		      ssid->ssid_len) != 0)
++		pref = 1;
++
++	if (!c->write) {
++		c->used[pref / 8] |= BIT(pref % 8);
++		return true;
++	}
++
++	/* Renumber: one level below 255 per higher value */
++	for (v = pref + 1; pref && v < 512; v++)
++		if (c->used[v / 8] & BIT(v % 8))
++			higher++;
++	if (pref)
++		pref = higher < 255 ? 255 - higher : 1;
++
++	c->pos = neighbor_add_candidate(
++		c->pos, c->end, nr, pref,
++		!c->sta && is_6ghz_op_class(nr_pos[10]) ? ssid : NULL);
++	return true;
++}
++
++
++/*
++ * The co-located 6 GHz BSSs that the neighbor report database does not have as
++ * BSSs of this ESS, from their own neighbor reports (rrm_neighbor_report=1)
++ */
++static void neighbor_candidates_6ghz(struct neighbor_candidates *c)
++{
++	struct hostapd_data *hapd = c->hapd;
++	struct hapd_interfaces *ifaces = hapd->iface->interfaces;
++	size_t i, j;
++
++	for (i = 0; ifaces && i < ifaces->count; i++) {
++		struct hostapd_iface *iface = ifaces->iface[i];
++
++		if (!iface || iface == hapd->iface || !iface->conf ||
++		    !is_6ghz_op_class(iface->conf->op_class))
++			continue;
++		for (j = 0; j < iface->num_bss; j++) {
++			struct hostapd_data *bss = iface->bss[j];
++			struct hostapd_neighbor_entry *own;
++			struct wpa_ssid_value ssid;
++			struct wpabuf *nr;
++			u32 info;
++
++			if (!bss || !bss->started ||
++			    bss->conf->ignore_broadcast_ssid)
++				continue;
++			own = hostapd_neighbor_get(bss, bss->own_addr, NULL);
++			if (!own || !own->nr || wpabuf_len(own->nr) < 13)
++				continue;
++			ssid.ssid_len = hapd->conf->ssid.ssid_len;
++			os_memcpy(ssid.ssid, hapd->conf->ssid.ssid,
++				  ssid.ssid_len);
++			if (hostapd_neighbor_get(hapd, bss->own_addr, &ssid))
++				continue;
++			nr = wpabuf_dup(own->nr);
++			if (!nr)
++				continue;
++
++			/* The own report of that BSS compares it with itself */
++			info = WPA_GET_LE32(wpabuf_head_u8(nr) + ETH_ALEN);
++			info |= NEI_REP_BSSID_INFO_COLOCATED_AP;
++			info &= ~(NEI_REP_BSSID_INFO_SECURITY |
++				  NEI_REP_BSSID_INFO_KEY_SCOPE);
++#ifdef CONFIG_IEEE80211R_AP
++			if (!hapd->conf->wpa ||
++			    !wpa_key_mgmt_ft(hapd->conf->wpa_key_mgmt) ||
++			    os_memcmp(hapd->conf->mobility_domain,
++				      bss->conf->mobility_domain,
++				      MOBILITY_DOMAIN_ID_LEN) != 0 ||
++			    hapd->conf->ft_over_ds != bss->conf->ft_over_ds)
++				info &= ~NEI_REP_BSSID_INFO_MOBILITY_DOMAIN;
++#endif /* CONFIG_IEEE80211R_AP */
++			WPA_PUT_LE32(wpabuf_mhead_u8(nr) + ETH_ALEN, info);
++
++			neighbor_candidate(c, nr, &own->ssid);
++			wpabuf_free(nr);
++		}
++	}
++}
++
++
++/*
 + * Candidate BSSs for a STA to transition to, as Neighbor Report elements: for
 + * a BSS Transition Management Request that answers a query (IEEE Std
 + * 802.11-2024, 11.21.7.3; Wi-Fi Agile Multiband 3.5.1.2) or for the Neighbor
@@ -199,105 +406,74 @@ index 93203c5d2..9e727aaea 100644
 + * NULL. Every BSS of this ESS in the neighbor report database, the own BSS
 + * included, gets an element with a BSS Transition Candidate Preference
 + * subelement. A preference configured in the database is used, else one from
-+ * neighbor_cand_pref(); the values are then renumbered so that the most
-+ * preferred is 255 and each lower level is one less, 0 staying 0. Without the
-+ * own BSS in the database (rrm_neighbor_report=0), there is no list.
++ * neighbor_cand_pref(), with the BSSs from the candidate list of the query
++ * (sta_cand) ranked above the others in the order the STA prefers them. The
++ * values are then renumbered so that the most preferred is 255 and each lower
++ * level is one less, 0 staying 0. Without the own BSS in the database
++ * (rrm_neighbor_report=0), there is no list.
++ *
++ * The ANQP-element of a 2.4 or 5 GHz BSS also has all co-located 6 GHz BSSs,
++ * whatever their SSID, and the SSID of each 6 GHz BSS in it (IEEE Std
++ * 802.11-2024, 11.53).
 + */
 +size_t hostapd_neighbor_candidates(struct hostapd_data *hapd,
-+				   struct sta_info *sta, u8 *pos,
++				   struct sta_info *sta, const u8 *sta_cand,
++				   size_t sta_cand_len, u8 *pos,
 +				   size_t max_len)
 +{
++	struct neighbor_candidates c;
 +	struct hostapd_neighbor_entry *nr;
-+	u8 used[256 / 8];
 +	bool own = false;
-+	u8 *start = pos;
 +	int pass;
 +
-+	os_memset(used, 0, sizeof(used));
++	os_memset(&c, 0, sizeof(c));
++	c.hapd = hapd;
++	c.sta = sta;
++	c.sta_cand = sta_cand;
++	c.sta_cand_len = sta_cand_len;
++	c.pos = pos;
++	c.end = pos + max_len;
++
 +	for (pass = 0; pass < 2; pass++) {
++		c.write = pass == 1;
++		if (!sta && !is_6ghz_op_class(hapd->iconf->op_class))
++			neighbor_candidates_6ghz(&c);
 +		dl_list_for_each(nr, &hapd->nr_db,
 +				 struct hostapd_neighbor_entry, list) {
-+			const u8 *nr_pos, *sub;
-+			size_t len;
-+			int pref, v, higher;
-+
 +			if (!nr->nr || wpabuf_len(nr->nr) < 13 ||
 +			    nr->ssid.ssid_len != hapd->conf->ssid.ssid_len ||
 +			    os_memcmp(nr->ssid.ssid, hapd->conf->ssid.ssid,
 +				      nr->ssid.ssid_len) != 0)
 +				continue;
-+
-+			nr_pos = wpabuf_head_u8(nr->nr);
-+			len = wpabuf_len(nr->nr);
-+			pref = neighbor_cand_pref(hapd, sta, nr_pos);
-+			if (pref < 0)
-+				continue;
-+			sub = get_ie(nr_pos + 13, len - 13,
-+				     WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE);
-+			/* Empty: left as it is, another one added */
-+			if (sub && sub[1] < 1)
-+				sub = NULL;
-+			if (sub)
-+				pref = sub[2];
-+
-+			if (pass == 0) {
-+				used[pref / 8] |= BIT(pref % 8);
-+				if (ether_addr_equal(nr->bssid,
-+						     hapd->own_addr))
-+					own = true;
-+				continue;
-+			}
-+
-+			/* Renumber: one level below 255 per higher value */
-+			higher = 0;
-+			for (v = pref + 1; pref && v < 256; v++)
-+				if (used[v / 8] & BIT(v % 8))
-+					higher++;
-+			if (pref)
-+				pref = 255 - higher;
-+
-+			if (!sub)
-+				len += 3;
-+			if (len > 255 ||
-+			    (size_t) (pos - start) + 2 + len > max_len)
-+				continue;
-+
-+			*pos++ = WLAN_EID_NEIGHBOR_REPORT;
-+			*pos++ = len;
-+			os_memcpy(pos, nr_pos, wpabuf_len(nr->nr));
-+			if (sub)
-+				pos[sub - nr_pos + 2] = pref;
-+			pos += wpabuf_len(nr->nr);
-+			if (!sub) {
-+				*pos++ = WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE;
-+				*pos++ = 1;
-+				*pos++ = pref;
-+			}
++			if (neighbor_candidate(&c, nr->nr, &nr->ssid) &&
++			    ether_addr_equal(nr->bssid, hapd->own_addr))
++				own = true;
 +		}
 +
 +		/* The list has to include the own BSS (Wi-Fi Agile Multiband
 +		 * 3.5.1.2); the database has it when rrm_neighbor_report=1 */
-+		if (pass == 0 && !own)
++		if (!own)
 +			return 0;
 +	}
 +
-+	return pos - start;
++	return c.pos - pos;
 +}
 diff --git a/src/ap/neighbor_db.h b/src/ap/neighbor_db.h
-index 53f714203..050b9cd8c 100644
+index 53f714203..8b7960bb4 100644
 --- a/src/ap/neighbor_db.h
 +++ b/src/ap/neighbor_db.h
-@@ -24,5 +24,8 @@ int hostapd_neighbor_sync_own_report(struct hostapd_data *hapd);
+@@ -24,5 +24,9 @@ int hostapd_neighbor_sync_own_report(struct hostapd_data *hapd);
  int hostapd_neighbor_remove(struct hostapd_data *hapd, const u8 *bssid,
  			    const struct wpa_ssid_value *ssid);
  void hostapd_free_neighbor_db(struct hostapd_data *hapd);
 +size_t hostapd_neighbor_candidates(struct hostapd_data *hapd,
-+				   struct sta_info *sta, u8 *pos,
++				   struct sta_info *sta, const u8 *sta_cand,
++				   size_t sta_cand_len, u8 *pos,
 +				   size_t max_len);
  
  #endif /* NEIGHBOR_DB_H */
 diff --git a/src/ap/wnm_ap.c b/src/ap/wnm_ap.c
-index 2c8511b1c..90f6b1a53 100644
+index 2d2e781ee..44ca1568c 100644
 --- a/src/ap/wnm_ap.c
 +++ b/src/ap/wnm_ap.c
 @@ -21,6 +21,7 @@
@@ -308,7 +484,7 @@ index 2c8511b1c..90f6b1a53 100644
  
  #define MAX_TFS_IE_LEN  1024
  
-@@ -380,146 +381,6 @@ static void ieee802_11_rx_wnmsleep_req(struct hostapd_data *hapd,
+@@ -380,203 +381,6 @@ static void ieee802_11_rx_wnmsleep_req(struct hostapd_data *hapd,
  }
  
  
@@ -361,21 +537,94 @@ index 2c8511b1c..90f6b1a53 100644
 -
 -
 -/*
+- * The STA's own preference for a BSS: 1..255 from the BSS Transition Candidate
+- * List Entries field cand of its query, 0 for a BSS that is not in the list.
+- */
+-static int wnm_bss_tm_sta_pref(const u8 *cand, size_t cand_len,
+-			       const u8 *bssid)
+-{
+-	const struct element *elem;
+-	const u8 *sub;
+-
+-	for_each_element_id(elem, WLAN_EID_NEIGHBOR_REPORT, cand, cand_len) {
+-		if (elem->datalen < 13 || !ether_addr_equal(elem->data, bssid))
+-			continue;
+-		sub = get_ie(elem->data + 13, elem->datalen - 13,
+-			     WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE);
+-		return sub && sub[1] >= 1 && sub[2] ? sub[2] : 1;
+-	}
+-
+-	return 0;
+-}
+-
+-
+-/* Copy the subelements of a neighbor report with IDs from first to last */
+-static u8 * wnm_bss_tm_add_subelems(u8 *pos, const struct wpabuf *nr,
+-				    u8 first, u8 last)
+-{
+-	const struct element *sub;
+-
+-	for_each_element(sub, wpabuf_head_u8(nr) + 13, wpabuf_len(nr) - 13) {
+-		if (sub->id < first || sub->id > last)
+-			continue;
+-		os_memcpy(pos, sub, 2 + sub->datalen);
+-		pos += 2 + sub->datalen;
+-	}
+-
+-	return pos;
+-}
+-
+-
+-/*
+- * Add a Neighbor Report element with a BSS Transition Candidate Preference
+- * subelement, which replaces one in nr. Subelements are ordered by their IDs
+- * (IEEE Std 802.11-2024, 9.4.3).
+- */
+-static u8 * wnm_bss_tm_add_candidate(u8 *pos, const u8 *end,
+-				     const struct wpabuf *nr, u8 pref)
+-{
+-	u8 *elem = pos;
+-
+-	if (wpabuf_len(nr) + 3 > 255 ||
+-	    (size_t) (end - pos) < 2 + wpabuf_len(nr) + 3)
+-		return pos;
+-
+-	*pos++ = WLAN_EID_NEIGHBOR_REPORT;
+-	pos++; /* Length */
+-	os_memcpy(pos, wpabuf_head(nr), 13);
+-	pos += 13;
+-	pos = wnm_bss_tm_add_subelems(
+-		pos, nr, 0, WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE - 1);
+-	*pos++ = WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE;
+-	*pos++ = 1;
+-	*pos++ = pref;
+-	pos = wnm_bss_tm_add_subelems(
+-		pos, nr, WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE + 1, 255);
+-	elem[1] = pos - elem - 2;
+-
+-	return pos;
+-}
+-
+-
+-/*
 - * BSS Transition Candidate List Entries for a BSS Transition Management
 - * Request that answers a BSS Transition Management Query (IEEE Std
 - * 802.11-2024, 11.21.7.3; Wi-Fi Agile Multiband 3.5.1.2): a Neighbor Report
 - * element for every BSS of this ESS in the neighbor report database, the own
 - * BSS included, each with a BSS Transition Candidate Preference subelement. A
 - * preference configured in the database is used, else one from
-- * wnm_bss_tm_cand_pref(); the values are then renumbered so that the most
-- * preferred is 255 and each lower level is one less, 0 staying 0.
+- * wnm_bss_tm_cand_pref(), with the BSSs from the candidate list of the query
+- * (sta_cand) ranked above the others in the order the STA prefers them. The
+- * values are then renumbered so that the most preferred is 255 and each lower
+- * level is one less, 0 staying 0.
 - */
 -static size_t wnm_bss_tm_candidates(struct hostapd_data *hapd,
--				    struct sta_info *sta, u8 *pos,
+-				    struct sta_info *sta, const u8 *sta_cand,
+-				    size_t sta_cand_len, u8 *pos,
 -				    size_t max_len)
 -{
 -	struct hostapd_neighbor_entry *nr;
--	u8 used[256 / 8];
+-	u8 used[512 / 8];
 -	bool own = false;
 -	u8 *start = pos;
 -	int pass;
@@ -385,7 +634,6 @@ index 2c8511b1c..90f6b1a53 100644
 -		dl_list_for_each(nr, &hapd->nr_db,
 -				 struct hostapd_neighbor_entry, list) {
 -			const u8 *nr_pos, *sub;
--			size_t len;
 -			int pref, v, higher;
 -
 -			if (!nr->nr || wpabuf_len(nr->nr) < 13 ||
@@ -395,17 +643,17 @@ index 2c8511b1c..90f6b1a53 100644
 -				continue;
 -
 -			nr_pos = wpabuf_head_u8(nr->nr);
--			len = wpabuf_len(nr->nr);
 -			pref = wnm_bss_tm_cand_pref(hapd, sta, nr_pos);
 -			if (pref < 0)
 -				continue;
--			sub = get_ie(nr_pos + 13, len - 13,
+-			sub = get_ie(nr_pos + 13, wpabuf_len(nr->nr) - 13,
 -				     WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE);
--			/* Empty: left as it is, another one added */
--			if (sub && sub[1] < 1)
--				sub = NULL;
--			if (sub)
+-			if (sub && sub[1] >= 1)
 -				pref = sub[2];
+-			else if (pref == 255)
+-				pref += wnm_bss_tm_sta_pref(sta_cand,
+-							    sta_cand_len,
+-							    nr_pos);
 -
 -			if (pass == 0) {
 -				used[pref / 8] |= BIT(pref % 8);
@@ -417,29 +665,14 @@ index 2c8511b1c..90f6b1a53 100644
 -
 -			/* Renumber: one level below 255 per higher value */
 -			higher = 0;
--			for (v = pref + 1; pref && v < 256; v++)
+-			for (v = pref + 1; pref && v < 512; v++)
 -				if (used[v / 8] & BIT(v % 8))
 -					higher++;
 -			if (pref)
--				pref = 255 - higher;
+-				pref = higher < 255 ? 255 - higher : 1;
 -
--			if (!sub)
--				len += 3;
--			if (len > 255 ||
--			    (size_t) (pos - start) + 2 + len > max_len)
--				continue;
--
--			*pos++ = WLAN_EID_NEIGHBOR_REPORT;
--			*pos++ = len;
--			os_memcpy(pos, nr_pos, wpabuf_len(nr->nr));
--			if (sub)
--				pos[sub - nr_pos + 2] = pref;
--			pos += wpabuf_len(nr->nr);
--			if (!sub) {
--				*pos++ = WNM_NEIGHBOR_BSS_TRANSITION_CANDIDATE;
--				*pos++ = 1;
--				*pos++ = pref;
--			}
+-			pos = wnm_bss_tm_add_candidate(pos, start + max_len,
+-						       nr->nr, pref);
 -		}
 -
 -		/* The list has to include the own BSS (Wi-Fi Agile Multiband
@@ -454,21 +687,45 @@ index 2c8511b1c..90f6b1a53 100644
 -
  static int ieee802_11_send_bss_trans_mgmt_request(struct hostapd_data *hapd,
  						  const u8 *addr,
- 						  u8 dialog_token)
-@@ -551,7 +412,7 @@ static int ieee802_11_send_bss_trans_mgmt_request(struct hostapd_data *hapd,
+ 						  u8 dialog_token,
+@@ -610,9 +414,9 @@ static int ieee802_11_send_bss_trans_mgmt_request(struct hostapd_data *hapd,
  	mgmt->u.action.u.bss_tm_req.validity_interval = 1;
  	pos = mgmt->u.action.u.bss_tm_req.variable;
  
--	cand_len = wnm_bss_tm_candidates(hapd, sta, pos,
-+	cand_len = hostapd_neighbor_candidates(hapd, sta, pos,
- 					 (u8 *) mgmt + IEEE80211_MAX_MMPDU_SIZE -
- 					 pos);
+-	cand_len = wnm_bss_tm_candidates(hapd, sta, sta_cand, sta_cand_len, pos,
+-					 (u8 *) mgmt + IEEE80211_MAX_MMPDU_SIZE -
+-					 pos);
++	cand_len = hostapd_neighbor_candidates(
++		hapd, sta, sta_cand, sta_cand_len, pos,
++		(u8 *) mgmt + IEEE80211_MAX_MMPDU_SIZE - pos);
  	if (cand_len) {
+ 		mgmt->u.action.u.bss_tm_req.req_mode =
+ 			WNM_BSS_TM_REQ_PREF_CAND_LIST_INCLUDED;
+diff --git a/src/common/ieee802_11_defs.h b/src/common/ieee802_11_defs.h
+index b5d8211a8..8febc64e2 100644
+--- a/src/common/ieee802_11_defs.h
++++ b/src/common/ieee802_11_defs.h
+@@ -2165,6 +2165,7 @@ enum bss_trans_mgmt_reason {
+ #define WNM_NEIGHBOR_MULTIPLE_BSSID             71
+ #define WNM_NEIGHBOR_VHT_CAPAB                 191
+ #define WNM_NEIGHBOR_VHT_OPER                  192
++#define WNM_NEIGHBOR_SSID                      197
+ #define WNM_NEIGHBOR_MULTI_LINK                201
+ 
+ /* QoS action */
 diff --git a/tests/hwsim/test_mbo.py b/tests/hwsim/test_mbo.py
-index a530e0f35..c814bc860 100644
+index a530e0f35..d26f1c1d5 100644
 --- a/tests/hwsim/test_mbo.py
 +++ b/tests/hwsim/test_mbo.py
-@@ -623,6 +623,53 @@ def check_mbo_anqp(dev, bssid, cell_data_conn_pref):
+@@ -15,6 +15,7 @@ import time
+ import hostapd
+ from tshark import run_tshark
+ from utils import *
++from test_wnm import parse_nr_elems
+ 
+ def set_reg(country_code, apdev0=None, apdev1=None, dev0=None):
+     if apdev0:
+@@ -623,6 +624,75 @@ def check_mbo_anqp(dev, bssid, cell_data_conn_pref):
  
      dev.dump_monitor()
  
@@ -485,40 +742,65 @@ index a530e0f35..c814bc860 100644
 +    if "OK" not in hapd.request("SET_NEIGHBOR 02:00:00:00:99:00 ssid=\"test-wnm-mbo\" nr=" + nr):
 +        raise Exception("SET_NEIGHBOR failed")
 +
-+    dev[0].scan_for_bss(bssid, freq="2412", force_scan=True)
-+    if "OK" not in dev[0].request("ANQP_GET " + bssid + " 257,272"):
-+        raise Exception("ANQP_GET command failed")
-+    ev = dev[0].wait_event(["GAS-QUERY-DONE"], timeout=10)
-+    if ev is None:
-+        raise Exception("GAS query timed out")
-+
-+    bss = dev[0].get_bss(bssid)
-+    capab = bytes.fromhex(bss['anqp_capability_list'])
-+    if b'\x10\x01' not in capab:
-+        raise Exception("Neighbor Report not in the ANQP Capability List")
-+    if 'anqp[272]' not in bss:
-+        raise Exception("No Neighbor Report ANQP-element received")
-+    buf = bytes.fromhex(bss['anqp[272]'])
-+    prefs = {}
-+    while len(buf) >= 2:
-+        eid, elen = buf[0], buf[1]
-+        elem = buf[2:2 + elen]
-+        buf = buf[2 + elen:]
-+        if eid != 52 or elen < 13:
-+            raise Exception("Unexpected element %d in the Neighbor Report" % eid)
-+        sub = elem[13:]
-+        pref = None
-+        while len(sub) >= 2:
-+            if sub[0] == 3 and sub[1] >= 1:
-+                pref = sub[2]
-+            sub = sub[2 + sub[1]:]
-+        prefs[elem[0:6].hex(':')] = pref
-+    logger.info("Candidate preferences: " + str(prefs))
++    prefs = {addr: subs[3][0] for addr, subs in
++             anqp_neighbor_report(dev[0], bssid).items()}
 +    if prefs.get(bssid) != 255:
 +        raise Exception("Own BSS not the most preferred candidate")
 +    if prefs.get("02:00:00:00:99:00") != 254:
 +        raise Exception("Neighbor preference not renumbered to 254")
 +
++def test_mbo_anqp_neighbor_report_6ghz(dev, apdev):
++    """MBO ANQP Neighbor Report with co-located 6 GHz BSSs"""
++    params = hostapd.he_wpa2_params(ssid="test-6ghz", passphrase="12345678")
++    params.update({"country_code": "DE", "op_class": "131", "channel": "5",
++                   "rrm_neighbor_report": "1"})
++    hapd1 = None
++    try:
++        hapd1 = hostapd.add_ap(apdev[1], params, set_channel=False)
++        params = {'ssid': "test-wnm-mbo",
++                  'country_code': 'DE',
++                  'mbo': '1',
++                  'interworking': '1',
++                  'rrm_neighbor_report': '1'}
++        hapd = hostapd.add_ap(apdev[0], params)
++        bssid = hapd.own_addr()
++        bssid1 = hapd1.own_addr()
++        # A 6 GHz BSS of the same ESS
++        nr = "020000009900" + "0f000100" + "83" + "05" + "0e" + "0603000500"
++        if "OK" not in hapd.request("SET_NEIGHBOR 02:00:00:00:99:00 ssid=\"test-wnm-mbo\" nr=" + nr):
++            raise Exception("SET_NEIGHBOR failed")
++
++        nr = anqp_neighbor_report(dev[0], bssid)
++        subs = {addr: (subs[3][0], subs.get(197)) for addr, subs in nr.items()}
++        expected = {bssid: (255, None),
++                    "02:00:00:00:99:00": (255, b"test-wnm-mbo"),
++                    bssid1: (254, b"test-6ghz")}
++        if subs != expected:
++            raise Exception("Unexpected Neighbor Report: " + str(subs))
++    finally:
++        clear_regdom(hapd1, dev)
++
++def anqp_neighbor_report(dev, bssid):
++    """Query the Neighbor Report ANQP-element"""
++    dev.scan_for_bss(bssid, freq="2412", force_scan=True)
++    if "OK" not in dev.request("ANQP_GET " + bssid + " 257,272"):
++        raise Exception("ANQP_GET command failed")
++    ev = dev.wait_event(["GAS-QUERY-DONE"], timeout=10)
++    if ev is None:
++        raise Exception("GAS query timed out")
++
++    bss = dev.get_bss(bssid)
++    capab = bytes.fromhex(bss['anqp_capability_list'])
++    if b'\x10\x01' not in capab:
++        raise Exception("Neighbor Report not in the ANQP Capability List")
++    if 'anqp[272]' not in bss:
++        raise Exception("No Neighbor Report ANQP-element received")
++    nr = parse_nr_elems(bytes.fromhex(bss['anqp[272]']))
++    return {addr: dict(subs) for addr, subs in nr.items()}
++
  def test_mbo_anqp(dev, apdev):
      """MBO ANQP"""
      params = {'ssid': "test-wnm-mbo",
+-- 
+2.47.3
+
