@@ -394,7 +394,7 @@ pub fn sync<H: Host>(h: &mut H, cur: &State, spec: &Spec, away: bool) -> Result<
     let mut trees: Vec<Tree> = Vec::new();
     let mut built: Vec<(String, u16)> = Vec::new();
     for (dev, major) in wanted {
-        if let Some(t) = cur.trees.iter().find(|t| t.dev == dev && t.major == major) {
+        if let Some(t) = cur.trees.iter().find(|t| t.is(&dev, major)) {
             trees.push(t.clone());
             continue;
         }
@@ -517,7 +517,7 @@ pub fn sync<H: Host>(h: &mut H, cur: &State, spec: &Spec, away: bool) -> Result<
         .chain(
             cur.trees
                 .iter()
-                .filter(|t| !trees.contains(t) && exists(&t.dev))
+                .filter(|t| exists(&t.dev) && !trees.iter().any(|k| k.is(&t.dev, t.major)))
                 .cloned(),
         )
         .collect();
@@ -958,6 +958,23 @@ pub mod tests {
         let out = synced(&mut h, &out.state, &s);
         assert!(h.roots.contains("lan") && !h.roots.contains("wlan5"));
         assert!(out.state.trees.iter().all(|t| t.major == UP));
+    }
+
+    #[test]
+    fn an_ssids_rate_changes_with_its_trees_in_place() {
+        let mut h = Fake::new();
+        let mut s = spec();
+        s.ssids[0].rate = rate(Some(50_000), None);
+        let mut state = synced(&mut h, &State::default(), &s).state;
+        let (roots, classes) = (h.roots.clone(), h.classes.clone());
+        // Another rate, then none while a client of its keeps its own.
+        for (down, kbit) in [(Some(30_000), 30_000), (None, LINE_KBIT)] {
+            s.ssids[0].rate = rate(down, None);
+            state = synced(&mut h, &state, &s).state;
+            assert_eq!((&h.roots, &h.classes), (&roots, &classes), "{down:?}");
+            let mut downs = state.trees.iter().filter(|t| t.major == DOWN);
+            assert!(downs.all(|t| t.default_kbit == kbit), "{:?}", state.trees);
+        }
     }
 
     #[test]

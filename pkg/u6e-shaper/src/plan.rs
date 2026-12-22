@@ -112,6 +112,13 @@ pub struct Tree {
     pub default_kbit: u32,
 }
 
+impl Tree {
+    /// Whether it is the tree `major:` on `dev`, whatever its default rate.
+    pub fn is(&self, dev: &Netdev, major: u16) -> bool {
+        self.dev == *dev && self.major == major
+    }
+}
+
 /// A limit's class, under `major:1`, with its leaf.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Class {
