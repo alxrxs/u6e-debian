@@ -346,10 +346,11 @@ radio_lines() { # <band>
 # backports/patches/0202, and 0203 for the 2.4 GHz radio's firmware).
 # time_advertisement=2 on 5 and 6 GHz: the UTC time at which the BSS's TSF
 # timer was 0, and its error, in beacons and probe responses, so a client can
-# tell the time from any frame's timestamp (pkg/hostapd/time-adv-tsf.patch);
-# with WIFI_TIME_ZONE, the time zone in probe responses too. The driver reads
-# the TSF from the radio firmware (backports/patches/0206), which the 2.4 GHz
-# radio's (WLAN.HK.2.7) cannot report.
+# tell the time from any frame's timestamp (pkg/hostapd/time-adv-tsf.patch),
+# and the time zone in probe responses. The two go together, so without
+# WIFI_TIME_ZONE hostapd sends neither. The driver reads the TSF from the radio
+# firmware (backports/patches/0206), which the 2.4 GHz radio's
+# (WLAN.HK.2.7) cannot report.
 # mscs, scs on BSSs with protected management frames: Wi-Fi QoS Management
 # MSCS and SCS (pkg/hostapd/mscs-scs.patch). hostapd answers a client's
 # requests and u6e-qos (pkg/u6e-qos), on qos_mgmt_socket, gives its matching

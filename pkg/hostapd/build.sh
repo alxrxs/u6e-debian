@@ -71,7 +71,8 @@ sed -i '/^Bump-DEFAULT_BSS_MAX_COUNT-to-1000.patch$/d; /^CVE-2024-5290-lib_engin
 # (an open or OWE BSS's); and the TSF timer of a BSS read with the time it
 # was read (NL80211_ATTR_TSF, which our backports series adds), from which
 # the Time Advertisement element is built: the UTC time at which the TSF
-# timer was 0 and its error; and MSCS and SCS on an AP, each request checked,
+# timer was 0 and its error, sent and its capability advertised only together
+# with the Time Zone element; and MSCS and SCS on an AP, each request checked,
 # answered and kept per STA, a STA's classification applied by the service on
 # qos_mgmt_socket, asked one line at a time without hostapd waiting, a request
 # answered within 0.5 s and the service told again what the STA has when it

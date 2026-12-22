@@ -39,7 +39,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 | `esp-element` | The Estimated Service Parameters element |
 | `esp-probe-resp-only` | `esp=2`: the Estimated Service Parameters element in probe responses only, for radio firmware that rewrites it in every beacon with values of its own |
 | `fils-discovery-mbssid-present` | FILS Discovery frames of a Multiple BSSID set say so in their capabilities (the Multiple BSSIDs Presence Indicator) |
-| `time-adv-tsf` | `time_advertisement=2` advertises the UTC time at which the BSS's TSF timer was 0, from a TSF reading and the system time, with a Time Error (in milliseconds) from the system time's maximum error; refreshed every 10 seconds, the beacon updated only when the element changes. An element holds for 15 seconds after its reading, a failed reading tried again every second meanwhile; without a TSF reading, or while the system time is not synchronized, no element is sent. |
+| `time-adv-tsf` | `time_advertisement=2` advertises the UTC time at which the BSS's TSF timer was 0, from a TSF reading and the system time, with a Time Error (in milliseconds) from the system time's maximum error; refreshed every 10 seconds, the beacon updated only when the element changes. An element holds for 15 seconds after its reading, a failed reading tried again every second meanwhile; without a TSF reading, without `time_zone`, or while the system time is not synchronized, no element is sent and the UTC TSF Offset capability is not advertised, since a BSS that advertises it owes both the Time Advertisement and the Time Zone element. |
 
 **Roaming and steering**
 

@@ -1,4 +1,4 @@
-From d27336ffc6d0d77c6f302e9e4b9013d7a60c3268 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrei-Alexandru Bleortu <me@andrei-z.com>
 Date: Wed, 2 Dec 2026 04:07:34 +0200
 Subject: [PATCH] Time Advertisement: Anchor the element to the TSF timer
@@ -41,26 +41,35 @@ with a call to the driver in their path. The
 nontransmitted BSSs of a Multiple BSSID set inherit the element of the
 transmitted BSS, whose TSF they share.
 
+A BSS that advertises the UTC TSF Offset capability has to send both the
+Time Advertisement and the Time Zone element in Probe Response frames,
+and one that does not has to send neither (IEEE Std 802.11-2024,
+11.19.3). The capability was set with time_advertisement=2 alone, also
+without time_zone, which the Time Zone element needs, and while there was
+no Time Advertisement element. Tie the two elements and the capability
+together: they need time_zone and a valid Time Advertisement element.
+
 Assisted-by: Claude:claude-opus-5-5
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 ---
- hostapd/hostapd.conf       |   8 ++
+ hostapd/hostapd.conf       |  11 ++
  src/ap/hostapd.c           |   4 +
  src/ap/hostapd.h           |   5 +-
  src/ap/ieee802_11.h        |   3 +-
- src/ap/ieee802_11_shared.c | 194 +++++++++++++++++++++++++++++--------
+ src/ap/ieee802_11_shared.c | 209 +++++++++++++++++++++++++++++--------
  src/utils/os.h             |  13 +++
  src/utils/os_internal.c    |   5 +
  src/utils/os_none.c        |   5 +
  src/utils/os_unix.c        |  19 ++++
  src/utils/os_win32.c       |   5 +
- 10 files changed, 216 insertions(+), 45 deletions(-)
+ tests/hwsim/test_wnm.py    |  23 ++++
+ 11 files changed, 255 insertions(+), 47 deletions(-)
 
 diff --git a/hostapd/hostapd.conf b/hostapd/hostapd.conf
-index 27050e1a7..551df07f7 100644
+index 27050e1a7..f4e63d0a3 100644
 --- a/hostapd/hostapd.conf
 +++ b/hostapd/hostapd.conf
-@@ -3192,6 +3192,14 @@ own_ip_addr=127.0.0.1
+@@ -3192,10 +3192,21 @@ own_ip_addr=127.0.0.1
  # Time advertisement
  # 0 = disabled (default)
  # 2 = UTC time at which the TSF timer is 0
@@ -70,11 +79,18 @@ index 27050e1a7..551df07f7 100644
 +# time synchronization daemon keeps it) and the error of reading the TSF. It is
 +# refreshed every 10 seconds; the Beacon frame changes only when the element
 +# does. An element holds for 15 seconds after its reading: a reading that fails
-+# is tried again every second meanwhile. Without a TSF reading or while the
-+# system time is not synchronized, no element is sent.
++# is tried again every second meanwhile. Without a TSF reading, while the
++# system time is not synchronized, or without time_zone, no element is sent and
++# the UTC TSF Offset capability is not advertised.
  #time_advertisement=2
  
  # Local time zone as specified in 8.3 of IEEE Std 1003.1-2004:
+ # stdoffset[dst[offset][,start[/time],end[/time]]]
++# This is sent in Probe Response frames with the Time Advertisement element,
++# which needs it (time_advertisement=2).
+ #time_zone=EST5
+ 
+ # WNM-Sleep Mode (extended sleep mode for stations)
 diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
 index 7e4f3fdd8..337bb4d03 100644
 --- a/src/ap/hostapd.c
@@ -130,7 +146,7 @@ index 21e628ec2..dc0b904ae 100644
  u8 * hostapd_eid_bss_max_idle_period(struct hostapd_data *hapd, u8 *eid,
  				     u16 value);
 diff --git a/src/ap/ieee802_11_shared.c b/src/ap/ieee802_11_shared.c
-index 0192f0a2c..e7f70c43c 100644
+index 0192f0a2c..563b4faa8 100644
 --- a/src/ap/ieee802_11_shared.c
 +++ b/src/ap/ieee802_11_shared.c
 @@ -9,6 +9,7 @@
@@ -149,7 +165,34 @@ index 0192f0a2c..e7f70c43c 100644
  #include "ieee802_11.h"
  
  
-@@ -666,14 +668,7 @@ u8 * hostapd_eid_roaming_consortium(struct hostapd_data *hapd, u8 *eid)
+@@ -363,6 +365,16 @@ void ieee802_11_sa_query_action(struct hostapd_data *hapd,
+ }
+ 
+ 
++/* Whether the BSS sends the Time Advertisement and Time Zone elements: with
++ * UTC TSF Offset active, it has to send both, and neither otherwise (IEEE Std
++ * 802.11-2024, 11.19.3). */
++static bool hostapd_utc_tsf_offset(struct hostapd_data *hapd)
++{
++	return hapd->conf->time_advertisement == 2 && hapd->conf->time_zone &&
++		hapd->time_adv_on;
++}
++
++
+ static void hostapd_ext_capab_byte(struct hostapd_data *hapd, u8 *pos, int idx,
+ 				   bool mbssid_complete)
+ {
+@@ -399,7 +411,8 @@ static void hostapd_ext_capab_byte(struct hostapd_data *hapd, u8 *pos, int idx,
+ #ifdef CONFIG_WNM_AP
+ 		*pos |= 0x02; /* Bit 25 - SSID List */
+ #endif /* CONFIG_WNM_AP */
+-		if (hapd->conf->time_advertisement == 2)
++		/* Nontransmitted BSSs inherit the elements */
++		if (hostapd_utc_tsf_offset(hostapd_mbssid_get_tx_bss(hapd)))
+ 			*pos |= 0x08; /* Bit 27 - UTC TSF Offset */
+ 		if (hapd->conf->interworking)
+ 			*pos |= 0x80; /* Bit 31 - Interworking */
+@@ -666,14 +679,7 @@ u8 * hostapd_eid_roaming_consortium(struct hostapd_data *hapd, u8 *eid)
  
  u8 * hostapd_eid_time_adv(struct hostapd_data *hapd, u8 *eid)
  {
@@ -161,11 +204,20 @@ index 0192f0a2c..e7f70c43c 100644
 -		return eid;
 -
 -	if (hapd->time_adv == NULL)
-+	if (hapd->conf->time_advertisement != 2 || !hapd->time_adv_on)
++	if (!hostapd_utc_tsf_offset(hapd))
  		return eid;
  
  	os_memcpy(eid, wpabuf_head(hapd->time_adv),
-@@ -702,56 +697,169 @@ u8 * hostapd_eid_time_zone(struct hostapd_data *hapd, u8 *eid)
+@@ -688,7 +694,7 @@ u8 * hostapd_eid_time_zone(struct hostapd_data *hapd, u8 *eid)
+ {
+ 	size_t len;
+ 
+-	if (hapd->conf->time_advertisement != 2 || !hapd->conf->time_zone)
++	if (!hostapd_utc_tsf_offset(hapd))
+ 		return eid;
+ 
+ 	len = os_strlen(hapd->conf->time_zone);
+@@ -702,56 +708,169 @@ u8 * hostapd_eid_time_zone(struct hostapd_data *hapd, u8 *eid)
  }
  
  
@@ -291,14 +343,7 @@ index 0192f0a2c..e7f70c43c 100644
 +	if (hapd->time_adv_on &&
 +	    os_memcmp(wpabuf_head(hapd->time_adv), elem, sizeof(elem) - 1) == 0)
 +		return 0;
- 
--	/* Time Error */
--	/* TODO: fill in an estimate on the error */
--	*pos++ = 0;
--	*pos++ = 0;
--	*pos++ = 0;
--	*pos++ = 0;
--	*pos++ = 0;
++
 +	/* The Time Update Counter counts the updates of the Time Value, also
 +	 * across a time without the element and a restart of the BSS */
 +	if (!hapd->time_adv ||
@@ -317,9 +362,15 @@ index 0192f0a2c..e7f70c43c 100644
 +	return 1;
 +}
  
--	*pos++ = hapd->time_update_counter++;
+-	/* Time Error */
+-	/* TODO: fill in an estimate on the error */
+-	*pos++ = 0;
+-	*pos++ = 0;
+-	*pos++ = 0;
+-	*pos++ = 0;
+-	*pos++ = 0;
  
--	return 0;
+-	*pos++ = hapd->time_update_counter++;
 +static void hostapd_time_adv_refresh(void *eloop_ctx, void *timeout_ctx)
 +{
 +	struct hostapd_data *hapd = eloop_ctx;
@@ -331,8 +382,9 @@ index 0192f0a2c..e7f70c43c 100644
 +	 * transmitted BSS's element, and its TSF. */
 +	if (hapd != hostapd_mbssid_get_tx_bss(hapd))
 +		return;
-+
-+	if (hapd->beacon_set_done && hapd->started)
+ 
+-	return 0;
++	if (hapd->beacon_set_done && hapd->started && hapd->conf->time_zone)
 +		res = hostapd_update_time_adv(hapd);
 +	/* Without a reading, an element holds while its error does; then no
 +	 * element is sent rather than a wrong one. */
@@ -479,3 +531,40 @@ index f9e4b308e..da03578ac 100644
  
  int os_get_reltime(struct os_reltime *t)
  {
+diff --git a/tests/hwsim/test_wnm.py b/tests/hwsim/test_wnm.py
+index bd5a809c0..07e574b7f 100644
+--- a/tests/hwsim/test_wnm.py
++++ b/tests/hwsim/test_wnm.py
+@@ -2267,6 +2267,29 @@ def test_wnm_time_adv_without_time_zone(dev, apdev):
+ 
+     dev[0].connect("test-wnm", key_mgmt="NONE", scan_freq="2412")
+ 
++def test_wnm_time_adv_capab(dev, apdev):
++    """WNM UTC TSF Offset capability only with both time elements"""
++    params = {"ssid": "test-wnm", "time_advertisement": "2"}
++    hapd = hostapd.add_ap(apdev[0], params)
++    params["time_zone"] = "EST5"
++    hapd2 = hostapd.add_ap(apdev[1], params)
++    dev[0].flush_scan_cache()
++    # Whether the second BSS sends the elements depends on the driver and on the
++    # system time being synchronized
++    for ap, time_zone in [(hapd, False), (hapd2, True)]:
++        dev[0].scan_for_bss(ap.own_addr(), freq=2412)
++        bss = dev[0].get_bss(ap.own_addr())
++        for name, elems in [("ie", [69, 98]), ("beacon_ie", [69])]:
++            ie = parse_ie(bss[name]) if name in bss else {}
++            capab = len(ie.get(127, b'')) >= 4 and ie[127][3] & 0x08 != 0
++            sent = [e for e in [69, 98] if e in ie]
++            logger.info("%s: capability %s elements %s" % (name, capab, sent))
++            if sent != (elems if capab else []):
++                raise Exception("Capability %s with elements %s in %s" %
++                                (capab, sent, name))
++            if capab and not time_zone:
++                raise Exception("Capability without a time zone")
++
+ def test_wnm_coloc_intf_reporting(dev, apdev):
+     """WNM Collocated Interference Reporting"""
+     hapd = start_wnm_ap(apdev[0], bss_transition=False,
+-- 
+2.47.3
+
