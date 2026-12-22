@@ -318,11 +318,11 @@ fn mode(c: &GuardConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testdir::TestDir;
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixDatagram;
     use std::thread;
     use u6e_proto::msg::{EventKind, Guard};
+    use u6e_proto::testing::TestDir;
 
     /// A guard serving `dir/sock` with no ports, until `stop` is written to.
     fn start(dir: &TestDir, gid: u32) -> (UnixDatagram, thread::JoinHandle<io::Result<()>>) {
@@ -334,7 +334,7 @@ mod tests {
         let cfg = Config {
             gid,
             net,
-            tc: crate::testdir::fake_tc(dir.path(), ""),
+            tc: crate::enforce::tests::fake_tc(dir.path(), ""),
             rescan: Duration::from_millis(50),
         };
         let run = thread::spawn(move || {

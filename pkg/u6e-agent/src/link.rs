@@ -883,7 +883,7 @@ mod tests {
     use u6e_proto::version;
 
     use crate::apply::Worker;
-    use crate::testdir::TestDir;
+    use u6e_proto::testing::TestDir;
 
     // A throwaway Ed25519 key made for tests (the same as in u6e-proto's tls
     // tests); it protects nothing.

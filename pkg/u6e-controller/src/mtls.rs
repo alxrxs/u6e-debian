@@ -487,7 +487,7 @@ mod tests {
 
     use super::testing::{files, leaf, server};
     use super::*;
-    use crate::testdir::TestDir;
+    use u6e_proto::testing::TestDir;
 
     const WAIT: Duration = Duration::from_secs(5);
 

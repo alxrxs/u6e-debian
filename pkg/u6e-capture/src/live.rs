@@ -10,7 +10,7 @@
 
 use std::io::{self, Read};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::process::Command;
 use std::thread;
@@ -18,80 +18,20 @@ use std::time::{Duration, Instant};
 
 use u6e_proto::cmd;
 use u6e_proto::ecm::{DEFUNCT_BY_MAC, NO_ACCEL_MARK};
-use u6e_proto::frame::{decode_frame, write_frame};
+use u6e_proto::frame::{decode_frame, read_frame, write_frame};
 use u6e_proto::msg::{AgentMsg, CaptureFilter, CaptureMechanism, CaptureRequest};
+use u6e_proto::testing::{TestDir, in_netns, ip, raw, send};
 
 use crate::filter::tests::{CLIENT, OTHER, eth, ipv4, ports_l4};
 use crate::offload::tests::{STOP, ap, pending, read};
 use crate::offload::{Paths, TABLE};
 use crate::pcapng::tests::blocks;
 use crate::serve::{self, Config};
-use crate::testdir::TestDir;
 
-fn ip(args: &str) {
-    let ok = Command::new("ip")
-        .args(args.split(' '))
-        .status()
-        .is_ok_and(|s| s.success());
-    assert!(ok, "ip {args}");
-}
-
-fn ifindex(name: &str) -> i32 {
-    serve::netdevs()
-        .into_iter()
-        .find(|(n, _)| n == name)
-        .map(|(_, i)| i as i32)
-        .unwrap()
-}
-
-/// Sends `frame` out of `name`.
-fn send(name: &str, frame: &[u8]) {
-    Sender::new().send(ifindex(name), frame);
-}
-
-/// A packet socket to send frames with: one for many frames, as closing
-/// one waits out a grace period.
-struct Sender(OwnedFd);
-
-impl Sender {
-    fn new() -> Self {
-        // SAFETY: plain socket creation; the descriptor is owned at once.
-        let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, 0) };
-        assert!(fd >= 0, "{}", io::Error::last_os_error());
-        // SAFETY: a fresh descriptor this test owns.
-        Sender(unsafe { OwnedFd::from_raw_fd(fd) })
-    }
-
-    /// Sends `frame` out of the interface of index `idx`.
-    fn send(&self, idx: i32, frame: &[u8]) {
-        // SAFETY: a zeroed sockaddr_ll is valid, filled in below.
-        let mut sa: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
-        sa.sll_family = libc::AF_PACKET as u16;
-        sa.sll_ifindex = idx;
-        sa.sll_halen = 6;
-        // SAFETY: the buffer and the address are valid for the lengths given.
-        let n = unsafe {
-            libc::sendto(
-                self.0.as_raw_fd(),
-                frame.as_ptr().cast(),
-                frame.len(),
-                0,
-                (&raw const sa).cast(),
-                std::mem::size_of::<libc::sockaddr_ll>() as u32,
-            )
-        };
-        assert_eq!(n, frame.len() as isize, "{}", io::Error::last_os_error());
-    }
-}
-
-/// Runs `test` in a network namespace of its own with the two ports; false
-/// when one cannot be made.
-fn in_netns(test: impl FnOnce() + Send + 'static) -> bool {
-    let made = thread::spawn(move || {
-        // SAFETY: unshare affects this thread alone, which holds nothing else.
-        if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
-            return false;
-        }
+/// Runs `test` in a network namespace of its own with the two ports and the
+/// VLAN's netdev.
+fn on_an_ap(test: impl FnOnce() + Send + 'static) {
+    in_netns(&[cmd::NFT], || {
         ip("link add wlan5 type veth peer name c5");
         ip("link add wlan6.42 type veth peer name c6");
         ip("link add vlan42 type veth peer name u42");
@@ -99,9 +39,7 @@ fn in_netns(test: impl FnOnce() + Send + 'static) -> bool {
             ip(&format!("link set {d} up"));
         }
         test();
-        true
     });
-    made.join().expect("the test passed")
 }
 
 fn request(secs: u16) -> CaptureRequest {
@@ -186,13 +124,7 @@ fn read_all(agent: &mut UnixStream) -> Vec<AgentMsg> {
 }
 
 fn first(agent: &mut UnixStream) -> AgentMsg {
-    let mut len = [0u8; 4];
-    agent.read_exact(&mut len).unwrap();
-    let mut body = vec![0; u32::from_le_bytes(len) as usize];
-    agent.read_exact(&mut body).unwrap();
-    let mut frame = len.to_vec();
-    frame.extend(body);
-    decode_frame::<AgentMsg>(&frame).unwrap().unwrap().0
+    read_frame(agent).unwrap()
 }
 
 /// The file the chunks make, and the final state.
@@ -214,7 +146,7 @@ fn file(msgs: &[AgentMsg]) -> (Vec<u8>, &u6e_proto::msg::CaptureState) {
 
 #[test]
 fn a_clients_frames_both_ways_are_captured_once_and_only_its_flows_leave_the_offload() {
-    let ran = in_netns(|| {
+    on_an_ap(|| {
         let t = TestDir::new();
         let p = scratch_ap(&t);
         count_marks();
@@ -254,16 +186,16 @@ fn a_clients_frames_both_ways_are_captured_once_and_only_its_flows_leave_the_off
             0x0800,
             &ipv4(6, [192, 0, 2, 11], [198, 51, 100, 7], &[]),
         );
-        send("c5", &up);
-        send("c5", &stranger);
-        send("wlan5", &down);
-        send("c6", &up);
+        send(&raw("c5"), &up);
+        send(&raw("c5"), &stranger);
+        send(&raw("wlan5"), &down);
+        send(&raw("c6"), &up);
         // The client's frames are marked on their way in, from it on its
         // ports, to it from another client's port and on its VLAN's netdev;
         // the stranger's are not.
-        send("c6", &down);
-        send("u42", &down);
-        send("u42", &stranger);
+        send(&raw("c6"), &down);
+        send(&raw("u42"), &down);
+        send(&raw("u42"), &stranger);
         thread::sleep(Duration::from_millis(300));
         assert_eq!(marked(), (1, 2, 1));
         agent.shutdown(Shutdown::Write).unwrap();
@@ -278,7 +210,7 @@ fn a_clients_frames_both_ways_are_captured_once_and_only_its_flows_leave_the_off
         assert_eq!(kinds, [0x0A0D_0D0A, 1, 6, 6, 1, 6]);
         // The marks are gone and nothing more is marked.
         assert!(nft(&format!("list table {TABLE}")).is_err());
-        send("c5", &up);
+        send(&raw("c5"), &up);
         thread::sleep(Duration::from_millis(100));
         assert_eq!(marked(), (1, 2, 1));
         assert!(!pending(&p));
@@ -294,14 +226,11 @@ fn a_clients_frames_both_ways_are_captured_once_and_only_its_flows_leave_the_off
             assert_eq!(text.lines().count(), 3, "{text}");
         }
     });
-    if !ran {
-        eprintln!("skipped: no network namespace of its own");
-    }
 }
 
 #[test]
 fn a_capture_ends_at_its_time_or_when_the_agent_goes_and_gives_the_flows_back() {
-    let ran = in_netns(|| {
+    on_an_ap(|| {
         let t = TestDir::new();
         let p = scratch_ap(&t);
         let at = Instant::now();
@@ -321,14 +250,11 @@ fn a_capture_ends_at_its_time_or_when_the_agent_goes_and_gives_the_flows_back() 
         assert!(nft(&format!("list table {TABLE}")).is_err());
         assert!(!pending(&p));
     });
-    if !ran {
-        eprintln!("skipped: no network namespace of its own");
-    }
 }
 
 #[test]
 fn no_block_is_written_past_the_size_limit() {
-    let ran = in_netns(|| {
+    on_an_ap(|| {
         let t = TestDir::new();
         let p = scratch_ap(&t);
         let mut req = request(60);
@@ -345,11 +271,11 @@ fn no_block_is_written_past_the_size_limit() {
         );
         // A burst past what the socket holds is dropped and counted: frames
         // go a few at a time until the capture ends.
-        let (sender, c5) = (Sender::new(), ifindex("c5"));
+        let c5 = raw("c5");
         let until = Instant::now() + Duration::from_secs(30);
         while !h.is_finished() && Instant::now() < until {
             for _ in 0..20 {
-                sender.send(c5, &big);
+                send(&c5, &big);
             }
             thread::sleep(Duration::from_millis(2));
         }
@@ -372,14 +298,11 @@ fn no_block_is_written_past_the_size_limit() {
         assert_eq!(blocks(&f).len() as u64, end.packets + 2);
         assert!(!pending(&p));
     });
-    if !ran {
-        eprintln!("skipped: no network namespace of its own");
-    }
 }
 
 #[test]
 fn one_capture_at_a_time_and_a_bad_request_takes_nothing() {
-    let ran = in_netns(|| {
+    on_an_ap(|| {
         let t = TestDir::new();
         let p = scratch_ap(&t);
         let (mut a, ha) = start(&p, &request(60));
@@ -403,7 +326,4 @@ fn one_capture_at_a_time_and_a_bad_request_takes_nothing() {
         assert!(matches!(&msgs[..], [AgentMsg::Capture(s)] if s.reason.starts_with("refused")));
         assert!(nft(&format!("list table {TABLE}")).is_err() && !pending(&p));
     });
-    if !ran {
-        eprintln!("skipped: no network namespace of its own");
-    }
 }

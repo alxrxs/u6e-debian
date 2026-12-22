@@ -19,8 +19,6 @@ mod hold;
 mod radio;
 mod sample;
 mod serve;
-#[cfg(test)]
-mod testdir;
 
 use std::fs;
 use std::io::{self, Write};

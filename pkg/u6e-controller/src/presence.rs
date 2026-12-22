@@ -557,7 +557,7 @@ mod tests {
     use u6e_proto::msg::{Band, Bss, Event, EventKind};
 
     use crate::state::{Naming, State};
-    use crate::testdir::TestDir;
+    use u6e_proto::testing::TestDir;
 
     const MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
     const T0: u64 = 1_800_000_000_000;

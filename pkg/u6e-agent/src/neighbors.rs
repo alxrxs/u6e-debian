@@ -414,7 +414,7 @@ mod tests {
     /// `u6e-agent --print-snapshot` beside the resident agent.
     #[test]
     fn a_second_client_does_not_deafen_the_first() {
-        let t = crate::testdir::TestDir::new();
+        let t = u6e_proto::testing::TestDir::new();
         let dir = t.path().join("hostapd");
         answering_hostapd(&dir);
         let mut resident = Hostapd::bind(t.path(), "collect", &dir).unwrap();
@@ -427,7 +427,7 @@ mod tests {
     /// blocking send would wait as long as it hangs.
     #[test]
     fn a_hostapd_that_reads_nothing_does_not_block_a_request() {
-        let t = crate::testdir::TestDir::new();
+        let t = u6e_proto::testing::TestDir::new();
         let dir = t.path().join("hostapd");
         fs::create_dir_all(&dir).unwrap();
         let hung = UnixDatagram::bind(dir.join("wlan5")).unwrap();
@@ -452,7 +452,7 @@ mod tests {
 
     #[test]
     fn a_silent_answer_is_told_from_a_refusal() {
-        let t = crate::testdir::TestDir::new();
+        let t = u6e_proto::testing::TestDir::new();
         let dir = t.path().join("hostapd");
         fs::create_dir_all(&dir).unwrap();
         let _silent = UnixDatagram::bind(dir.join("wlan5")).unwrap();
@@ -467,7 +467,7 @@ mod tests {
     /// directory emptied by hand, say) the client binds a new one.
     #[test]
     fn a_client_whose_path_was_removed_binds_again() {
-        let t = crate::testdir::TestDir::new();
+        let t = u6e_proto::testing::TestDir::new();
         let (run, dir) = (t.path().join("run"), t.path().join("hostapd"));
         answering_hostapd(&dir);
         let mut h = Hostapd::bind(&run, "ctrl", &dir).unwrap();

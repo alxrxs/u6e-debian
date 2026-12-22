@@ -224,7 +224,7 @@ mod tests {
     use aws_lc_rs::rand::SystemRandom;
     use u6e_proto::msg::Band;
 
-    use crate::testdir::TestDir;
+    use u6e_proto::testing::TestDir;
 
     const LINK: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJPDgdl1UiKSdc5PGYk7cHQW0aDdKybWtzrCcHWZvr1H\n-----END PRIVATE KEY-----\n";
 

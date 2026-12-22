@@ -234,7 +234,7 @@ pub fn restore_from(paths: &Paths) -> Result<bool, String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::testdir::TestDir;
+    use u6e_proto::testing::TestDir;
 
     /// ECM's switches that stop it accelerating any new connection, which
     /// a capture must leave alone.

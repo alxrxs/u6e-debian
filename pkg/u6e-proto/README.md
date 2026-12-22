@@ -11,6 +11,7 @@ The wire protocol shared by the access point's agent and the controller, and the
 | (none) | Messages, framing, delta coding, MAC and hex parsing, local socket protocols | |
 | `digest` | A configuration's SHA-256 and its Ed25519 signature (aws-lc-rs) | |
 | `tls` | The link's TLS configuration (rustls), and `digest` | yes |
+| `testing` | What the crates' tests share: a scratch directory, and a network namespace of the test's own | only as a dev-dependency |
 
 ## The link
 

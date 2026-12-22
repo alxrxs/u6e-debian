@@ -367,7 +367,7 @@ mod tests {
     use u6e_proto::frame::decode_frame;
     use u6e_proto::tls::{self, Identity};
 
-    use crate::testdir::TestDir;
+    use u6e_proto::testing::TestDir;
 
     // Throwaway Ed25519 keys made for tests (u6e-proto's tls tests'); they
     // protect nothing.

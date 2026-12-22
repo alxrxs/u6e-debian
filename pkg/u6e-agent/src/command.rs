@@ -529,7 +529,7 @@ pub mod tests {
     };
 
     use crate::neighbors::Element;
-    use crate::testdir::TestDir;
+    use u6e_proto::testing::TestDir;
 
     const STA: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
     const BSSS: [&str; 4] = ["wlan24", "wlan5", "wlan5-1", "wlan6"];

@@ -35,10 +35,8 @@ use u6e_proto::tls::Identity;
 #[allow(dead_code)]
 #[path = "common/keys.rs"]
 mod keys;
-#[path = "common/tempdir.rs"]
-mod tempdir;
 
-use tempdir::TempDir;
+use u6e_proto::testing::TestDir;
 
 use keys::{KEY_AP1, KEY_AP2, KEY_CONTROLLER};
 
@@ -70,14 +68,14 @@ fn git_in(dir: &Path, args: &[&str]) -> String {
 /// A bare remote holding the fixture as `wifi/site.yml` on `main`, and
 /// another clone of it, as another editor of the site has.
 struct Scratch {
-    dir: TempDir,
+    dir: TestDir,
 }
 
 impl Scratch {
-    fn new(name: &str) -> Scratch {
-        let dir = TempDir::new(name);
+    fn new() -> Scratch {
+        let dir = TestDir::new();
         git_in(
-            &dir.0,
+            dir.path(),
             &[
                 "init",
                 "--quiet",
@@ -86,8 +84,8 @@ impl Scratch {
                 "remote.git",
             ],
         );
-        git_in(&dir.0, &["clone", "--quiet", "remote.git", "other"]);
-        let other = dir.0.join("other");
+        git_in(dir.path(), &["clone", "--quiet", "remote.git", "other"]);
+        let other = dir.path().join("other");
         fs::create_dir_all(other.join("wifi")).unwrap();
         fs::write(other.join(FILE), SITE).unwrap();
         fs::write(other.join("README.md"), "The site.\n").unwrap();
@@ -98,11 +96,11 @@ impl Scratch {
     }
 
     fn remote(&self) -> PathBuf {
-        self.dir.0.join("remote.git")
+        self.dir.path().join("remote.git")
     }
 
     fn other(&self) -> PathBuf {
-        self.dir.0.join("other")
+        self.dir.path().join("other")
     }
 
     /// The controller's clone, not made yet: the first use clones.
@@ -113,7 +111,7 @@ impl Scratch {
                 ssh_key: None,
                 known_hosts: None,
             },
-            path: self.dir.0.join("clone"),
+            path: self.dir.path().join("clone"),
             branch: "main".into(),
             file: FILE.into(),
             email: "wifi-controller@example.org".into(),
@@ -133,7 +131,7 @@ impl Scratch {
     /// of the clone at `clone`: after the remote told that push where main
     /// was, before it moves main.
     fn push_other_during_push(&self, clone: &Path, path: &str, text: &str) {
-        let staged = self.dir.0.join("meanwhile");
+        let staged = self.dir.path().join("meanwhile");
         fs::write(&staged, text).unwrap();
         let hook = clone.join(".git/hooks/pre-push");
         let script = format!(
@@ -181,7 +179,7 @@ fn edit(text: &str) -> Result<String, String> {
 
 #[test]
 fn a_change_lands_as_one_commit_by_the_controller() {
-    let s = Scratch::new("rf-land");
+    let s = Scratch::new();
     let repo = s.repo();
     let landed = repo
         .land(edit, "wifi: one change\n\nApplied by alice.\n")
@@ -216,7 +214,7 @@ fn a_change_lands_as_one_commit_by_the_controller() {
 /// pushes: the change is made again on the new branch, which keeps theirs.
 #[test]
 fn a_push_turned_down_because_the_branch_moved_is_made_again_and_lands() {
-    let s = Scratch::new("rf-moved");
+    let s = Scratch::new();
     let repo = s.repo();
     let once = Cell::new(true);
     let landed = repo
@@ -240,7 +238,7 @@ fn a_push_turned_down_because_the_branch_moved_is_made_again_and_lands() {
 /// way, which git reports as `failed to update ref`: made again too.
 #[test]
 fn a_push_racing_another_is_made_again_and_lands() {
-    let s = Scratch::new("rf-race");
+    let s = Scratch::new();
     let repo = s.repo();
     repo.fetch().unwrap();
     s.push_other_during_push(&repo.path, "README.md", "The site, meanwhile.\n");
@@ -254,7 +252,7 @@ fn a_push_racing_another_is_made_again_and_lands() {
 /// new branch finds the file no longer as planned, and nothing lands.
 #[test]
 fn a_change_made_meanwhile_is_never_overwritten() {
-    let s = Scratch::new("rf-conflict");
+    let s = Scratch::new();
     let repo = s.repo();
     let theirs = edit(SITE)
         .unwrap()
@@ -283,7 +281,7 @@ fn a_change_made_meanwhile_is_never_overwritten() {
 
 #[test]
 fn a_push_the_remote_refuses_is_not_tried_again() {
-    let s = Scratch::new("rf-refused");
+    let s = Scratch::new();
     let hook = s.remote().join("hooks/pre-receive");
     fs::write(&hook, "#!/bin/sh\necho 'main is protected' >&2\nexit 1\n").unwrap();
     Command::new("chmod").arg("+x").arg(&hook).status().unwrap();
@@ -299,7 +297,7 @@ fn a_push_the_remote_refuses_is_not_tried_again() {
 
 #[test]
 fn an_edit_refused_lands_nothing() {
-    let s = Scratch::new("rf-stale");
+    let s = Scratch::new();
     let repo = s.repo();
     let mut stale = move_ap2();
     stale.from.channel = 11;
@@ -600,8 +598,8 @@ fn events(r: &Running, query: &str) -> Vec<Value> {
 
 #[test]
 fn the_plan_is_for_anyone_and_says_what_it_rests_on() {
-    let s = Scratch::new("rf-plan");
-    let r = controller(&s.dir.0, Some(&s));
+    let s = Scratch::new();
+    let r = controller(s.dir.path(), Some(&s));
     feed_both(&r);
     let p = plan(&r);
     assert_eq!(p["configured"], true);
@@ -653,8 +651,8 @@ fn the_plan_is_for_anyone_and_says_what_it_rests_on() {
 
 #[test]
 fn applying_a_plan_needs_an_admin_on_the_uis_page_and_what_was_confirmed() {
-    let s = Scratch::new("rf-gate");
-    let r = controller(&s.dir.0, Some(&s));
+    let s = Scratch::new();
+    let r = controller(s.dir.path(), Some(&s));
     feed_both(&r);
     let p = plan(&r);
     let body = confirm(&p, &["ap2/radio24"]);
@@ -700,8 +698,8 @@ fn applying_a_plan_needs_an_admin_on_the_uis_page_and_what_was_confirmed() {
 /// logged, once, escaped, and on no AP.
 #[test]
 fn a_radio_not_of_the_site_is_refused_before_it_is_logged() {
-    let s = Scratch::new("rf-names");
-    let r = controller(&s.dir.0, Some(&s));
+    let s = Scratch::new();
+    let r = controller(s.dir.path(), Some(&s));
     feed_both(&r);
     let p = plan(&r);
     let admin = format!("{SAME_SITE}{ADMIN}");
@@ -733,8 +731,8 @@ fn a_radio_not_of_the_site_is_refused_before_it_is_logged() {
 
 #[test]
 fn an_applied_plan_is_a_commit_an_event_and_a_live_switch() {
-    let s = Scratch::new("rf-apply");
-    let r = Arc::new(controller(&s.dir.0, Some(&s)));
+    let s = Scratch::new();
+    let r = Arc::new(controller(s.dir.path(), Some(&s)));
     let [_ap1, mut ap2] = feed_both(&r);
     let p = plan(&r);
     let body = confirm(&p, &["ap2/radio24"]);
@@ -813,8 +811,8 @@ fn an_applied_plan_is_a_commit_an_event_and_a_live_switch() {
 /// and nothing lands.
 #[test]
 fn a_site_that_changed_while_the_plan_was_landing_is_reviewed_again() {
-    let s = Scratch::new("rf-replan");
-    let r = controller(&s.dir.0, Some(&s));
+    let s = Scratch::new();
+    let r = controller(s.dir.path(), Some(&s));
     feed_both(&r);
     let p = plan(&r);
     let theirs = SITE.replace("    ap2:\n", "    ap2:  # planner: fixed\n");
@@ -835,8 +833,8 @@ fn a_site_that_changed_while_the_plan_was_landing_is_reviewed_again() {
 
 #[test]
 fn without_rf_the_planner_is_off() {
-    let dir = TempDir::new("rf-off");
-    let r = controller(&dir.0, None);
+    let dir = TestDir::new();
+    let r = controller(dir.path(), None);
     let (status, v) = http(r.c.http, "GET", "/api/rf/plan", "", "");
     assert_eq!((status, v), (200, json!({"configured": false})));
     let body = json!({"plan": "x", "radios": [
@@ -852,8 +850,8 @@ fn without_rf_the_planner_is_off() {
 /// once it runs as planned, nothing is.
 #[test]
 fn a_radio_back_off_its_plan_is_switched_once() {
-    let s = Scratch::new("rf-live");
-    let r = Arc::new(controller(&s.dir.0, Some(&s)));
+    let s = Scratch::new();
+    let r = Arc::new(controller(s.dir.path(), Some(&s)));
     let _ap1 = feed(&r, "ap1", [(6, 20), (36, 80), (37, 160)], true);
     let mut ap2 = feed(&r, "ap2", [(11, 20), (149, 80), (69, 160)], false);
     let pass = {
@@ -899,8 +897,8 @@ fn a_radio_back_off_its_plan_is_switched_once() {
 /// in the plan and the metrics, and is not asked again meanwhile.
 #[test]
 fn a_refused_switch_is_shown_and_not_looped() {
-    let s = Scratch::new("rf-refused");
-    let r = Arc::new(controller(&s.dir.0, Some(&s)));
+    let s = Scratch::new();
+    let r = Arc::new(controller(s.dir.path(), Some(&s)));
     let mut ap2 = feed(&r, "ap2", [(11, 20), (149, 80), (69, 160)], false);
     let pass = {
         let r = Arc::clone(&r);
@@ -954,11 +952,11 @@ fn a_refused_switch_is_shown_and_not_looped() {
 /// nothing is moved by it, though what runs otherwise is still shown.
 #[test]
 fn a_stale_clone_moves_nothing() {
-    let s = Scratch::new("rf-stale");
-    let r = controller(&s.dir.0, Some(&s));
+    let s = Scratch::new();
+    let r = controller(s.dir.path(), Some(&s));
     // The clone made, then its remote gone.
     plan(&r);
-    fs::rename(s.remote(), s.dir.0.join("gone.git")).unwrap();
+    fs::rename(s.remote(), s.dir.path().join("gone.git")).unwrap();
     thread::sleep(Duration::from_millis(10));
     let mut ap2 = feed(&r, "ap2", [(11, 20), (149, 80), (69, 160)], false);
     // A fetch that fails, as the timer's does.
@@ -974,8 +972,8 @@ fn a_stale_clone_moves_nothing() {
 /// plan confirmed before it still applies.
 #[test]
 fn a_commit_to_another_file_leaves_the_plan_as_confirmed() {
-    let s = Scratch::new("rf-hash");
-    let r = Arc::new(controller(&s.dir.0, Some(&s)));
+    let s = Scratch::new();
+    let r = Arc::new(controller(s.dir.path(), Some(&s)));
     let [_ap1, mut ap2] = feed_both(&r);
     let p = plan(&r);
     s.push_other("README.md", "The site, described.\n");

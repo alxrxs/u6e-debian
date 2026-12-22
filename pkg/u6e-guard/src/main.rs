@@ -33,8 +33,6 @@ mod ports;
 mod rules;
 mod serve;
 mod services;
-#[cfg(test)]
-mod testdir;
 
 use std::fs;
 use std::io;

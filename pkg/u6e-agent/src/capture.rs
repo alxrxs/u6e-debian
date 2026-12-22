@@ -224,13 +224,13 @@ fn kind(m: &AgentMsg) -> &'static str {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::testdir::TestDir;
     use std::io::Write;
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc::{Receiver, channel};
     use std::thread;
     use u6e_proto::frame::read_frame;
     use u6e_proto::msg::{CaptureChunk, CaptureFilter, CaptureMechanism};
+    use u6e_proto::testing::TestDir;
 
     pub fn request(id: u64) -> CaptureRequest {
         CaptureRequest {

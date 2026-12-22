@@ -22,3 +22,4 @@ u6e-proto = { path = "../u6e-proto" }
 
 [dev-dependencies]
 tungstenite = "0.29"
+u6e-proto = { path = "../u6e-proto", default-features = false, features = ["testing"] }

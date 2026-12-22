@@ -28,11 +28,9 @@ use u6e_proto::tls::Identity;
 #[allow(dead_code)]
 #[path = "common/keys.rs"]
 mod keys;
-#[path = "common/tempdir.rs"]
-mod tempdir;
 
 use keys::KEY_CONTROLLER;
-use tempdir::TempDir;
+use u6e_proto::testing::TestDir;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mtls");
 /// The name the controller's certificate carries.
@@ -177,9 +175,9 @@ fn failures_reach(addr: SocketAddr, reason: &str, n: u64) -> String {
 
 #[test]
 fn metrics_are_served_to_the_admitted_scraper_alone() {
-    let dir = TempDir::new("mtls-admitted");
-    install(&dir.0, "controller");
-    let (c, _rt) = controller(&dir.0);
+    let dir = TestDir::new();
+    install(dir.path(), "controller");
+    let (c, _rt) = controller(dir.path());
     let (body, served) = scrape(c.metrics, client("scraper")).unwrap();
     assert_eq!(served, leaf("controller"));
     for zero in ["certificate", "handshake"] {
@@ -213,20 +211,20 @@ fn metrics_are_served_to_the_admitted_scraper_alone() {
 
 #[test]
 fn a_renewal_is_served_at_the_next_connection_and_a_missing_key_fails_only_while_missing() {
-    let dir = TempDir::new("mtls-renewal");
-    install(&dir.0, "controller");
-    let (c, _rt) = controller(&dir.0);
+    let dir = TestDir::new();
+    install(dir.path(), "controller");
+    let (c, _rt) = controller(dir.path());
     assert_eq!(
         scrape(c.metrics, client("scraper")).unwrap().1,
         leaf("controller")
     );
-    install(&dir.0, "controller-renewed");
+    install(dir.path(), "controller-renewed");
     let renewed = leaf("controller-renewed");
     assert_eq!(scrape(c.metrics, client("scraper")).unwrap().1, renewed);
-    fs::remove_file(dir.0.join("key.pem")).unwrap();
+    fs::remove_file(dir.path().join("key.pem")).unwrap();
     assert!(scrape(c.metrics, client("scraper")).is_err());
     assert!(ui_answers(c.http), "the UI is served throughout");
-    install(&dir.0, "controller-renewed");
+    install(dir.path(), "controller-renewed");
     let body = failures_reach(c.metrics, "certificate", 1);
     let certificate =
         "wifi_monitoring_tls_failures_total{endpoint=\"metrics\",reason=\"certificate\"} 1";

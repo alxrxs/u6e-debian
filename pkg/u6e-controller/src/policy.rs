@@ -376,28 +376,7 @@ fn encode(policy: &Policy) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A directory of the test's own, removed when it ends.
-    struct Dir(PathBuf);
-
-    impl Dir {
-        fn new(name: &str) -> Self {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let dir = std::env::temp_dir()
-                .join(format!("u6e-policy-{name}-{}-{nanos}", std::process::id()));
-            fs::create_dir_all(&dir).unwrap();
-            Dir(dir)
-        }
-    }
-
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use u6e_proto::testing::TestDir;
 
     fn blocked(lasts: &[u8]) -> Policy {
         Policy {
@@ -408,8 +387,8 @@ mod tests {
 
     #[test]
     fn saved_then_loaded() {
-        let dir = Dir::new("round-trip");
-        let path = dir.0.join("policy.json");
+        let dir = TestDir::new();
+        let path = dir.path().join("policy.json");
         assert_eq!(load(&path).unwrap(), Policy::default());
         let mut p = blocked(&[2, 1]);
         let c = ConfigId {
@@ -476,8 +455,8 @@ mod tests {
 
     #[test]
     fn limits_are_kept_and_a_bad_one_refused() {
-        let dir = Dir::new("limits");
-        let path = dir.0.join("policy.json");
+        let dir = TestDir::new();
+        let path = dir.path().join("policy.json");
         let mut p = blocked(&[]);
         let rate = |down, up| Rate {
             down_kbit: down,
@@ -518,8 +497,8 @@ mod tests {
     /// A file written before the controller relayed configurations.
     #[test]
     fn a_file_with_blocks_only_loads() {
-        let dir = Dir::new("blocks-only");
-        let path = dir.0.join("policy.json");
+        let dir = TestDir::new();
+        let path = dir.path().join("policy.json");
         fs::write(&path, r#"{"blocked": ["02:00:00:00:00:01"]}"#).unwrap();
         assert_eq!(load(&path).unwrap(), blocked(&[1]));
     }
@@ -528,8 +507,8 @@ mod tests {
     /// first signing time was kept: that time is their sequence number.
     #[test]
     fn a_file_without_first_signing_times_loads() {
-        let dir = Dir::new("no-signed");
-        let path = dir.0.join("policy.json");
+        let dir = TestDir::new();
+        let path = dir.path().join("policy.json");
         let sha = "ab".repeat(32);
         let text =
             format!(r#"{{"blocked": [], "configs": {{"ap1": {{"sha256": "{sha}", "seq": 7}}}}}}"#);
@@ -542,8 +521,8 @@ mod tests {
     /// decisions stand, and the next save goes through.
     #[test]
     fn a_crash_before_the_rename_keeps_the_old_file() {
-        let dir = Dir::new("crash");
-        let path = dir.0.join("policy.json");
+        let dir = TestDir::new();
+        let path = dir.path().join("policy.json");
         save(&path, &blocked(&[1])).unwrap();
         let temp = store::temp_of(&path);
         fs::write(&temp, encode(&blocked(&[1, 2, 3])).unwrap()).unwrap();
@@ -555,8 +534,8 @@ mod tests {
 
     #[test]
     fn a_bad_file_is_an_error() {
-        let dir = Dir::new("bad");
-        let path = dir.0.join("policy.json");
+        let dir = TestDir::new();
+        let path = dir.path().join("policy.json");
         for bad in [
             "",
             "{}",

@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn a_token_is_one_word_from_its_file() {
-        let dir = crate::testdir::TestDir::new();
+        let dir = u6e_proto::testing::TestDir::new();
         let p = dir.path().join("token");
         std::fs::write(&p, "  s.abc123\n").unwrap();
         assert_eq!(read_token(&p).unwrap().0.0, "s.abc123");

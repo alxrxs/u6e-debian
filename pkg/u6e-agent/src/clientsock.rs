@@ -93,7 +93,7 @@ fn alive(pid: libc::pid_t) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testdir::TestDir;
+    use u6e_proto::testing::TestDir;
 
     #[test]
     fn each_socket_has_its_own_path_and_takes_it_along() {

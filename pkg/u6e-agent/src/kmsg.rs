@@ -130,9 +130,9 @@ fn remoteprocs(sys: &Path) -> impl Iterator<Item = (String, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testdir::TestDir;
     use std::io::Write;
     use std::os::unix::fs::symlink;
+    use u6e_proto::testing::TestDir;
 
     const PCI: &str = "4,812,5550000,-;ath11k_pci 0000:01:00.0: firmware crashed: MHI_CB_EE_RDDM\n SUBSYSTEM=pci\n DEVICE=+pci:0000:01:00.0\n";
     const SOC: &str = "3,813,5560000,-;remoteproc remoteproc0: crash detected in cd00000.remoteproc: type fatal error\n";

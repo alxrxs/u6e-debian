@@ -30,6 +30,8 @@ pub mod netdev;
 pub mod nft;
 pub mod shaper;
 pub mod speedtest;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod text;
 #[cfg(feature = "tls")]
 pub mod tls;

@@ -1064,6 +1064,7 @@ name = "u6e-git"
 version = "1.0.0"
 dependencies = [
  "libc",
+ "u6e-proto",
 ]
 
 [[package]]

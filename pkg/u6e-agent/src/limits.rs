@@ -579,11 +579,11 @@ pub fn unacked(fd: std::os::fd::RawFd) -> io::Result<usize> {
 mod tests {
     use super::*;
     use crate::command::tests::station;
-    use crate::testdir::TestDir;
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc::{Receiver, channel};
     use std::thread;
     use u6e_proto::msg::Bss;
+    use u6e_proto::testing::TestDir;
 
     const C1: [u8; 6] = [2, 0, 0, 0, 0, 1];
     const C2: [u8; 6] = [2, 0, 0, 0, 0, 2];

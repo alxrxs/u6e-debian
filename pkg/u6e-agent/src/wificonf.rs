@@ -567,7 +567,7 @@ pub mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    use crate::testdir::TestDir;
+    use u6e_proto::testing::TestDir;
 
     /// What `boot/wifi-up.sh --print` makes of site.conf.example (the
     /// secrets replaced by test values), each radio's configuration as

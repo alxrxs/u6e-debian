@@ -232,7 +232,7 @@ pub mod tests {
     use u6e_proto::frame::decode_frame;
     use u6e_proto::msg::{Event, EventKind, Violation};
 
-    use crate::testdir::TestDir;
+    use u6e_proto::testing::TestDir;
 
     /// What the stand-in guards answer with.
     #[derive(Clone)]

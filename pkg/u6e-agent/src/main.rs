@@ -53,8 +53,6 @@ mod speedtest;
 mod stainfo;
 mod stats;
 mod steer;
-#[cfg(test)]
-mod testdir;
 mod wificonf;
 
 use std::fs;
@@ -391,7 +389,7 @@ mod tests {
 
     #[test]
     fn the_state_line_counts_the_latest_round() {
-        let t = testdir::TestDir::new();
+        let t = u6e_proto::testing::TestDir::new();
         let paths = collect::Paths {
             root: t.path().join("root"),
             hostapd: t.path().join("hostapd"),

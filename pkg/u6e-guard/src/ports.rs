@@ -66,8 +66,8 @@ fn wifi(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testdir::TestDir;
     use std::os::unix::fs::symlink;
+    use u6e_proto::testing::TestDir;
 
     fn netdev(net: &Path, name: &str, ifindex: i32, master: Option<&str>, wifi: bool) {
         let d = net.join(name);

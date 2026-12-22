@@ -52,10 +52,8 @@ use u6e_proto::{mac, speedtest, version};
 mod bao;
 #[path = "common/keys.rs"]
 mod keys;
-#[path = "common/tempdir.rs"]
-mod tempdir;
 
-use tempdir::TempDir;
+use u6e_proto::testing::TestDir;
 
 use keys::{KEY_AP1, KEY_AP2, KEY_CONTROLLER, KEY_SIGNING};
 
@@ -212,12 +210,12 @@ struct Running {
     /// Where its files are.
     dir: PathBuf,
     _rt: Runtime,
-    _dir: Option<TempDir>,
+    _dir: Option<TestDir>,
 }
 
 fn controller(timing: Timing) -> Running {
-    let dir = TempDir::new("controller");
-    let mut r = controller_in(timing, &dir.0);
+    let dir = TestDir::new();
+    let mut r = controller_in(timing, dir.path());
     r._dir = Some(dir);
     r
 }
@@ -708,13 +706,13 @@ struct Binary {
     metrics: SocketAddr,
 }
 
-fn spawn_binary(dir: &TempDir) -> Binary {
-    let key = dir.0.join("key.pem");
+fn spawn_binary(dir: &TestDir) -> Binary {
+    let key = dir.path().join("key.pem");
     fs::write(&key, KEY_CONTROLLER).unwrap();
-    let config = dir.0.join("config.toml");
+    let config = dir.path().join("config.toml");
     fs::write(
         &config,
-        config_text(key.to_str().unwrap(), false, &dir.0, 420),
+        config_text(key.to_str().unwrap(), false, dir.path(), 420),
     )
     .unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_u6e-controller"))
@@ -798,7 +796,7 @@ fn flows_of(seq: u64, conns: &[(u8, u64, u64)]) -> Flows {
 /// traffic before it exits, and started again it goes on from them.
 #[test]
 fn the_history_and_traffic_are_saved_when_the_controller_stops() {
-    let dir = TempDir::new("history-stop");
+    let dir = TestDir::new();
     let mut b = spawn_binary(&dir);
     let mut a = Agent::hello(b.agents, KEY_AP1, "ap1");
     let s = snapshot(1, vec![bss("wlan5", "Corp")], vec![station(MAC, 0, -54)]);
@@ -852,7 +850,7 @@ fn the_history_and_traffic_are_saved_when_the_controller_stops() {
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
     assert!(b.proc.0.wait().unwrap().success());
     for file in ["history", "traffic"] {
-        let saved = fs::metadata(dir.0.join(file)).unwrap();
+        let saved = fs::metadata(dir.path().join(file)).unwrap();
         assert_eq!(saved.permissions().mode() & 0o777, 0o600, "{file}");
     }
     let again = spawn_binary(&dir);
@@ -862,7 +860,7 @@ fn the_history_and_traffic_are_saved_when_the_controller_stops() {
 
 #[test]
 fn unknown_ap_not_listed() {
-    let dir = TempDir::new("unknown-ap");
+    let dir = TestDir::new();
     let b = spawn_binary(&dir);
 
     // TLS 1.3 completes the client's side first; the refusal shows at the read.
@@ -1255,8 +1253,8 @@ fn the_operators_brand_and_theme_are_served_with_the_page() {
     let (head, _) = http_request(r.c.http, "/theme/theme.css", "");
     assert!(head.starts_with("http/1.1 404"), "{head}");
 
-    let dir = TempDir::new("themed");
-    let theme = dir.0.join("theme");
+    let dir = TestDir::new();
+    let theme = dir.path().join("theme");
     fs::create_dir_all(theme.join("fonts")).unwrap();
     fs::write(theme.join("theme.css"), ":root { --accent: #123456; }").unwrap();
     fs::write(theme.join("fonts/sans.woff2"), "wOF2").unwrap();
@@ -1266,7 +1264,7 @@ fn the_operators_brand_and_theme_are_served_with_the_page() {
     );
     let r = configured(
         Timing::default(),
-        &dir.0,
+        dir.path(),
         420,
         Arc::new(FakeStage::default()),
         &extra,
@@ -1609,7 +1607,7 @@ fn lines_of(log: &Receiver<String>, ap: &str) -> Vec<String> {
 
 #[test]
 fn an_unversioned_agent_is_turned_away_once() {
-    let dir = TempDir::new("unversioned");
+    let dir = TestDir::new();
     let b = spawn_binary(&dir);
     let opening = [unhex(HELLO_V0), unhex(KEY_V0)].concat();
     // An old agent redials after each session; every one is turned away.
@@ -1901,11 +1899,11 @@ fn given(limits: &[u6e_proto::msg::Limit]) -> Vec<(String, Option<u32>, Option<u
 #[test]
 fn rate_limits_are_kept_given_to_every_ap_and_shown() {
     use u6e_proto::msg::{LimitState, LimitStatus, LimitTarget};
-    let dir = TempDir::new("limits");
+    let dir = TestDir::new();
     let site = "\n[limits]\nssids = [{ ssid = \"Guest\", down_kbit = 50000 }]\n";
     let r = configured(
         Timing::default(),
-        &dir.0,
+        dir.path(),
         420,
         Arc::new(FakeStage::default()),
         site,
@@ -1942,7 +1940,7 @@ fn rate_limits_are_kept_given_to_every_ap_and_shown() {
     let client = ("02:00:00:00:00:01".to_owned(), Some(20_000), None);
     assert_eq!(given(&a.limit_syncs[1]), [guest.clone(), client.clone()]);
     let saved: Value =
-        serde_json::from_str(&fs::read_to_string(dir.0.join("policy.json")).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(dir.path().join("policy.json")).unwrap()).unwrap();
     assert_eq!(
         saved["limits"],
         json!({"clients": {"02:00:00:00:00:01": {"down_kbit": 20000, "up_kbit": null}}})
@@ -2328,26 +2326,26 @@ fn block_resent_on_reconnect() {
 /// controller starts with.
 #[test]
 fn policy_survives_restart() {
-    let dir = TempDir::new("restart");
+    let dir = TestDir::new();
     let admin = format!("{SAME_SITE}{ADMIN}");
     {
-        let r = controller_in(Timing::default(), &dir.0);
+        let r = controller_in(Timing::default(), dir.path());
         let (status, _) = post(r.c.http, &format!("{CLIENT}/block"), &admin, "");
         assert_eq!(status, 200);
-        let text = fs::read_to_string(dir.0.join("policy.json")).unwrap();
+        let text = fs::read_to_string(dir.path().join("policy.json")).unwrap();
         let saved: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(saved, json!({"blocked": ["02:00:00:00:00:01"]}));
     }
-    let r = controller_in(Timing::default(), &dir.0);
+    let r = controller_in(Timing::default(), dir.path());
     assert_eq!(r.c.state.read().blocked.len(), 1);
     let _a = ap_with_client(&r, KEY_AP1, "ap1", &[MAC]);
 
     // A policy file that does not parse stops the controller from starting
     // rather than letting every blocked client back on.
     drop(r);
-    fs::write(dir.0.join("policy.json"), "{\"blocked\": [\"02:00\"]}").unwrap();
+    fs::write(dir.path().join("policy.json"), "{\"blocked\": [\"02:00\"]}").unwrap();
     let rt = Builder::new_current_thread().enable_all().build().unwrap();
-    let config = Config::parse(&config_text("unused.pem", true, &dir.0, 420)).unwrap();
+    let config = Config::parse(&config_text("unused.pem", true, dir.path(), 420)).unwrap();
     let resolver: Arc<dyn Resolve> = Arc::new(FakeDns::default());
     let started = rt.block_on(start(
         &config,
@@ -3734,8 +3732,8 @@ fn the_latest_is_signed_again_never_an_older_one() {
 /// AP back on its image's configuration is signed the latest again, newer.
 #[test]
 fn a_restarted_controller_still_signs_its_latest_again() {
-    let dir = TempDir::new("restart-latest");
-    let r = controller_in(Timing::default(), &dir.0);
+    let dir = TestDir::new();
+    let r = controller_in(Timing::default(), dir.path());
     let built = now_ms() - 60_000;
     let mut ap1 = ap_on(&r, KEY_AP1, "ap1", "img-1-ap1", built, image_config(1));
     let mut judge = Judge {
@@ -3748,7 +3746,7 @@ fn a_restarted_controller_still_signs_its_latest_again() {
     asked.join().unwrap().unwrap();
     drop(ap1);
     drop(r);
-    let r = controller_in(Timing::default(), &dir.0);
+    let r = controller_in(Timing::default(), dir.path());
     let mut ap1 = ap_on(&r, KEY_AP1, "ap1", "img-1-ap1", built, image_config(1));
     let mut rebooted = Judge {
         ap: "ap1",
@@ -3973,8 +3971,8 @@ fn gate_kept(dir: &Path) {
 #[test]
 fn an_upgrade_rolls_out_the_newest_image_and_its_gate_ends_it() {
     let stage = Arc::new(FakeStage::default());
-    let dir = TempDir::new("upgrade");
-    let r = managed(Timing::default(), &dir.0, 420, Arc::clone(&stage));
+    let dir = TestDir::new();
+    let r = managed(Timing::default(), dir.path(), 420, Arc::clone(&stage));
     for id in ["img-1-ap1", "img-2-ap1"] {
         keep(&r, id, "ap1").unwrap();
     }
@@ -4004,7 +4002,7 @@ fn an_upgrade_rolls_out_the_newest_image_and_its_gate_ends_it() {
         (409, &json!("the rollout of img-2-ap1 to ap1 is not over"))
     );
     // Kept on disk at the step it is at.
-    gate_kept(&dir.0);
+    gate_kept(dir.path());
 
     // Back with the image and its radio, but no client yet: not yet.
     let manifest = "image:     img-2-ap1\nbuilt_ms:  2\n";
@@ -4042,9 +4040,9 @@ fn an_upgrade_rolls_out_the_newest_image_and_its_gate_ends_it() {
 /// refused before anything is done to it.
 #[test]
 fn a_rollout_that_fails_its_gate_is_rolled_back() {
-    let dir = TempDir::new("rollback");
+    let dir = TestDir::new();
     let stage = Arc::new(FakeStage::default());
-    let r = managed(Timing::default(), &dir.0, 1, Arc::clone(&stage));
+    let r = managed(Timing::default(), dir.path(), 1, Arc::clone(&stage));
     for id in ["img-1-ap1", "img-2-ap1"] {
         keep(&r, id, "ap1").unwrap();
     }
@@ -4077,7 +4075,7 @@ fn a_rollout_that_fails_its_gate_is_rolled_back() {
     );
 
     keep(&r, "img-4-ap1", "ap1").unwrap();
-    fs::write(dir.0.join("images/img-4-ap1/Image"), "another kernel").unwrap();
+    fs::write(dir.path().join("images/img-4-ap1/Image"), "another kernel").unwrap();
     let id = started("img-4-ap1");
     assert_eq!(
         wait_result(&r, id),
@@ -4110,9 +4108,9 @@ fn a_rollout_that_fails_its_gate_is_rolled_back() {
 /// being rolled out to.
 #[test]
 fn rollouts_run_one_at_a_time() {
-    let dir = TempDir::new("one");
+    let dir = TestDir::new();
     let stage = Arc::new(FakeStage::default());
-    let r = managed(Timing::default(), &dir.0, 1, Arc::clone(&stage));
+    let r = managed(Timing::default(), dir.path(), 1, Arc::clone(&stage));
     for (id, ap) in [
         ("img-1-ap1", "ap1"),
         ("img-2-slow-ap1", "ap1"),
@@ -4156,9 +4154,9 @@ fn rollouts_run_one_at_a_time() {
 /// does nothing.
 #[test]
 fn a_step_that_cannot_be_saved_is_not_taken() {
-    let dir = TempDir::new("unsaved");
+    let dir = TestDir::new();
     let stage = Arc::new(FakeStage::default());
-    let r = managed(Timing::default(), &dir.0, 60, Arc::clone(&stage));
+    let r = managed(Timing::default(), dir.path(), 60, Arc::clone(&stage));
     for id in ["img-1-ap1", "img-2-slow-ap1"] {
         keep(&r, id, "ap1").unwrap();
     }
@@ -4171,7 +4169,7 @@ fn a_step_that_cannot_be_saved_is_not_taken() {
         stage.staged.lock().unwrap().len() == 1
     });
     // The file can no longer be replaced: a directory is in its place.
-    let path = dir.0.join("policy.json");
+    let path = dir.path().join("policy.json");
     fs::remove_file(&path).unwrap();
     fs::create_dir_all(path.join("x")).unwrap();
     let result = wait_result(&r, id);
@@ -4203,9 +4201,9 @@ fn hold(r: &Running, ap: &str, reason: Option<&str>) -> Result<String, String> {
 /// refused while a rollout runs.
 #[test]
 fn a_held_ap_is_left_alone_and_a_rollout_refuses_a_hold() {
-    let dir = TempDir::new("hold");
+    let dir = TestDir::new();
     let stage = Arc::new(FakeStage::default());
-    let r = managed(Timing::default(), &dir.0, 1, Arc::clone(&stage));
+    let r = managed(Timing::default(), dir.path(), 1, Arc::clone(&stage));
     for (id, ap) in [
         ("img-1-ap1", "ap1"),
         ("img-2-slow-ap1", "ap1"),
@@ -4248,7 +4246,7 @@ fn a_held_ap_is_left_alone_and_a_rollout_refuses_a_hold() {
     // Kept across a restart.
     drop((ap1, ap2));
     drop(r);
-    let r = managed(Timing::default(), &dir.0, 1, Arc::clone(&stage));
+    let r = managed(Timing::default(), dir.path(), 1, Arc::clone(&stage));
     let mut ap1 = ap_on(&r, KEY_AP1, "ap1", "img-1-ap1", 1, image_config(1));
     ap1.expect_sync();
     assert_eq!(refused(&r, "ap1"), (409, held));
@@ -4273,11 +4271,11 @@ fn a_held_ap_is_left_alone_and_a_rollout_refuses_a_hold() {
     drop(r);
 
     // A hold past its time holds nothing.
-    let path = dir.0.join("policy.json");
+    let path = dir.path().join("policy.json");
     let mut v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     v["holds"] = json!({"ap2": {"reason": "lost", "until_ms": 1}});
     fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
-    let r = managed(Timing::default(), &dir.0, 1, Arc::clone(&stage));
+    let r = managed(Timing::default(), dir.path(), 1, Arc::clone(&stage));
     let mut ap1 = ap_on(&r, KEY_AP1, "ap1", "img-1-ap1", 1, image_config(1));
     ap1.expect_sync();
     let (status, v) = upgrade(&r, "ap1", "img-2-slow-ap1");
@@ -4290,19 +4288,19 @@ fn a_held_ap_is_left_alone_and_a_rollout_refuses_a_hold() {
 /// died with it having left the AP anywhere.
 #[test]
 fn a_restarted_controller_goes_on_with_the_rollout() {
-    let dir = TempDir::new("restart-gate");
+    let dir = TestDir::new();
     let stage = Arc::new(FakeStage::default());
-    let r = managed(Timing::default(), &dir.0, 420, Arc::clone(&stage));
+    let r = managed(Timing::default(), dir.path(), 420, Arc::clone(&stage));
     for id in ["img-1-ap1", "img-2-ap1"] {
         keep(&r, id, "ap1").unwrap();
     }
     let mut ap1 = ap_on(&r, KEY_AP1, "ap1", "img-1-ap1", 1, image_config(1));
     ap1.expect_sync();
     let id = upgrade(&r, "ap1", "img-2-ap1").1["id"].as_u64().unwrap();
-    gate_kept(&dir.0);
+    gate_kept(dir.path());
     drop(ap1);
     drop(r);
-    let r = managed(Timing::default(), &dir.0, 420, Arc::clone(&stage));
+    let r = managed(Timing::default(), dir.path(), 420, Arc::clone(&stage));
     let manifest = "image:     img-2-ap1\nbuilt_ms:  2\n";
     let mut ap1 = Agent::running(r.c.agents, KEY_AP1, "ap1", manifest);
     ap1.send(&AgentMsg::Key(running_config(1, image_config(2))))
@@ -4313,7 +4311,7 @@ fn a_restarted_controller_goes_on_with_the_rollout() {
     drop(r);
 
     // During the staging.
-    let r = managed(Timing::default(), &dir.0, 420, Arc::clone(&stage));
+    let r = managed(Timing::default(), dir.path(), 420, Arc::clone(&stage));
     keep(&r, "img-3-slow-ap1", "ap1").unwrap();
     let manifest = "image:     img-2-ap1\nbuilt_ms:  2\n";
     let mut ap1 = Agent::running(r.c.agents, KEY_AP1, "ap1", manifest);
@@ -4326,7 +4324,7 @@ fn a_restarted_controller_goes_on_with_the_rollout() {
     wait_for("the staging", || stage.staged.lock().unwrap().len() == 2);
     drop(ap1);
     drop(r);
-    let r = managed(Timing::default(), &dir.0, 420, Arc::clone(&stage));
+    let r = managed(Timing::default(), dir.path(), 420, Arc::clone(&stage));
     wait_for("the staging again", || {
         stage.staged.lock().unwrap().len() == 3
     });
@@ -4356,9 +4354,9 @@ fn a_restarted_controller_goes_on_with_the_rollout() {
 /// never "refused" with the AP left in stock.
 #[test]
 fn a_restart_during_the_aps_reboot_waits_for_it() {
-    let dir = TempDir::new("restart-reboot");
+    let dir = TestDir::new();
     let stage = Arc::new(FakeStage::default());
-    let r = managed(Timing::default(), &dir.0, 2, Arc::clone(&stage));
+    let r = managed(Timing::default(), dir.path(), 2, Arc::clone(&stage));
     for id in ["img-1-ap1", "img-2-slow-ap1"] {
         keep(&r, id, "ap1").unwrap();
     }
@@ -4373,7 +4371,7 @@ fn a_restart_during_the_aps_reboot_waits_for_it() {
 
     // Back up within the gate's time: staged again, then done.
     *stage.away.lock().unwrap() = Some(Instant::now() + Duration::from_millis(800));
-    let r = managed(Timing::default(), &dir.0, 2, Arc::clone(&stage));
+    let r = managed(Timing::default(), dir.path(), 2, Arc::clone(&stage));
     wait_for("the staging again", || {
         stage.staged.lock().unwrap().len() == 2
     });
@@ -4387,7 +4385,7 @@ fn a_restart_during_the_aps_reboot_waits_for_it() {
     drop(r);
 
     // Away for longer than that, through the rollback too: failed, alerted.
-    let r = managed(Timing::default(), &dir.0, 2, Arc::clone(&stage));
+    let r = managed(Timing::default(), dir.path(), 2, Arc::clone(&stage));
     keep(&r, "img-3-slow-ap1", "ap1").unwrap();
     let manifest = "image:     img-2-slow-ap1\nbuilt_ms:  2\n";
     let mut ap1 = Agent::running(r.c.agents, KEY_AP1, "ap1", manifest);
@@ -4401,7 +4399,7 @@ fn a_restart_during_the_aps_reboot_waits_for_it() {
     drop(ap1);
     drop(r);
     *stage.away.lock().unwrap() = Some(Instant::now() + Duration::from_secs(3600));
-    let r = managed(Timing::default(), &dir.0, 2, Arc::clone(&stage));
+    let r = managed(Timing::default(), dir.path(), 2, Arc::clone(&stage));
     let result = wait_result(&r, id);
     assert_eq!(result["outcome"], "failed", "{result}");
     let detail = result["detail"].as_str().unwrap();
@@ -4424,29 +4422,29 @@ fn a_restart_during_the_aps_reboot_waits_for_it() {
 /// back.
 #[test]
 fn a_gate_resumed_with_no_ap_back_is_rolled_back() {
-    let dir = TempDir::new("restart-down");
+    let dir = TestDir::new();
     let stage = Arc::new(FakeStage::default());
     let timing = Timing {
         resume: Duration::from_millis(1500),
         ..Timing::default()
     };
-    let r = managed(timing, &dir.0, 420, Arc::clone(&stage));
+    let r = managed(timing, dir.path(), 420, Arc::clone(&stage));
     for id in ["img-1-ap1", "img-2-ap1"] {
         keep(&r, id, "ap1").unwrap();
     }
     let mut ap1 = ap_on(&r, KEY_AP1, "ap1", "img-1-ap1", 1, image_config(1));
     ap1.expect_sync();
     let id = upgrade(&r, "ap1", "img-2-ap1").1["id"].as_u64().unwrap();
-    gate_kept(&dir.0);
+    gate_kept(dir.path());
     drop(ap1);
     drop(r);
     // Its gate long past, as after a long time down.
-    let path = dir.0.join("policy.json");
+    let path = dir.path().join("policy.json");
     let mut v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     v["rollouts"][0]["phase"]["gate"]["deadline_ms"] = json!(1);
     fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
     let started = Instant::now();
-    let r = managed(timing, &dir.0, 420, Arc::clone(&stage));
+    let r = managed(timing, dir.path(), 420, Arc::clone(&stage));
     assert_eq!(wait_result(&r, id)["outcome"], "rolled_back");
     assert!(started.elapsed() >= Duration::from_millis(1400));
     assert_eq!(
@@ -4459,9 +4457,9 @@ fn a_gate_resumed_with_no_ap_back_is_rolled_back() {
 /// controller turns away, which can never pass.
 #[test]
 fn an_unhealthy_gate_is_rolled_back_at_once() {
-    let dir = TempDir::new("unhealthy");
+    let dir = TestDir::new();
     let stage = Arc::new(FakeStage::default());
-    let r = managed(Timing::default(), &dir.0, 420, Arc::clone(&stage));
+    let r = managed(Timing::default(), dir.path(), 420, Arc::clone(&stage));
     for id in ["img-1-ap1", "img-2-ap1"] {
         keep(&r, id, "ap1").unwrap();
     }
@@ -4489,9 +4487,9 @@ fn an_unhealthy_gate_is_rolled_back_at_once() {
 /// configuration was signed.
 #[test]
 fn an_ap_back_during_a_rollout_gets_its_configuration_after_it() {
-    let dir = TempDir::new("after");
+    let dir = TestDir::new();
     let stage = Arc::new(FakeStage::default());
-    let r = managed(Timing::default(), &dir.0, 1, Arc::clone(&stage));
+    let r = managed(Timing::default(), dir.path(), 1, Arc::clone(&stage));
     for id in ["img-1-ap1", "img-2-slow-ap1"] {
         keep(&r, id, "ap1").unwrap();
     }
@@ -4529,9 +4527,9 @@ fn an_ap_back_during_a_rollout_gets_its_configuration_after_it() {
 /// take it, `image add` hands over an image as the build keeps it.
 #[test]
 fn the_local_commands_reach_the_running_controller() {
-    let dir = TempDir::new("cli");
+    let dir = TestDir::new();
     let _b = spawn_binary(&dir);
-    let config = dir.0.join("config.toml");
+    let config = dir.path().join("config.toml");
     let command = |args: &[&str], stdin: &str| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_u6e-controller"))
             .args(args)
@@ -4563,13 +4561,13 @@ fn the_local_commands_reach_the_running_controller() {
     );
     let (ok, _, why) = command(&["apply", "ap1"], "#!/bin/sh\n");
     assert!(!ok && why.contains("no install_confs"), "{why}");
-    let image = build_image(&dir.0, "img-1-ap1", "ap1");
+    let image = build_image(dir.path(), "img-1-ap1", "ap1");
     let image = image.to_str().unwrap();
     assert_eq!(
         command(&["image", "add", image], ""),
         (true, "img-1-ap1 kept for ap1".into(), String::new())
     );
-    assert!(dir.0.join("images/img-1-ap1/MANIFEST").exists());
+    assert!(dir.path().join("images/img-1-ap1/MANIFEST").exists());
     let (ok, _, usage) = command(&["image"], "");
     assert!(!ok && usage.starts_with("usage:"), "{usage}");
 }
@@ -4609,9 +4607,9 @@ fn clients_are_named_by_their_leases() {
          kea_lease_expiry_timestamp_seconds{device=\"\",family=\"ipv4\",hostname=\"gone\",\
          ip=\"192.0.2.11\",mac=\"02:00:00:00:00:02\",subnet_id=\"1\"} 1e+09\n",
     );
-    let dir = TempDir::new("leases");
+    let dir = TestDir::new();
     let extra = format!("[leases]\nexporters = [\"{leases}\"]\n");
-    let r = configured(Timing::default(), &dir.0, 420, Arc::default(), &extra);
+    let r = configured(Timing::default(), dir.path(), 420, Arc::default(), &extra);
     r.dns
         .names
         .lock()
@@ -4709,13 +4707,13 @@ fn the_guards_are_seeded_then_set_up() {
          kea_lease_expiry_timestamp_seconds{device=\"\",family=\"ipv6\",hostname=\"tablet\",\
          ip=\"2001:db8::10\",mac=\"02:00:00:00:00:01\",subnet_id=\"2\"} 4.1e+09\n",
     );
-    let dir = TempDir::new("guards");
+    let dir = TestDir::new();
     let extra = format!(
         "[leases]\nexporters = [\"{leases}\"]\n[guards]\nenforce = [42]\n\
          static = [{{ mac = \"02:00:00:00:00:09\", ip = \"192.0.2.9\" }}]\n\
          dhcp_servers = [\"192.0.2.53\"]\ndhcp_relays = [\"192.0.2.2\"]\n"
     );
-    let r = configured(Timing::default(), &dir.0, 420, Arc::default(), &extra);
+    let r = configured(Timing::default(), dir.path(), 420, Arc::default(), &extra);
     wait_for("the leases read", || {
         metrics_of(&r, "wifi_leases_active ") == ["wifi_leases_active 1"]
     });
@@ -4755,9 +4753,9 @@ fn no_seed_before_the_leases_are_read() {
     let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = gone.local_addr().unwrap();
     drop(gone);
-    let dir = TempDir::new("noseed");
+    let dir = TestDir::new();
     let extra = format!("[leases]\nexporters = [\"{addr}\"]\n[guards]\nenforce = [42]\n");
-    let r = configured(Timing::default(), &dir.0, 420, Arc::default(), &extra);
+    let r = configured(Timing::default(), dir.path(), 420, Arc::default(), &extra);
     wait_for("the failed read", || {
         metrics_of(&r, "wifi_leases_exporter_up")
             == [format!("wifi_leases_exporter_up{{exporter=\"{addr}\"}} 0")]
@@ -4779,9 +4777,9 @@ fn no_seed_before_the_leases_are_read() {
 /// roamed in would be unknown to its new AP.
 #[test]
 fn no_enforcing_without_the_leases() {
-    let dir = TempDir::new("noleases");
+    let dir = TestDir::new();
     let extra = "[guards]\nenforce = [42]\n";
-    let r = configured(Timing::default(), &dir.0, 420, Arc::default(), extra);
+    let r = configured(Timing::default(), dir.path(), 420, Arc::default(), extra);
     let mut a = ap_with_client(&r, KEY_AP1, "ap1", &[]);
     wait_for("the mode", || {
         a.hears_nothing(Duration::from_millis(100));
@@ -5026,7 +5024,7 @@ fn eap_tls(identity: &str) -> u6e_proto::msg::StationAuth {
 /// reasons, and the identity's series.
 #[test]
 fn identity_sessions_timeline_and_auth_problems() {
-    let dir = TempDir::new("history");
+    let dir = TestDir::new();
     let now = now_ms();
     let failing = [0x02, 0, 0, 0, 0, 0x02];
     let lines = vec![
@@ -5046,7 +5044,7 @@ fn identity_sessions_timeline_and_auth_problems() {
     let extra = format!("[radius]\nloki = \"{loki}\"\nselector = '{{job=\"radius-auth\"}}'\n");
     let r = configured(
         Timing::default(),
-        &dir.0,
+        dir.path(),
         420,
         Arc::new(FakeStage::default()),
         &extra,
@@ -5222,13 +5220,13 @@ fn identity_sessions_timeline_and_auth_problems() {
 /// so; the APs' side is all there.
 #[test]
 fn without_loki_the_radius_side_is_left_out() {
-    let dir = TempDir::new("no-loki");
+    let dir = TestDir::new();
     let answer = Arc::new(Mutex::new("<html>".to_owned()));
     let loki = fake_loki(answer, Arc::new(Mutex::new(0)));
     let extra = format!("[radius]\nloki = \"{loki}\"\nselector = '{{job=\"x\"}}'\n");
     let r = configured(
         Timing::default(),
-        &dir.0,
+        dir.path(),
         420,
         Arc::new(FakeStage::default()),
         &extra,
@@ -6226,14 +6224,14 @@ fn with_mapping(mapping: Option<Value>) -> (Running, Arc<Mutex<bao::Store>>, Run
             .push(m);
     }
     let addr = rt.block_on(bao::serve(Arc::clone(&store))).unwrap();
-    let dir = TempDir::new("controller");
-    fs::write(dir.0.join("bao-token"), "s.test\n").unwrap();
+    let dir = TestDir::new();
+    fs::write(dir.path().join("bao-token"), "s.test\n").unwrap();
     let extra = format!(
         "[mac_auth]\nurl = \"https://127.0.0.1:{}\"\nca = \"{}/ca.pem\"\ntoken = \"{}\"\n\
          path = \"mac-auth\"\nvlans = [42, 43]\nssids = [\"iot\"]\n",
         addr.port(),
         bao::TLS,
-        dir.0.join("bao-token").display()
+        dir.path().join("bao-token").display()
     );
     let timing = Timing {
         mac_auth: u6e_controller::macauth::Waits {
@@ -6243,7 +6241,13 @@ fn with_mapping(mapping: Option<Value>) -> (Running, Arc<Mutex<bao::Store>>, Run
         },
         ..Timing::default()
     };
-    let mut r = configured(timing, &dir.0, 420, Arc::new(FakeStage::default()), &extra);
+    let mut r = configured(
+        timing,
+        dir.path(),
+        420,
+        Arc::new(FakeStage::default()),
+        &extra,
+    );
     r._dir = Some(dir);
     (r, store, rt)
 }

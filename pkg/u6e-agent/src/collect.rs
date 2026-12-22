@@ -792,10 +792,10 @@ fn gone(r: &Radio) -> Radio {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testdir::TestDir;
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixDatagram;
     use u6e_proto::msg::{Band, RateMode};
+    use u6e_proto::testing::TestDir;
 
     const INTERFACES: &[u8] = include_bytes!("../tests/fixtures/interfaces.bin");
     const STATIONS: &[u8] = include_bytes!("../tests/fixtures/station-wlan5.42.bin");

@@ -612,7 +612,7 @@ pub fn supervise(state: &Shared, now: SystemTime) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testdir::TestDir;
+    use u6e_proto::testing::TestDir;
 
     fn request(secs: u16) -> CaptureRequest {
         CaptureRequest {

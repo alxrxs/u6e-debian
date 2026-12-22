@@ -7,3 +7,6 @@ publish = false
 
 [dependencies]
 u6e-proto = { path = "../u6e-proto", default-features = false }
+
+[dev-dependencies]
+u6e-proto = { path = "../u6e-proto", default-features = false, features = ["testing"] }

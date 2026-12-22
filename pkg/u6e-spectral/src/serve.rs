@@ -361,7 +361,7 @@ mod tests {
 
     use crate::radio::tests::{tree, writes};
     use crate::sample::tests::RECORDED;
-    use crate::testdir::TestDir;
+    use u6e_proto::testing::TestDir;
 
     const WAIT: Duration = Duration::from_secs(10);
     const REFUSED: &str = "refused: not start or stop of radio24, radio5 or radio6";

@@ -217,13 +217,7 @@ impl Git {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-
-    fn dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("u6e-git-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
-    }
+    use u6e_proto::testing::TestDir;
 
     fn git(timeout: Duration) -> Git {
         Git {
@@ -240,22 +234,21 @@ mod tests {
 
     #[test]
     fn a_run_past_its_bound_is_stopped() {
-        let d = dir("bound");
+        let d = TestDir::new();
         let g = git(Duration::from_millis(300));
-        g.ok(&d, &["init", "--quiet"]).unwrap();
+        g.ok(d.path(), &["init", "--quiet"]).unwrap();
         // An alias that never ends, as a stalled fetch would not.
         let start = Instant::now();
-        let r = g.run(&d, &["-c", "alias.hang=!sleep 30", "hang"]);
+        let r = g.run(d.path(), &["-c", "alias.hang=!sleep 30", "hang"]);
         assert_eq!(r, Err(Error::TimedOut("git -c".into())));
         assert!(start.elapsed() < Duration::from_secs(5));
-        let _ = fs::remove_dir_all(d);
     }
 
     #[test]
     fn a_failure_says_why() {
-        let d = dir("cause");
+        let d = TestDir::new();
         let e = git(Duration::from_secs(10))
-            .ok(&d, &["rev-parse", "HEAD"])
+            .ok(d.path(), &["rev-parse", "HEAD"])
             .unwrap_err();
         assert!(
             matches!(&e, Error::Failed(c) if c.starts_with("git rev-parse: fatal: not a git repository")),
@@ -268,19 +261,18 @@ mod tests {
             "WARNING: UNPROTECTED PRIVATE KEY FILE!; Permissions 0644 for 'k' are too open.; \
              fatal: Could not read from remote repository."
         );
-        let _ = fs::remove_dir_all(d);
     }
 
     #[test]
     fn keys_and_paths_are_checked() {
-        let d = dir("keys");
-        let key = d.join("key");
+        let d = TestDir::new();
+        let key = d.path().join("key");
         fs::write(&key, "k").unwrap();
         fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(check_key(&key).unwrap_err().contains("mode 644"));
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(check_key(&key), Ok(()));
-        assert!(check_key(&d).unwrap_err().contains("is not a file"));
+        assert!(check_key(d.path()).unwrap_err().contains("is not a file"));
         assert!(plain_path(Path::new("/etc/wifi-controller/git-key")));
         for bad in ["relative/key", "/a b/key", "/a;b", "/a$(x)", "/é"] {
             assert!(!plain_path(Path::new(bad)), "{bad}");
@@ -295,6 +287,5 @@ mod tests {
         assert!(remote(Some("/k"), None).check().is_err());
         assert!(remote(None, Some("/h")).check().is_err());
         assert!(remote(Some("/k k"), Some("/h")).check().is_err());
-        let _ = fs::remove_dir_all(d);
     }
 }

@@ -734,7 +734,7 @@ mod tests {
     use std::fs;
     use std::process::Command as Std;
 
-    use crate::testdir::TestDir;
+    use u6e_proto::testing::TestDir;
 
     fn hashes(n: &[u8]) -> Vec<String> {
         n.iter().map(|b| format!("{b:064x}")).collect()

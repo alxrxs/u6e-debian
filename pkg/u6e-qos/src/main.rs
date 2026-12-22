@@ -183,7 +183,7 @@ fn store(path: &Path, stas: &[Sta]) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
-    use std::path::PathBuf;
+    use u6e_proto::testing::TestDir;
 
     #[derive(Default)]
     struct Fake {
@@ -212,8 +212,8 @@ mod tests {
     }
 
     /// This process's user: the owner of the directory it made.
-    fn uid(d: &Path) -> u32 {
-        fs::metadata(d).unwrap().uid()
+    fn uid(d: &TestDir) -> u32 {
+        fs::metadata(d.path()).unwrap().uid()
     }
 
     const A: &str = "set wlan5-2 42 02:00:00:00:00:61 mscs=f0/7/1000/5f";
@@ -221,28 +221,17 @@ mod tests {
     const MA: [u8; 6] = [2, 0, 0, 0, 0, 0x61];
     const MB: [u8; 6] = [2, 0, 0, 0, 0, 0x62];
 
-    fn dir() -> PathBuf {
-        let d = env::temp_dir().join(format!(
-            "u6e-qos-{}-{:?}",
-            process::id(),
-            std::thread::current().id()
-        ));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
+    fn req(h: &mut Fake, d: &TestDir, line: &str) -> Result<(), String> {
+        handle(h, d.path(), Request::parse(line).unwrap())
     }
 
-    fn req(h: &mut Fake, d: &Path, line: &str) -> Result<(), String> {
-        handle(h, d, Request::parse(line).unwrap())
-    }
-
-    fn state(d: &Path) -> String {
-        fs::read_to_string(d.join("state")).unwrap_or_default()
+    fn state(d: &TestDir) -> String {
+        fs::read_to_string(d.path().join("state")).unwrap_or_default()
     }
 
     #[test]
     fn a_set_replaces_the_table_records_the_station_and_decelerates_it() {
-        let (mut h, d) = (Fake::default(), dir());
+        let (mut h, d) = (Fake::default(), TestDir::new());
         req(&mut h, &d, A).unwrap();
         req(&mut h, &d, B).unwrap();
         assert_eq!(state(&d), format!("{A}\n{B}\n"));
@@ -258,7 +247,7 @@ mod tests {
 
     #[test]
     fn del_and_flush_remove_stations_and_the_table_with_the_last() {
-        let (mut h, d) = (Fake::default(), dir());
+        let (mut h, d) = (Fake::default(), TestDir::new());
         req(&mut h, &d, A).unwrap();
         req(&mut h, &d, B).unwrap();
         // Another BSS's station of that address is not this one.
@@ -277,18 +266,18 @@ mod tests {
 
     #[test]
     fn connections_are_answered_one_at_a_time_in_the_order_they_came() {
-        let (mut h, d) = (Fake::default(), dir());
-        let listener = UnixListener::bind(d.join("sock")).unwrap();
+        let (mut h, d) = (Fake::default(), TestDir::new());
+        let listener = UnixListener::bind(d.path().join("sock")).unwrap();
         let mut clients = Vec::new();
         for line in [A, B, "del wlan5-2 02:00:00:00:00:61", "bogus"] {
-            let mut c = UnixStream::connect(d.join("sock")).unwrap();
+            let mut c = UnixStream::connect(d.path().join("sock")).unwrap();
             writeln!(c, "{line}").unwrap();
             c.shutdown(std::net::Shutdown::Write).unwrap();
             clients.push(c);
         }
         // Once the four are answered, the next accept finds none.
         listener.set_nonblocking(true).unwrap();
-        let end = serve(&listener, &d, &mut h, uid(&d)).unwrap_err();
+        let end = serve(&listener, d.path(), &mut h, uid(&d)).unwrap_err();
         assert_eq!(end.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(state(&d), format!("{B}\n"));
         assert_eq!(h.decelerated, [MA, MB, MA]);
@@ -308,10 +297,10 @@ mod tests {
 
     #[test]
     fn a_peer_of_another_user_gets_no_answer() {
-        let (mut h, d) = (Fake::default(), dir());
+        let (mut h, d) = (Fake::default(), TestDir::new());
         let (a, mut b) = UnixStream::pair().unwrap();
         writeln!(b, "{A}").unwrap();
-        assert!(answer(&mut h, &d, &a, uid(&d).wrapping_add(1)).is_err());
+        assert!(answer(&mut h, d.path(), &a, uid(&d).wrapping_add(1)).is_err());
         drop(a);
         // Closed unread: an end of file, or a reset.
         let mut r = String::new();
@@ -327,7 +316,7 @@ mod tests {
                 no_ecm: true,
                 ..Fake::default()
             },
-            dir(),
+            TestDir::new(),
         );
         req(&mut h, &d, A).unwrap();
         assert_eq!(state(&d), format!("{A}\n"));
@@ -336,7 +325,7 @@ mod tests {
 
     #[test]
     fn a_refused_table_leaves_everything_as_it_was() {
-        let (mut h, d) = (Fake::default(), dir());
+        let (mut h, d) = (Fake::default(), TestDir::new());
         req(&mut h, &d, A).unwrap();
         h.refuse = true;
         assert_eq!(req(&mut h, &d, B), Err("Error: refused".into()));

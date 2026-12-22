@@ -446,8 +446,8 @@ pub mod tests {
 
     use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 
-    use crate::testdir::TestDir;
     use crate::wificonf::tests::{WLAN5, edit, fixture};
+    use u6e_proto::testing::TestDir;
 
     /// The test configuration key and its public half; and another key.
     pub fn signer() -> Ed25519KeyPair {

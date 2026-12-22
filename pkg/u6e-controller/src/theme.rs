@@ -152,7 +152,7 @@ pub async fn file(dir: Option<&Path>, path: &str, req: &HeaderMap) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testdir::TestDir;
+    use u6e_proto::testing::TestDir;
 
     fn check(brand: Option<&str>, theme: Option<&str>) -> Result<Settings, String> {
         File {

@@ -488,45 +488,35 @@ table netdev u6e-shaper {
     fn nftables_takes_the_ruleset_and_takes_it_away() {
         use crate::host::{Host, System};
         use std::process::Command;
-        let run = |args: &[&str]| Command::new(args[0]).args(&args[1..]).output();
-        let made = std::thread::spawn(move || {
-            // SAFETY: unshare affects this thread alone, which holds nothing else.
-            if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
-                return false;
-            }
+        use u6e_proto::cmd::NFT;
+        use u6e_proto::testing::{in_netns, ip};
+        in_netns(&[NFT], || {
             for d in ["wlan5", "wlan5.42", "wlan6", "vlan42"] {
-                let ok = run(&["ip", "link", "add", d, "type", "dummy"])
-                    .is_ok_and(|o| o.status.success());
-                assert!(ok, "ip link add {d}");
+                ip(&format!("link add {d} type dummy"));
             }
+            let nft = |args: &str| {
+                let out = Command::new(NFT).args(args.split(' ')).output().unwrap();
+                String::from_utf8(out.stdout).unwrap()
+            };
             let mut s = spec();
             s.ssids[0].rate = rate(None, Some(10_000));
             let t = tags(&s, &Slots::default().assign(&s), |_| true);
             let mut h = System::default();
-            if !h.nft.exists() {
-                return false;
-            }
             h.nft(&ruleset(&t)).unwrap();
             // Twice: the script replaces what is there.
             h.nft(&ruleset(&t)).unwrap();
-            let listed = run(&["nft", "list", "table", "netdev", "u6e-shaper"]).unwrap();
-            let listed = String::from_utf8(listed.stdout).unwrap();
+            let listed = nft("list table netdev u6e-shaper");
             assert!(
                 listed.contains("ether saddr 02:00:00:00:00:01 meta priority set 2:1000 accept"),
                 "{listed}"
             );
             assert!(listed.contains("meta priority set 2:100"), "{listed}");
             h.nft(&ruleset(&Tags::default())).unwrap();
-            let gone = run(&["nft", "list", "ruleset"]).unwrap();
-            assert!(gone.stdout.is_empty());
+            assert_eq!(nft("list ruleset"), "");
             // A netdev that is not there is refused, with nft's reason.
             let mut bad = t.clone();
             bad.up_devs.push("wlan24".into());
             assert!(h.nft(&ruleset(&bad)).is_err());
-            true
         });
-        if !made.join().expect("the test passed") {
-            eprintln!("skipped: no network namespace of its own, or no nft");
-        }
     }
 }

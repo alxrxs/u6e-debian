@@ -20,8 +20,6 @@ mod offload;
 mod pcapng;
 mod serve;
 mod sock;
-#[cfg(test)]
-mod testdir;
 
 use std::ffi::CStr;
 use std::fs;
@@ -103,10 +101,10 @@ mod tests {
     use super::*;
     use crate::offload::tests::{ap, nft_log, pending, read};
     use crate::offload::{Devs, take};
-    use crate::testdir::TestDir;
     use u6e_proto::capture::RESTORE;
     use u6e_proto::ecm::DEFUNCT_BY_MAC;
     use u6e_proto::msg::CaptureMechanism;
+    use u6e_proto::testing::TestDir;
 
     /// The unit's last step of one helper runs while another helper's
     /// capture holds the lock: it leaves that capture's flows, its marks

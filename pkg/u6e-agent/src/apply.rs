@@ -666,8 +666,8 @@ mod tests {
     use crate::neighbors::Element;
     use crate::regdomain::tests::{radio5, radio6};
     use crate::regdomain::{BandCaps, Channel};
-    use crate::testdir::TestDir;
     use crate::wificonf::tests::{WLAN5, WLAN6, edit, fixture};
+    use u6e_proto::testing::TestDir;
 
     const BSSS: [&str; 7] = [
         "wlan24", "wlan24-1", "wlan5", "wlan5-1", "wlan5-2", "wlan6", "wlan6-1",

@@ -487,8 +487,24 @@ impl Enforcer {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use u6e_proto::testing::TestDir;
+
+    /// The tests' tc (`testdata/tc`) in `dir`, printing `show` for a `show`
+    /// or `ls` and logging every other call to `dir/log`. Linked, never
+    /// written: an executable a test wrote could still be open for writing in
+    /// a child another test thread forked, and exec'ing it would fail
+    /// (ETXTBSY).
+    pub fn fake_tc(dir: &Path, show: &str) -> PathBuf {
+        let tc = dir.join("tc");
+        if !tc.exists() {
+            let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tc");
+            std::os::unix::fs::symlink(fake, &tc).unwrap();
+        }
+        std::fs::write(dir.join("show"), show).unwrap();
+        tc
+    }
 
     fn b(last: u8, ip: [u8; 4]) -> Binding {
         Binding {
@@ -577,11 +593,11 @@ mod tests {
 
     #[test]
     fn clear_removes_the_guards_qdiscs_and_actions_and_says_why_it_cannot() {
-        let t = crate::testdir::TestDir::new();
+        let t = TestDir::new();
         let shown = "qdisc ingress ffff: dev wlan5 parent ffff:fff1 ingress_block 64 ----------------\n\
                      qdisc ingress ffff: dev eth9 parent ffff:fff1 ----------------\n\
                      \t index 64001 ref 1 bind 0\n\tSent 0 bytes 0 pkt (dropped 0, overlimits 0)\n";
-        let tc = crate::testdir::fake_tc(t.path(), shown);
+        let tc = fake_tc(t.path(), shown);
         clear(&tc).unwrap();
         let log = std::fs::read_to_string(t.path().join("log")).unwrap();
         assert_eq!(
@@ -589,15 +605,15 @@ mod tests {
             "-batch -\nqdisc del dev wlan5 ingress\n--\n-batch -\nactions delete action gact index 64001\n--\n"
         );
         let failing = "qdisc ingress ffff: dev fail0 parent ffff:fff1 ingress_block 64\n";
-        let tc = crate::testdir::fake_tc(t.path(), failing);
+        let tc = fake_tc(t.path(), failing);
         let e = clear(&tc).unwrap_err();
         assert_eq!(e.to_string(), "tc: Error: Cannot find device \"fail0\"");
     }
 
     #[test]
     fn a_failed_batch_leaves_nothing_dropping() {
-        let t = crate::testdir::TestDir::new();
-        let tc = crate::testdir::fake_tc(t.path(), "");
+        let t = TestDir::new();
+        let tc = fake_tc(t.path(), "");
         let mut e = Enforcer::new(tc);
         let ports = [port("fail0", 10, 42, true)];
         assert!(e.sync(&ports, &[42], &[], &[]).is_err());

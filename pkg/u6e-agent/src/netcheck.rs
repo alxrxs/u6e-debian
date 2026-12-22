@@ -82,7 +82,7 @@ mod tests {
 
     #[test]
     fn a_unit_is_asked_for_by_a_file_in_the_run_directory() {
-        let t = crate::testdir::TestDir::new();
+        let t = u6e_proto::testing::TestDir::new();
         assert!(ask(t.path(), "arm"));
         assert!(t.path().join("arm").is_file());
         assert!(!ask(&t.path().join("absent"), "fallback"));

@@ -85,6 +85,6 @@ A capture ends at its deadline, at its size limit, when the agent shuts its side
 
 `cargo test -p u6e-capture` runs the filter programs (through the BPF interpreter in `u6e-proto`), the pcapng writer and the offload's restore logic offline.
 
-The `live` tests run a capture against a real kernel and nftables in a network namespace of the test's own, with veth pairs for a BSS port and a per-VLAN port. They check that the client's frames are captured once each and another client's not, that only the client's are marked, and that the flows are given back however the capture ends. They need `CAP_SYS_ADMIN`, `CAP_NET_ADMIN` and `nft`; without them they say so and pass.
+The `live` tests run a capture against a real kernel and nftables in a network namespace of the test's own, with veth pairs for a BSS port and a per-VLAN port. They check that the client's frames are captured once each and another client's not, that only the client's are marked, and that the flows are given back however the capture ends. They need `CAP_SYS_ADMIN`, `CAP_NET_ADMIN`, `ip` and `nft`; without them they say so and pass.
 
 `test/helper-units.sh` checks the unit's sandbox on a real systemd; see [Testing](../../docs/testing.md).

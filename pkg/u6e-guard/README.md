@@ -155,4 +155,4 @@ The least recently heard entry is evicted for a new one. The whole table at ever
 
 `cargo test -p u6e-guard` runs the parsers, rules, enforcement plans (against a stand-in for `tc`) and the mDNS table offline, including a recorded capture (`tests/fixtures/mdns.pcap`).
 
-The `live` tests run the guards against a real kernel in a network namespace of the test's own: a veth pair for a Wi-Fi port and its client in a bridge `br42`. They check that reporting passes everything, that enforcing drops exactly the reported frames and counts them, and that an unknown client and non-connection traffic from another's address pass. They need `CAP_SYS_ADMIN` and `CAP_NET_ADMIN`; without them they say so and pass.
+The `live` tests run the guards against a real kernel in a network namespace of the test's own: a veth pair for a Wi-Fi port and its client in a bridge `br42`. They check that reporting passes everything, that enforcing drops exactly the reported frames and counts them, and that an unknown client and non-connection traffic from another's address pass. They need `CAP_SYS_ADMIN`, `CAP_NET_ADMIN`, `ip` and `tc`; without them they say so and pass.

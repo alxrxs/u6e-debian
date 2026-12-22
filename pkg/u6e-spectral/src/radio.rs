@@ -181,7 +181,7 @@ pub mod tests {
 
     #[test]
     fn a_scan_is_configured_triggered_and_disabled_when_dropped() {
-        let t = crate::testdir::TestDir::new();
+        let t = u6e_proto::testing::TestDir::new();
         tree(t.path());
         let relay = t.path().join("radio5/ath11k/spectral_scan0");
         fs::write(&relay, [1; 100]).unwrap();
@@ -200,7 +200,7 @@ pub mod tests {
 
     #[test]
     fn a_missing_radio_is_an_error_and_nothing_is_written() {
-        let t = crate::testdir::TestDir::new();
+        let t = u6e_proto::testing::TestDir::new();
         tree(t.path());
         fs::remove_file(t.path().join("radio6/ath11k/spectral_scan0")).unwrap();
         assert!(Scan::start(t.path(), "radio6").is_err());
@@ -209,7 +209,7 @@ pub mod tests {
 
     #[test]
     fn disable_all_writes_only_where_a_scan_runs() {
-        let t = crate::testdir::TestDir::new();
+        let t = u6e_proto::testing::TestDir::new();
         tree(t.path());
         fs::remove_dir_all(t.path().join("radio24")).unwrap();
         let ctl = |r: &str| t.path().join(r).join("ath11k/spectral_scan_ctl");

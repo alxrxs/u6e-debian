@@ -189,23 +189,7 @@ mod tests {
     use crate::check::tests::spec;
     use std::thread;
     use u6e_proto::shaper::Spec;
-
-    struct Dir(PathBuf);
-
-    impl Dir {
-        fn new(name: &str) -> Self {
-            let d = env::temp_dir().join(format!("u6e-shaper-{name}-{}", process::id()));
-            let _ = fs::remove_dir_all(&d);
-            fs::create_dir_all(&d).unwrap();
-            Dir(d)
-        }
-    }
-
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use u6e_proto::testing::TestDir;
 
     /// Runs one request through `handle` on a socket pair; `agent` is what
     /// the agent does with its end after sending it.
@@ -232,9 +216,9 @@ mod tests {
 
     #[test]
     fn a_confirmed_sync_stays() {
-        let d = Dir::new("confirm");
+        let d = TestDir::new();
         let mut h = Fake::new();
-        let got = exchange(&mut h, &d.0, Request::Sync(spec()), |c| {
+        let got = exchange(&mut h, d.path(), Request::Sync(spec()), |c| {
             let first: Reply = read_frame(c).unwrap();
             write_frame(c, &Request::Confirm).unwrap();
             let mut all = vec![first];
@@ -244,82 +228,82 @@ mod tests {
         assert!(matches!(&got[0], Reply::Synced { confirm: true, .. }));
         assert_eq!(got[1], Reply::Done);
         assert!(h.roots.contains("lan"));
-        assert!(!d.0.join("pending").exists());
-        let state: State = load(&d.0.join("state")).unwrap().unwrap();
+        assert!(!d.path().join("pending").exists());
+        let state: State = load(&d.path().join("state")).unwrap().unwrap();
         assert_eq!(state.trees.len(), 3);
     }
 
     #[test]
     fn an_unconfirmed_sync_is_undone() {
-        let d = Dir::new("unconfirmed");
+        let d = TestDir::new();
         let mut h = Fake::new();
         // The agent hangs up without confirming.
-        let got = exchange(&mut h, &d.0, Request::Sync(spec()), |c| {
+        let got = exchange(&mut h, d.path(), Request::Sync(spec()), |c| {
             vec![read_frame(c).unwrap()]
         });
         assert!(matches!(&got[0], Reply::Synced { confirm: true, .. }));
         assert!(h.roots.is_empty() && h.classes.is_empty() && h.table.is_none());
-        assert!(!d.0.join("pending").exists());
-        let state: State = load(&d.0.join("state")).unwrap().unwrap();
+        assert!(!d.path().join("pending").exists());
+        let state: State = load(&d.path().join("state")).unwrap().unwrap();
         assert_eq!(state, apply::revert(&mut Fake::new(), &State::default()));
     }
 
     #[test]
     fn a_sync_that_built_nothing_needs_no_confirmation() {
-        let d = Dir::new("nobuild");
+        let d = TestDir::new();
         let mut h = Fake::new();
-        let got = exchange(&mut h, &d.0, Request::Sync(Spec::default()), replies);
+        let got = exchange(&mut h, d.path(), Request::Sync(Spec::default()), replies);
         assert_eq!(got.len(), 1);
         assert!(matches!(&got[0], Reply::Synced { confirm: false, .. }));
-        assert!(!d.0.join("pending").exists());
+        assert!(!d.path().join("pending").exists());
     }
 
     #[test]
     fn a_sync_the_helper_died_in_is_undone_by_the_next_or_by_revert() {
-        let d = Dir::new("died");
+        let d = TestDir::new();
         let mut h = Fake::new();
         let before = apply::sync(&mut h, &State::default(), &Spec::default(), false)
             .unwrap()
             .state;
-        store(&d.0.join("pending"), &before).unwrap();
+        store(&d.path().join("pending"), &before).unwrap();
         // What the dead sync built.
         let dead = apply::sync(&mut h, &before, &spec(), false).unwrap().state;
-        store(&d.0.join("state"), &dead).unwrap();
+        store(&d.path().join("state"), &dead).unwrap();
         assert!(!h.roots.is_empty());
-        revert_pending(&mut h, &d.0).unwrap();
+        revert_pending(&mut h, d.path()).unwrap();
         assert!(h.roots.is_empty() && h.table.is_none());
-        assert!(!d.0.join("pending").exists());
+        assert!(!d.path().join("pending").exists());
         // Nothing pending: nothing to do.
         h.log.clear();
-        revert_pending(&mut h, &d.0).unwrap();
+        revert_pending(&mut h, d.path()).unwrap();
         assert!(h.log.is_empty());
     }
 
     #[test]
     fn counters_and_a_stray_confirm_are_answered() {
-        let d = Dir::new("counters");
+        let d = TestDir::new();
         let mut h = Fake::new();
         let state = apply::sync(&mut h, &State::default(), &spec(), false)
             .unwrap()
             .state;
-        store(&d.0.join("state"), &state).unwrap();
-        let got = exchange(&mut h, &d.0, Request::Counters, replies);
+        store(&d.path().join("state"), &state).unwrap();
+        let got = exchange(&mut h, d.path(), Request::Counters, replies);
         let [Reply::Counters(c)] = &got[..] else {
             panic!("{got:?}")
         };
         assert_eq!((c[0].down_bytes, c[0].up_bytes), (2468, 1234));
-        let got = exchange(&mut h, &d.0, Request::Confirm, replies);
+        let got = exchange(&mut h, d.path(), Request::Confirm, replies);
         assert!(matches!(&got[..], [Reply::Refused(_)]));
     }
 
     #[test]
     fn a_refused_spec_is_answered_and_nothing_is_pending() {
-        let d = Dir::new("refused");
+        let d = TestDir::new();
         let mut h = Fake::new();
         let mut s = spec();
         s.clients[0].mac = [0xff; 6];
-        let got = exchange(&mut h, &d.0, Request::Sync(s), replies);
+        let got = exchange(&mut h, d.path(), Request::Sync(s), replies);
         assert!(matches!(&got[..], [Reply::Refused(_)]));
-        assert!(!d.0.join("pending").exists() && h.log.is_empty());
+        assert!(!d.path().join("pending").exists() && h.log.is_empty());
     }
 }

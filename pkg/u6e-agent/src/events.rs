@@ -300,12 +300,12 @@ pub fn btm_response(msg: &str) -> Option<([u8; 6], u8, Option<[u8; 6]>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testdir::TestDir;
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixDatagram;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::sync_channel;
+    use u6e_proto::testing::TestDir;
 
     const STA: [u8; 6] = [2, 0, 0, 0, 0, 8];
     const WAIT: Duration = Duration::from_secs(5);

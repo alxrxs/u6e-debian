@@ -16,3 +16,5 @@ rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs
 default = ["tls"]
 digest = ["dep:aws-lc-rs"]
 tls = ["dep:rustls", "digest"]
+# The crates' tests alone.
+testing = []

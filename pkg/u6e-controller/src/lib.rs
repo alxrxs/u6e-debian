@@ -68,8 +68,6 @@ pub mod stage;
 mod stall;
 pub mod state;
 mod store;
-#[cfg(test)]
-mod testdir;
 pub mod theme;
 pub mod timeline;
 pub mod traffic;

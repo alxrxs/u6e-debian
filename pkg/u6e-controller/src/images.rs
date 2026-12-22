@@ -356,7 +356,7 @@ impl Adding {
 pub(crate) mod tests {
     use super::*;
 
-    use crate::testdir::TestDir;
+    use u6e_proto::testing::TestDir;
 
     /// A MANIFEST of `ap` listing `files`, as the build writes one.
     pub fn manifest(ap: &str, files: &[(&str, &[u8])]) -> String {

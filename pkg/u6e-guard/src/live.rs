@@ -11,8 +11,7 @@
 //! probe's, at the depths flower stops reading at. It needs CAP_SYS_ADMIN
 //! and CAP_NET_ADMIN; without them it says so and passes.
 
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -20,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use u6e_proto::cmd;
 use u6e_proto::msg::{Binding, EventKind, Guard, Violation};
+use u6e_proto::testing::{ifindex, in_netns, ip, raw, send};
 
 use crate::bindings::Clock;
 
@@ -34,61 +34,6 @@ use crate::rules::tests::{RELAY, SERVER, answer, guards, now};
 const ROGUE: [u8; 6] = [2, 0, 0, 0, 0, 0x66];
 /// A client the guards know nothing of.
 const STRANGER: [u8; 6] = [2, 0, 0, 0, 0, 0x77];
-
-fn ip(args: &str) {
-    let ok = Command::new("ip")
-        .args(args.split(' '))
-        .status()
-        .is_ok_and(|s| s.success());
-    assert!(ok, "ip {args}");
-}
-
-/// The index of `name` in this namespace (sysfs shows the one it was
-/// mounted in).
-fn ifindex(name: &str) -> i32 {
-    let out = Command::new("ip")
-        .args(["-o", "link", "show", name])
-        .output()
-        .unwrap();
-    let text = String::from_utf8(out.stdout).unwrap();
-    text.split(':').next().unwrap().trim().parse().unwrap()
-}
-
-/// A raw socket on `name`, to send from or read what reaches it.
-fn raw(name: &str) -> OwnedFd {
-    // SAFETY: plain socket creation; the descriptor is owned at once.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_PACKET,
-            libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-            i32::from(0x0003u16.to_be()),
-        )
-    };
-    assert!(fd >= 0, "{}", io::Error::last_os_error());
-    // SAFETY: a fresh descriptor this test owns.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: a zeroed sockaddr_ll is valid, filled in below.
-    let mut sa: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
-    sa.sll_family = libc::AF_PACKET as u16;
-    sa.sll_protocol = 0x0003u16.to_be();
-    sa.sll_ifindex = ifindex(name);
-    // SAFETY: `sa` is a valid sockaddr_ll of the size passed.
-    let r = unsafe {
-        libc::bind(
-            fd.as_raw_fd(),
-            (&raw const sa).cast(),
-            std::mem::size_of::<libc::sockaddr_ll>() as u32,
-        )
-    };
-    assert_eq!(r, 0, "{}", io::Error::last_os_error());
-    fd
-}
-
-fn send(fd: &OwnedFd, frame: &[u8]) {
-    // SAFETY: `frame` is valid for its length.
-    let n = unsafe { libc::send(fd.as_raw_fd(), frame.as_ptr().cast(), frame.len(), 0) };
-    assert_eq!(n, frame.len() as isize, "{}", io::Error::last_os_error());
-}
 
 /// Whether `got` is `sent`, a tag in the data taken off on the way.
 fn same(sent: &[u8], got: &[u8]) -> bool {
@@ -126,20 +71,6 @@ fn received(fd: &OwnedFd, sent: &[Vec<u8>]) -> Vec<Vec<u8>> {
     }
 }
 
-/// Runs `test` in a new network namespace on a thread of its own; false
-/// when this process may not make one.
-fn in_netns(test: impl FnOnce() + Send + 'static) -> bool {
-    let made = thread::spawn(move || {
-        // SAFETY: unshare affects this thread alone, which holds nothing else.
-        if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
-            return false;
-        }
-        test();
-        true
-    });
-    made.join().expect("the test passed")
-}
-
 fn violations(g: &Guards) -> Vec<Violation> {
     let all = g.record.iter().map(|(_, e)| match &e.kind {
         EventKind::GuardViolation(v) => v.clone(),
@@ -173,7 +104,7 @@ fn take_ack(g: &mut Guards, ip: [u8; 4]) {
 
 #[test]
 fn the_guards_read_and_drop_on_a_real_kernel() {
-    let ran = in_netns(|| {
+    in_netns(&[cmd::TC], || {
         // No address autoconfiguration chatter on the links.
         for c in ["all", "default"] {
             std::fs::write(format!("/proc/sys/net/ipv6/conf/{c}/disable_ipv6"), "1").unwrap();
@@ -425,7 +356,4 @@ fn the_guards_read_and_drop_on_a_real_kernel() {
         let left = String::from_utf8(actions.stdout).unwrap();
         assert!(!left.contains("index 640"), "{left}");
     });
-    if !ran {
-        eprintln!("note: no network namespace allowed; the live test is skipped");
-    }
 }

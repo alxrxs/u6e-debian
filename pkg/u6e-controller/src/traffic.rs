@@ -542,10 +542,10 @@ pub fn view(t: &Traffic, mac: &[u8; 6], now_ms: u64, look: &dyn Look, destinatio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testdir::TestDir;
     use std::net::Ipv4Addr;
     use std::time::UNIX_EPOCH;
     use u6e_proto::msg::{ClientFlows, Flow, RateMode, Station};
+    use u6e_proto::testing::TestDir;
 
     const MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
     /// Midnight UTC, a day of the epoch.

@@ -154,7 +154,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    use crate::testdir::TestDir;
+    use u6e_proto::testing::TestDir;
 
     #[test]
     fn saved_and_loaded_owner_only() {
