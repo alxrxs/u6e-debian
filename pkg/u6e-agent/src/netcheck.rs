@@ -9,12 +9,20 @@
 use std::net::{Ipv4Addr, UdpSocket};
 use std::path::Path;
 use std::time::Duration;
-use std::{fs, thread};
+use std::{fs, io, thread};
+
+use u6e_proto::log::Failures;
 
 use crate::clientsock;
 
+/// Past the slowest boot: the switch port, the address and the gateway.
 const FIRST_CHECK_SECS: f64 = 180.0;
 const INTERVAL: Duration = Duration::from_secs(60);
+/// The kernel gives an address up after three ARP requests a second apart;
+/// one that answers does so to the first.
+const RESOLVE_WAIT: Duration = Duration::from_secs(2);
+/// The discard port, where nothing listens.
+const DISCARD: u16 = 9;
 
 /// Whether /proc/net/arp holds a resolved entry (ATF_COM: REACHABLE, STALE,
 /// DELAY or PROBE) for the gateway.
@@ -29,18 +37,16 @@ fn resolved(arp: &str, gw: Ipv4Addr) -> bool {
     })
 }
 
-/// A datagram to the gateway makes the kernel confirm its entry, or fail it.
-fn reachable(gw: Ipv4Addr) -> bool {
-    if let Ok(s) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
-        let _ = s.send_to(&[0], (gw, 9));
-    }
-    thread::sleep(Duration::from_secs(2));
-    fs::read_to_string("/proc/net/arp").is_ok_and(|a| resolved(&a, gw))
+/// Has the kernel confirm its entry for the gateway, or fail it, by a datagram
+/// to it.
+fn probe(gw: Ipv4Addr) -> io::Result<()> {
+    let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    s.send_to(&[0], (gw, DISCARD)).map(drop)
 }
 
 /// Asks for `what` (u6e-<what>.service) by creating `<run>/<what>`.
-fn ask(run: &Path, what: &str) -> bool {
-    fs::write(run.join(what), "").is_ok()
+fn ask(run: &Path, what: &str) -> io::Result<()> {
+    fs::write(run.join(what), "")
 }
 
 fn uptime() -> f64 {
@@ -57,14 +63,27 @@ pub fn run(gw: Ipv4Addr, arm: bool) {
     }
     let run = clientsock::run_dir();
     let mut armed = !arm;
+    let mut unsent = Failures::new(format!("u6e-agent: the probe of the gateway {gw}"));
+    let mut unasked = Failures::new("u6e-agent: the network check");
     loop {
-        if reachable(gw) {
+        // One not sent says nothing of the gateway: the entry is judged as it
+        // is.
+        unsent.note(probe(gw).err().map(|e| e.to_string()));
+        thread::sleep(RESOLVE_WAIT);
+        let arp = fs::read_to_string("/proc/net/arp");
+        if arp.is_ok_and(|a| resolved(&a, gw)) {
             if !armed {
-                armed = ask(&run, "arm");
+                let asked = ask(&run, "arm");
+                armed = asked.is_ok();
+                unasked.note(asked.err().map(|e| format!("cannot arm the boot: {e}")));
             }
         } else {
-            eprintln!("no gateway at {gw}: back to stock");
-            ask(&run, "fallback");
+            match ask(&run, "fallback") {
+                Ok(()) => eprintln!("u6e-agent: no gateway at {gw}: back to stock"),
+                Err(e) => unasked.note(Some(format!(
+                    "no gateway at {gw}, and cannot go back to stock: {e}"
+                ))),
+            }
         }
         thread::sleep(INTERVAL);
     }
@@ -83,9 +102,9 @@ mod tests {
     #[test]
     fn a_unit_is_asked_for_by_a_file_in_the_run_directory() {
         let t = u6e_proto::testing::TestDir::new();
-        assert!(ask(t.path(), "arm"));
+        ask(t.path(), "arm").unwrap();
         assert!(t.path().join("arm").is_file());
-        assert!(!ask(&t.path().join("absent"), "fallback"));
+        assert!(ask(&t.path().join("absent"), "fallback").is_err());
     }
 
     #[test]
