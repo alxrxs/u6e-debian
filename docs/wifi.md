@@ -132,7 +132,7 @@ Every radio runs 802.11n and 802.11ax; 5 GHz also runs 802.11ac when its site li
 - **Target wake time**: TWT responder.
 - **Spatial reuse**: non-SRG OBSS packet detection at an offset of up to 10 dB.
 - **HT and VHT capabilities** read from the radios (LDPC, STBC, short guard interval and others), so Wi-Fi 4 and 5 clients get them.
-- **802.11d and 802.11h**: country information and spectrum management, with a 0 dB power constraint on every channel.
+- **802.11d and 802.11h**: country information on every band; spectrum management with a 0 dB power constraint on every channel of 5 and 6 GHz.
 - **DTIM**: 1 on 2.4 GHz, 3 on 5 and 6 GHz.
 - **2.4 GHz basic rates**: the WPA3 and OWE networks are OFDM only, so their beacons and management frames go at 6 Mbit/s rather than 1 (OCE wants at least 5.5). `psk-mab` keeps the 802.11b rates for the cheapest IoT radios.
 

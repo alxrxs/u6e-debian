@@ -32,9 +32,6 @@ subnet_id() { printf 'vlan/%s' "$1" | md5sum | cut -c1-12; }
 # Per radio.
 radio="country_code=$WIFI_COUNTRY
 ieee80211d=1
-ieee80211h=1
-local_pwr_constraint=0
-spectrum_mgmt_required=1
 ieee80211n=1
 ieee80211ax=1
 he_su_beamformer=1
@@ -43,9 +40,7 @@ he_mu_beamformer=1
 he_twt_responder=1
 he_spr_sr_control=5
 he_spr_non_srg_obss_pd_max_offset=10"
-# local_pwr_constraint + spectrum_mgmt_required: 802.11h (spectrum management,
-# a 0 dB Power Constraint) outside DFS channels too, where hostapd sets it only
-# on its own. he_spr_sr_control=5: non-SRG OBSS-PD spatial reuse at
+# he_spr_sr_control=5: non-SRG OBSS-PD spatial reuse at
 # he_spr_non_srg_obss_pd_max_offset (parameterized SR disallowed).
 
 # Every BSS. The control sockets are u6e-agent's group's too: the agent runs
@@ -327,11 +322,17 @@ ht() { # <band lines> <capabilities>: append them to the site's ht_capab
 # ESSs has its SSID on 2.4 or 5 GHz of the same AP, so STAs that have its RNR
 # entry or neighbor report can skip scanning 6 GHz for it.
 read -r COLOR_24 COLOR_5 COLOR_6 <<<"$WIFI_COLORS"
+# 802.11h on 5 and 6 GHz, the bands it is for: spectrum management and a 0 dB
+# Power Constraint outside DFS channels too, where hostapd sets neither on its
+# own.
+dot11h="ieee80211h=1
+local_pwr_constraint=0
+spectrum_mgmt_required=1"
 radio_lines() { # <band>
 	case $1 in
 	24) printf '%s\nhe_bss_color=%s\n' "$(ht "$WIFI_24" "$HT_CAPS")" "$COLOR_24" ;;
-	5) printf '%s\nvht_capab=%s\nhe_bss_color=%s\n' "$(ht "$WIFI_5" "${HT_CAPS}[MAX-AMSDU-7935]")" "$VHT_CAPS_5" "$COLOR_5" ;;
-	6) printf '%s\nhe_bss_color=%s\n' "$WIFI_6" "$COLOR_6"
+	5) printf '%s\n%s\nvht_capab=%s\nhe_bss_color=%s\n' "$dot11h" "$(ht "$WIFI_5" "${HT_CAPS}[MAX-AMSDU-7935]")" "$VHT_CAPS_5" "$COLOR_5" ;;
+	6) printf '%s\n%s\nhe_bss_color=%s\n' "$dot11h" "$WIFI_6" "$COLOR_6"
 	   [ "${WIFI_6_MBSSID:-0}" = 0 ] || echo mbssid=1 ;;
 	esac
 }

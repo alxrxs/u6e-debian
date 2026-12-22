@@ -39,4 +39,10 @@ for b in 24 5 6; do
 done
 check "no BSS offers WNM sleep mode, which the driver has no state for" 0 \
 	"$(grep -c '^wnm_sleep_mode=1' <<<"$example")"
+for b in 24 5 6; do
+	h=ieee80211d=1
+	[ $b = 24 ] || h="$h ieee80211h=1 local_pwr_constraint=0 spectrum_mgmt_required=1"
+	check "802.11d and 802.11h on wlan$b" "$h" "$(conf $b <<<"$example" |
+		grep -E '^(ieee80211[dh]|local_pwr_constraint|spectrum_mgmt_required)=' | sort | xargs)"
+done
 exit $bad
