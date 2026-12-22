@@ -14,8 +14,7 @@ make -s defconfig
 	-e STMMAC_ETH -e STMMAC_PLATFORM -e DWMAC_IPQ5018 -e PCS_QCA_UNIPHY -e FWNODE_PCS \
 	-e MDIO_IPQ4019 -e AT803X_PHY -e QCA808X_PHY -e PHY_QCOM_UNIPHY_PCIE_USB3_28LP -e PHY_QCOM_M31_USB \
 	-e PCI -e PCI_MSI -e PCIE_QCOM \
-	-e EXPERT -e CFG80211_CERTIFICATION_ONUS -e ATH_REG_DYNAMIC_USER_REG_HINTS \
-	-m ATH11K -e ATH11K_DEBUG -e DYNAMIC_DEBUG -m ATH11K_PCI -e REMOTEPROC -m ATH11K_AHB -m QCOM_Q6V5_MPD -m QCOM_Q6V5_WCSS_SEC -m QRTR -m QRTR_MHI \
+	-e EXPERT -e DYNAMIC_DEBUG -e REMOTEPROC -m QCOM_Q6V5_MPD -m QCOM_Q6V5_WCSS_SEC -m QRTR -m QRTR_MHI \
 	-e MMC_SDHCI_PLTFM -e MMC_SDHCI_MSM -e SPI_QUP -e MTD_SPI_NOR \
 	-e SERIAL_MSM -e SERIAL_MSM_CONSOLE -e NVMEM_QCOM_QFPROM -e QCOM_TSENS -e QCOM_SCM \
 	-e CRYPTO_DEV_QCOM_RNG -e WATCHDOG -e QCOM_WDT -e INPUT_KEYBOARD -e KEYBOARD_GPIO \
@@ -36,7 +35,7 @@ for sym in $platforms; do
 	[ "$sym" = ARCH_QCOM ] || ./scripts/config -d "$sym"
 done
 # Subsystems an access point has no hardware for.
-./scripts/config -d SOUND -d DRM -d FB -d MEDIA_SUPPORT -d BT -d CAN -d NFC \
+./scripts/config -d SOUND -d DRM -d FB -d MEDIA_SUPPORT -d CAN -d NFC \
 	-d INPUT_TOUCHSCREEN -d USB_GADGET -d STAGING -d SLIMBUS -d QCOM_APR -d QCOM_IPA -d CMA
 ./scripts/config -e IIO -m IIO_ST_ACCEL_3AXIS -m IIO_ST_ACCEL_I2C_3AXIS
 # The USB controller is built in, so its M31 PHY is too (above): as a module
