@@ -12,57 +12,55 @@ between two clients in the same VLAN on the same BSS fail whenever the
 driver does not relay them itself.
 
 Set the same bridge port attributes on the VLAN interface once it is in
-its bridge, including when it already was.
+its bridge, including when it already was. The function that writes them
+for the BSS's interface moves from driver_nl80211.c to linux_ioctl.c.
 
 Assisted-by: LLM
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 ---
- src/ap/vlan_full.c | 48 +++++++++++++++++++++++++++++++++++++++++-----
- 1 file changed, 43 insertions(+), 5 deletions(-)
+ src/ap/vlan_full.c           | 42 +++++++++++++++++++++++++++++++-----
+ src/drivers/driver_nl80211.c | 26 ----------------------
+ src/drivers/linux_ioctl.c    | 27 +++++++++++++++++++++++
+ src/drivers/linux_ioctl.h    |  1 +
+ 4 files changed, 65 insertions(+), 31 deletions(-)
 
 diff --git a/src/ap/vlan_full.c b/src/ap/vlan_full.c
-index 687fa9c23..82b9fb4cd 100644
+index 687fa9c23..be841a05b 100644
 --- a/src/ap/vlan_full.c
 +++ b/src/ap/vlan_full.c
-@@ -384,6 +384,37 @@ static int br_getnumports(const char *br_name)
+@@ -384,6 +384,31 @@ static int br_getnumports(const char *br_name)
  }
  
  
++static void vlan_br_port_attr(const char *ifname, const char *attr,
++			      unsigned int val)
++{
++	char path[128];
++
++	os_snprintf(path, sizeof(path), "/sys/class/net/%s/brport/%s",
++		    ifname, attr);
++	if (linux_write_system_file(path, val))
++		wpa_printf(MSG_ERROR, "VLAN: Failed to set %s: %s",
++			   path, strerror(errno));
++}
++
++
 +/* Apply the BSS's bridge port parameters (bridge_hairpin,
 + * bridge_multicast_to_unicast) to a VLAN interface in a bridge, as
 + * hostapd_setup_bss() does for the BSS's own interface. */
 +static void vlan_br_port_attrs(struct hostapd_data *hapd, const char *ifname)
 +{
-+	const char *attrs[2];
-+	char path[128];
-+	unsigned int i, n = 0;
-+	FILE *f;
-+
 +	if (hapd->conf->bridge_hairpin)
-+		attrs[n++] = "hairpin_mode";
++		vlan_br_port_attr(ifname, "hairpin_mode", 1);
 +	if (hapd->conf->bridge_multicast_to_unicast)
-+		attrs[n++] = "multicast_to_unicast";
-+
-+	for (i = 0; i < n; i++) {
-+		os_snprintf(path, sizeof(path), "/sys/class/net/%s/brport/%s",
-+			    ifname, attrs[i]);
-+		f = fopen(path, "w");
-+		if (!f) {
-+			wpa_printf(MSG_ERROR, "VLAN: Failed to open %s: %s",
-+				   path, strerror(errno));
-+			continue;
-+		}
-+		if (fputs("1", f) < 0 || fclose(f) != 0)
-+			wpa_printf(MSG_ERROR, "VLAN: Failed to set %s on %s",
-+				   attrs[i], ifname);
-+	}
++		vlan_br_port_attr(ifname, "multicast_to_unicast", 1);
 +}
 +
 +
  static void vlan_newlink_tagged(int vlan_naming, const char *tagged_interface,
  				const char *br_name, int vid,
  				struct hostapd_data *hapd)
-@@ -463,7 +494,7 @@ void vlan_newlink(const char *ifname, struct hostapd_data *hapd)
+@@ -463,7 +488,7 @@ void vlan_newlink(const char *ifname, struct hostapd_data *hapd)
  	char br_name[IFNAMSIZ];
  	struct hostapd_vlan *vlan;
  	struct hostapd_data *vlan_bss = hapd;
@@ -71,7 +69,7 @@ index 687fa9c23..82b9fb4cd 100644
  
  	wpa_printf(MSG_DEBUG, "VLAN: vlan_newlink(%s)", ifname);
  
-@@ -491,16 +522,23 @@ void vlan_newlink(const char *ifname, struct hostapd_data *hapd)
+@@ -491,16 +516,23 @@ void vlan_newlink(const char *ifname, struct hostapd_data *hapd)
  
  	if (!notempty) {
  		/* Non-VLAN STA */
@@ -99,3 +97,96 @@ index 687fa9c23..82b9fb4cd 100644
  	}
  
  	for (i = 0; i < MAX_NUM_TAGGED_VLAN && tagged[i]; i++) {
+diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
+index 0c983243e..61dafc80a 100644
+--- a/src/drivers/driver_nl80211.c
++++ b/src/drivers/driver_nl80211.c
+@@ -13558,32 +13558,6 @@ errout:
+ }
+ 
+ 
+-static int linux_write_system_file(const char *path, unsigned int val)
+-{
+-	char buf[50];
+-	int fd, len;
+-
+-	len = os_snprintf(buf, sizeof(buf), "%u\n", val);
+-	if (os_snprintf_error(sizeof(buf), len))
+-		return -1;
+-
+-	fd = open(path, O_WRONLY);
+-	if (fd < 0)
+-		return -1;
+-
+-	if (write(fd, buf, len) < 0) {
+-		wpa_printf(MSG_DEBUG,
+-			   "nl80211: Failed to write Linux system file: %s with the value of %d",
+-			   path, val);
+-		close(fd);
+-		return -1;
+-	}
+-	close(fd);
+-
+-	return 0;
+-}
+-
+-
+ static const char * drv_br_port_attr_str(enum drv_br_port_attr attr)
+ {
+ 	switch (attr) {
+diff --git a/src/drivers/linux_ioctl.c b/src/drivers/linux_ioctl.c
+index 29abc0c59..be7947909 100644
+--- a/src/drivers/linux_ioctl.c
++++ b/src/drivers/linux_ioctl.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "utils/includes.h"
++#include <fcntl.h>
+ #include <sys/ioctl.h>
+ #include <net/if.h>
+ #include <net/if_arp.h>
+@@ -244,3 +245,29 @@ int linux_master_get(char *master_ifname, const char *ifname)
+ 	os_strlcpy(master_ifname, pos, IFNAMSIZ);
+ 	return 0;
+ }
++
++
++int linux_write_system_file(const char *path, unsigned int val)
++{
++	char buf[50];
++	int fd, len;
++
++	len = os_snprintf(buf, sizeof(buf), "%u\n", val);
++	if (os_snprintf_error(sizeof(buf), len))
++		return -1;
++
++	fd = open(path, O_WRONLY);
++	if (fd < 0)
++		return -1;
++
++	if (write(fd, buf, len) < 0) {
++		wpa_printf(MSG_DEBUG,
++			   "Failed to write Linux system file: %s with the value of %d",
++			   path, val);
++		close(fd);
++		return -1;
++	}
++	close(fd);
++
++	return 0;
++}
+diff --git a/src/drivers/linux_ioctl.h b/src/drivers/linux_ioctl.h
+index 6de4d9b88..b3a4b7049 100644
+--- a/src/drivers/linux_ioctl.h
++++ b/src/drivers/linux_ioctl.h
+@@ -19,5 +19,6 @@ int linux_br_add_if(int sock, const char *brname, const char *ifname);
+ int linux_br_del_if(int sock, const char *brname, const char *ifname);
+ int linux_br_get(char *brname, const char *ifname);
+ int linux_master_get(char *master_ifname, const char *ifname);
++int linux_write_system_file(const char *path, unsigned int val);
+ 
+ #endif /* LINUX_IOCTL_H */
+-- 
+2.47.3
+

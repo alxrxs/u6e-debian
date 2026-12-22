@@ -28,6 +28,110 @@ while it is bound there, removed when it leaves the VLAN or the BSS.
 Assisted-by: LLM
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 ---
+ src/ap/sta_info.c      | 36 +++++++++++++++++++++++++-
+ src/ap/vlan_full.c     |  7 ++++-
+ src/ap/vlan_init.c     | 44 ++++++++++++++++++++++++++++---
+ src/ap/vlan_ioctl.c    |  7 +++++
+ src/ap/vlan_util.c     | 59 ++++++++++++++++++++++++++++++++++++++++++
+ src/ap/vlan_util.h     |  1 +
+ src/ap/wpa_auth_glue.c | 13 +++++-----
+ 7 files changed, 155 insertions(+), 12 deletions(-)
+
+diff --git a/src/ap/sta_info.c b/src/ap/sta_info.c
+index 71034bada..339501b28 100644
+--- a/src/ap/sta_info.c
++++ b/src/ap/sta_info.c
+@@ -30,6 +30,7 @@
+ #include "beacon.h"
+ #include "ap_mlme.h"
+ #include "vlan_init.h"
++#include "vlan_util.h"
+ #include "p2p_hostapd.h"
+ #include "ap_drv_ops.h"
+ #include "gas_serv.h"
+@@ -280,6 +281,25 @@ void clear_wpa_sm_for_all_sta(struct hostapd_data *hapd,
+ #endif /* CONFIG_IEEE80211BE */
+ 
+ 
++#ifdef CONFIG_FULL_DYNAMIC_VLAN
++/* With VLAN offload, pin the STA's address to its VLAN's interface in that
++ * VLAN's bridge (add), or unpin it, as the STA is bound to and leaves the
++ * VLAN: the bridge floods no unicast to such an interface. */
++static void ap_sta_vlan_fdb(struct hostapd_data *hapd, struct sta_info *sta,
++			    int vlan_id, int add)
++{
++	const char *ifname;
++
++	if (!(hapd->iface->drv_flags & WPA_DRIVER_FLAGS_VLAN_OFFLOAD) ||
++	    vlan_id <= 0)
++		return;
++	ifname = hostapd_get_vlan_id_ifname(hapd->conf->vlan, vlan_id);
++	if (ifname)
++		vlan_fdb(ifname, sta->addr, add);
++}
++#endif /* CONFIG_FULL_DYNAMIC_VLAN */
++
++
+ void ap_free_sta(struct hostapd_data *hapd, struct sta_info *sta)
+ {
+ #ifndef CONFIG_NO_VLAN
+@@ -483,6 +503,9 @@ void ap_free_sta(struct hostapd_data *hapd, struct sta_info *sta)
+ 	if (sta->vlan_id)
+ 		vlan_remove_dynamic(vlan_bss, sta->vlan_id);
+ 	if (sta->vlan_id_bound) {
++#ifdef CONFIG_FULL_DYNAMIC_VLAN
++		ap_sta_vlan_fdb(vlan_bss, sta, sta->vlan_id_bound, 0);
++#endif /* CONFIG_FULL_DYNAMIC_VLAN */
+ 		/*
+ 		 * Need to remove the STA entry before potentially removing the
+ 		 * VLAN.
+@@ -1579,8 +1602,19 @@ skip_counting:
+ 				  sta->vlan_id) < 0)
+ 		wpa_printf(MSG_INFO, "Failed to update VLAN-ID for WPA");
+ 
+-	ret = hostapd_drv_set_sta_vlan(iface, hapd, sta->addr, sta->vlan_id,
++	/* With VLAN offload the STA stays on the BSS interface; the driver
++	 * takes its VLAN from the VLAN ID instead. */
++	ret = hostapd_drv_set_sta_vlan((hapd->iface->drv_flags &
++					WPA_DRIVER_FLAGS_VLAN_OFFLOAD) ?
++				       hapd->conf->iface : iface,
++				       hapd, sta->addr, sta->vlan_id,
+ 				       mld_link_id);
++#ifdef CONFIG_FULL_DYNAMIC_VLAN
++	if (old_vlanid > 0 && old_vlanid != sta->vlan_id)
++		ap_sta_vlan_fdb(vlan_bss, sta, old_vlanid, 0);
++	if (ret >= 0)
++		ap_sta_vlan_fdb(vlan_bss, sta, sta->vlan_id, 1);
++#endif /* CONFIG_FULL_DYNAMIC_VLAN */
+ 	if (ret < 0) {
+ 		hostapd_logger(vlan_bss, sta->addr, HOSTAPD_MODULE_IEEE80211,
+ 			       HOSTAPD_LEVEL_DEBUG, "could not bind the STA "
+diff --git a/src/ap/vlan_full.c b/src/ap/vlan_full.c
+index be841a05b..243db2cb5 100644
+--- a/src/ap/vlan_full.c
++++ b/src/ap/vlan_full.c
+@@ -399,13 +399,18 @@ static void vlan_br_port_attr(const char *ifname, const char *attr,
+ 
+ /* Apply the BSS's bridge port parameters (bridge_hairpin,
+  * bridge_multicast_to_unicast) to a VLAN interface in a bridge, as
+- * hostapd_setup_bss() does for the BSS's own interface. */
++ * hostapd_setup_bss() does for the BSS's own interface. With VLAN offload
++ * the driver hands a frame to whichever STA has its destination address,
++ * whatever that STA's VLAN, so the port floods no unicast: it gets only the
++ * frames for the STAs pinned to it (vlan_fdb()). */
+ static void vlan_br_port_attrs(struct hostapd_data *hapd, const char *ifname)
+ {
+ 	if (hapd->conf->bridge_hairpin)
+ 		vlan_br_port_attr(ifname, "hairpin_mode", 1);
+ 	if (hapd->conf->bridge_multicast_to_unicast)
+ 		vlan_br_port_attr(ifname, "multicast_to_unicast", 1);
++	if (hapd->iface->drv_flags & WPA_DRIVER_FLAGS_VLAN_OFFLOAD)
++		vlan_br_port_attr(ifname, "unicast_flood", 0);
+ }
+ 
+ 
+diff --git a/src/ap/vlan_init.c b/src/ap/vlan_init.c
+index 53eacfb45..9465b2002 100644
 --- a/src/ap/vlan_init.c
 +++ b/src/ap/vlan_init.c
 @@ -19,6 +19,44 @@
@@ -75,7 +179,7 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  static int vlan_if_add(struct hostapd_data *hapd, struct hostapd_vlan *vlan,
  		       int existsok)
  {
-@@ -37,7 +75,7 @@
+@@ -37,7 +75,7 @@ static int vlan_if_add(struct hostapd_data *hapd, struct hostapd_vlan *vlan,
  #endif /* CONFIG_WEP */
  
  	if (!iface_exists(vlan->ifname))
@@ -84,7 +188,7 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  	else if (!existsok)
  		return -1;
  	else
-@@ -60,7 +98,7 @@
+@@ -60,7 +98,7 @@ static int vlan_if_add(struct hostapd_data *hapd, struct hostapd_vlan *vlan,
  		wpa_printf(MSG_ERROR, "WPA deinit of %s failed", vlan->ifname);
  
  	/* group state machine setup failed */
@@ -93,7 +197,7 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  		wpa_printf(MSG_ERROR, "Removal of %s failed", vlan->ifname);
  
  	return ret;
-@@ -77,7 +115,7 @@
+@@ -77,7 +115,7 @@ int vlan_if_remove(struct hostapd_data *hapd, struct hostapd_vlan *vlan)
  			   "WPA deinitialization for VLAN %d failed (%d)",
  			   vlan->vlan_id, ret);
  
@@ -102,63 +206,26 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  }
  
  
---- a/src/ap/vlan_full.c
-+++ b/src/ap/vlan_full.c
-@@ -386,18 +386,29 @@
+diff --git a/src/ap/vlan_ioctl.c b/src/ap/vlan_ioctl.c
+index 987b612e1..151eded29 100644
+--- a/src/ap/vlan_ioctl.c
++++ b/src/ap/vlan_ioctl.c
+@@ -16,6 +16,13 @@
+ #include "vlan_util.h"
  
- /* Apply the BSS's bridge port parameters (bridge_hairpin,
-  * bridge_multicast_to_unicast) to a VLAN interface in a bridge, as
-- * hostapd_setup_bss() does for the BSS's own interface. */
-+ * hostapd_setup_bss() does for the BSS's own interface. With VLAN offload
-+ * the driver hands a frame to whichever STA has its destination address,
-+ * whatever that STA's VLAN, so the port floods no unicast: it gets only the
-+ * frames for the STAs pinned to it (vlan_fdb()). */
- static void vlan_br_port_attrs(struct hostapd_data *hapd, const char *ifname)
+ 
++int vlan_fdb(const char *if_name, const u8 *addr, int add)
++{
++	wpa_printf(MSG_ERROR, "VLAN: forwarding entries need CONFIG_VLAN_NETLINK");
++	return -1;
++}
++
++
+ int vlan_rem(const char *if_name)
  {
--	const char *attrs[2];
-+	const char *attrs[3], *vals[3];
- 	char path[128];
- 	unsigned int i, n = 0;
- 	FILE *f;
- 
--	if (hapd->conf->bridge_hairpin)
--		attrs[n++] = "hairpin_mode";
--	if (hapd->conf->bridge_multicast_to_unicast)
--		attrs[n++] = "multicast_to_unicast";
-+	if (hapd->conf->bridge_hairpin) {
-+		attrs[n] = "hairpin_mode";
-+		vals[n++] = "1";
-+	}
-+	if (hapd->conf->bridge_multicast_to_unicast) {
-+		attrs[n] = "multicast_to_unicast";
-+		vals[n++] = "1";
-+	}
-+	if (hapd->iface->drv_flags & WPA_DRIVER_FLAGS_VLAN_OFFLOAD) {
-+		attrs[n] = "unicast_flood";
-+		vals[n++] = "0";
-+	}
- 
- 	for (i = 0; i < n; i++) {
- 		os_snprintf(path, sizeof(path), "/sys/class/net/%s/brport/%s",
-@@ -408,7 +419,7 @@
- 				   path, strerror(errno));
- 			continue;
- 		}
--		if (fputs("1", f) < 0 || fclose(f) != 0)
-+		if (fputs(vals[i], f) < 0 || fclose(f) != 0)
- 			wpa_printf(MSG_ERROR, "VLAN: Failed to set %s on %s",
- 				   attrs[i], ifname);
- 	}
---- a/src/ap/vlan_util.h
-+++ b/src/ap/vlan_util.h
-@@ -15,6 +15,7 @@
- 
- int vlan_add(const char *if_name, int vid, const char *vlan_if_name);
- int vlan_rem(const char *if_name);
-+int vlan_fdb(const char *if_name, const u8 *addr, int add);
- int vlan_set_name_type(unsigned int name_type);
- 
- int ifconfig_helper(const char *if_name, int up);
+ 	int fd;
+diff --git a/src/ap/vlan_util.c b/src/ap/vlan_util.c
+index 56d1d3d12..0d1afb376 100644
 --- a/src/ap/vlan_util.c
 +++ b/src/ap/vlan_util.c
 @@ -9,6 +9,7 @@
@@ -169,11 +236,10 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  
  #include "utils/common.h"
  #include "vlan_util.h"
-@@ -120,6 +121,64 @@
- 	return ret;
+@@ -121,6 +122,64 @@ vlan_add_error:
  }
  
-+
+ 
 +/*
 + * Add (replacing any) or delete the static forwarding entry for addr on the
 + * bridge port if_name. A deletion names the port, so it leaves an entry that
@@ -231,95 +297,27 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 +	return ret;
 +}
 +
- 
- int vlan_rem(const char *if_name)
- {
---- a/src/ap/vlan_ioctl.c
-+++ b/src/ap/vlan_ioctl.c
-@@ -16,6 +16,13 @@
- #include "vlan_util.h"
- 
- 
-+int vlan_fdb(const char *if_name, const u8 *addr, int add)
-+{
-+	wpa_printf(MSG_ERROR, "VLAN: forwarding entries need CONFIG_VLAN_NETLINK");
-+	return -1;
-+}
-+
 +
  int vlan_rem(const char *if_name)
  {
- 	int fd;
---- a/src/ap/sta_info.c
-+++ b/src/ap/sta_info.c
-@@ -30,6 +30,7 @@
- #include "beacon.h"
- #include "ap_mlme.h"
- #include "vlan_init.h"
-+#include "vlan_util.h"
- #include "p2p_hostapd.h"
- #include "ap_drv_ops.h"
- #include "gas_serv.h"
-@@ -280,6 +281,25 @@
- #endif /* CONFIG_IEEE80211BE */
+ 	int err, ret = -1;
+diff --git a/src/ap/vlan_util.h b/src/ap/vlan_util.h
+index 244685975..44deba9b7 100644
+--- a/src/ap/vlan_util.h
++++ b/src/ap/vlan_util.h
+@@ -15,6 +15,7 @@ struct full_dynamic_vlan;
  
+ int vlan_add(const char *if_name, int vid, const char *vlan_if_name);
+ int vlan_rem(const char *if_name);
++int vlan_fdb(const char *if_name, const u8 *addr, int add);
+ int vlan_set_name_type(unsigned int name_type);
  
-+#ifdef CONFIG_FULL_DYNAMIC_VLAN
-+/* With VLAN offload, pin the STA's address to its VLAN's interface in that
-+ * VLAN's bridge (add), or unpin it, as the STA is bound to and leaves the
-+ * VLAN: the bridge floods no unicast to such an interface. */
-+static void ap_sta_vlan_fdb(struct hostapd_data *hapd, struct sta_info *sta,
-+			    int vlan_id, int add)
-+{
-+	const char *ifname;
-+
-+	if (!(hapd->iface->drv_flags & WPA_DRIVER_FLAGS_VLAN_OFFLOAD) ||
-+	    vlan_id <= 0)
-+		return;
-+	ifname = hostapd_get_vlan_id_ifname(hapd->conf->vlan, vlan_id);
-+	if (ifname)
-+		vlan_fdb(ifname, sta->addr, add);
-+}
-+#endif /* CONFIG_FULL_DYNAMIC_VLAN */
-+
-+
- void ap_free_sta(struct hostapd_data *hapd, struct sta_info *sta)
- {
- #ifndef CONFIG_NO_VLAN
-@@ -484,6 +504,9 @@
- 	if (sta->vlan_id)
- 		vlan_remove_dynamic(vlan_bss, sta->vlan_id);
- 	if (sta->vlan_id_bound) {
-+#ifdef CONFIG_FULL_DYNAMIC_VLAN
-+		ap_sta_vlan_fdb(vlan_bss, sta, sta->vlan_id_bound, 0);
-+#endif /* CONFIG_FULL_DYNAMIC_VLAN */
- 		/*
- 		 * Need to remove the STA entry before potentially removing the
- 		 * VLAN.
-@@ -1578,8 +1601,19 @@
- 				  sta->vlan_id) < 0)
- 		wpa_printf(MSG_INFO, "Failed to update VLAN-ID for WPA");
- 
--	ret = hostapd_drv_set_sta_vlan(iface, hapd, sta->addr, sta->vlan_id,
-+	/* With VLAN offload the STA stays on the BSS interface; the driver
-+	 * takes its VLAN from the VLAN ID instead. */
-+	ret = hostapd_drv_set_sta_vlan((hapd->iface->drv_flags &
-+					WPA_DRIVER_FLAGS_VLAN_OFFLOAD) ?
-+				       hapd->conf->iface : iface,
-+				       hapd, sta->addr, sta->vlan_id,
- 				       mld_link_id);
-+#ifdef CONFIG_FULL_DYNAMIC_VLAN
-+	if (old_vlanid > 0 && old_vlanid != sta->vlan_id)
-+		ap_sta_vlan_fdb(vlan_bss, sta, old_vlanid, 0);
-+	if (ret >= 0)
-+		ap_sta_vlan_fdb(vlan_bss, sta, sta->vlan_id, 1);
-+#endif /* CONFIG_FULL_DYNAMIC_VLAN */
- 	if (ret < 0) {
- 		hostapd_logger(vlan_bss, sta->addr, HOSTAPD_MODULE_IEEE80211,
- 			       HOSTAPD_LEVEL_DEBUG, "could not bind the STA "
+ int ifconfig_helper(const char *if_name, int up);
+diff --git a/src/ap/wpa_auth_glue.c b/src/ap/wpa_auth_glue.c
+index 0fbfc4726..c1e3aaa86 100644
 --- a/src/ap/wpa_auth_glue.c
 +++ b/src/ap/wpa_auth_glue.c
-@@ -616,15 +616,14 @@
+@@ -616,15 +616,14 @@ static int hostapd_wpa_auth_set_key(void *ctx, int vlan_id, enum wpa_alg alg,
  			link_bss = hapd;
  	}
  #endif /* CONFIG_IEEE80211BE */
@@ -341,3 +339,6 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  	}
  
  #ifdef CONFIG_TESTING_OPTIONS
+-- 
+2.47.3
+

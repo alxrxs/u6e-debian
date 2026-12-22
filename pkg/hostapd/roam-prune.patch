@@ -1,4 +1,4 @@
-From b62a26cac06dd637a35af6aebce5341ff0a2b97b Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrei-Alexandru Bleortu <me@andrei-z.com>
 Date: Tue, 27 Oct 2026 21:51:46 +0200
 Subject: [PATCH] AP: Remove a STA that associated with another AP of the ESS
@@ -63,13 +63,14 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  src/ap/ap_config.h                 |   1 +
  src/ap/hostapd.c                   |   9 +
  src/ap/hostapd.h                   |   1 +
- src/ap/roam_prune.c                | 279 +++++++++++++++++++++++++++++
+ src/ap/roam_prune.c                | 262 +++++++++++++++++++++++++++++
  src/ap/roam_prune.h                |  35 ++++
  src/ap/sta_info.c                  |   2 +
  src/ap/sta_info.h                  |   1 +
+ src/drivers/drivers.mak            |   4 +
  tests/hwsim/example-hostapd.config |   1 +
  tests/hwsim/test_ap_roam_prune.py  | 110 ++++++++++++
- 13 files changed, 463 insertions(+)
+ 14 files changed, 450 insertions(+)
  create mode 100644 src/ap/roam_prune.c
  create mode 100644 src/ap/roam_prune.h
  create mode 100644 tests/hwsim/test_ap_roam_prune.py
@@ -209,10 +210,10 @@ index 7e67ac7ac..d9284b0f9 100644
  
 diff --git a/src/ap/roam_prune.c b/src/ap/roam_prune.c
 new file mode 100644
-index 000000000..ba787aa56
+index 000000000..bf4bb8430
 --- /dev/null
 +++ b/src/ap/roam_prune.c
-@@ -0,0 +1,279 @@
+@@ -0,0 +1,262 @@
 +/*
 + * Removal of STAs that reassociated to another AP of the ESS
 + *
@@ -250,6 +251,7 @@ index 000000000..ba787aa56
 +#include "utils/common.h"
 +#include "utils/eloop.h"
 +#include "common/ieee802_11_defs.h"
++#include "drivers/linux_ioctl.h"
 +#include "hostapd.h"
 +#include "ap_drv_ops.h"
 +#include "sta_info.h"
@@ -277,24 +279,6 @@ index 000000000..ba787aa56
 +	BPF_STMT(BPF_RET | BPF_K, 20),
 +	BPF_STMT(BPF_RET | BPF_K, 0),
 +};
-+
-+
-+/* The bridge netdev ifname is a port of, into br */
-+static int bridge_of(const char *ifname, char *br, size_t len)
-+{
-+	char path[128], target[128];
-+	const char *name;
-+	ssize_t res;
-+
-+	os_snprintf(path, sizeof(path), "/sys/class/net/%s/master", ifname);
-+	res = readlink(path, target, sizeof(target) - 1);
-+	if (res < 0)
-+		return -1;
-+	target[res] = '\0';
-+	name = os_strrchr(target, '/');
-+	os_strlcpy(br, name ? name + 1 : target, len);
-+	return 0;
-+}
 +
 +
 +/* Whether netdev ifname is a wireless interface, or a device on one (the
@@ -331,7 +315,7 @@ index 000000000..ba787aa56
 +static bool from_ds_port(struct hostapd_data *hapd, struct sta_info *sta,
 +			 const char *ifname)
 +{
-+	char br[IF_NAMESIZE], sta_br[IF_NAMESIZE];
++	char br[IFNAMSIZ], sta_br[IFNAMSIZ];
 +	const char *sta_ifname = NULL;
 +
 +	if (wireless_port(ifname))
@@ -341,8 +325,8 @@ index 000000000..ba787aa56
 +							sta->vlan_id);
 +	if (!sta_ifname)
 +		sta_ifname = hapd->conf->iface;
-+	return bridge_of(ifname, br, sizeof(br)) == 0 &&
-+		bridge_of(sta_ifname, sta_br, sizeof(sta_br)) == 0 &&
++	return linux_br_get(br, ifname) == 0 &&
++		linux_br_get(sta_br, sta_ifname) == 0 &&
 +		os_strcmp(br, sta_br) == 0;
 +}
 +
@@ -534,7 +518,7 @@ index 000000000..ea0c1ee6d
 +
 +#endif /* ROAM_PRUNE_H */
 diff --git a/src/ap/sta_info.c b/src/ap/sta_info.c
-index dd8181e08..52bfa6652 100644
+index 943f1d4e2..d9ec3999a 100644
 --- a/src/ap/sta_info.c
 +++ b/src/ap/sta_info.c
 @@ -36,6 +36,7 @@
@@ -545,7 +529,7 @@ index dd8181e08..52bfa6652 100644
  #include "sta_info.h"
  #include "vlan.h"
  #include "wps_hostapd.h"
-@@ -431,6 +432,7 @@ void ap_free_sta(struct hostapd_data *hapd, struct sta_info *sta)
+@@ -430,6 +431,7 @@ void ap_free_sta(struct hostapd_data *hapd, struct sta_info *sta)
  	eloop_cancel_timeout(ap_handle_timer, hapd, sta);
  	eloop_cancel_timeout(ap_handle_session_timer, hapd, sta);
  	eloop_cancel_timeout(ap_handle_session_warning_timer, hapd, sta);
@@ -565,6 +549,21 @@ index 1204eed7d..a223007aa 100644
  
  #ifdef CONFIG_SAE
  	struct sae_data *sae;
+diff --git a/src/drivers/drivers.mak b/src/drivers/drivers.mak
+index 160b53789..6fae669f5 100644
+--- a/src/drivers/drivers.mak
++++ b/src/drivers/drivers.mak
+@@ -140,6 +140,10 @@ CONFIG_LIBNL3_ROUTE=y
+ endif
+ endif
+ 
++ifdef CONFIG_ROAM_PRUNE
++NEED_LINUX_IOCTL=y
++endif
++
+ ifdef NEED_LINUX_IOCTL
+ DRV_OBJS += ../src/drivers/linux_ioctl.o
+ endif
 diff --git a/tests/hwsim/example-hostapd.config b/tests/hwsim/example-hostapd.config
 index 92338aae0..5709f8076 100644
 --- a/tests/hwsim/example-hostapd.config
@@ -690,3 +689,6 @@ index 000000000..8f8b00cac
 +                            stderr=open('/dev/null', 'w'))
 +            subprocess.call(['brctl', 'delbr', b],
 +                            stderr=open('/dev/null', 'w'))
+-- 
+2.47.3
+

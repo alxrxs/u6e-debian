@@ -19,17 +19,25 @@ Delete the STA's entry on the bridge's other ports before adding it.
 Assisted-by: LLM
 Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 ---
+ src/ap/vlan_util.c | 107 ++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 86 insertions(+), 21 deletions(-)
+
+diff --git a/src/ap/vlan_util.c b/src/ap/vlan_util.c
+index 0d1afb376..80ff1d64e 100644
 --- a/src/ap/vlan_util.c
 +++ b/src/ap/vlan_util.c
-@@ -10,6 +10,7 @@
+@@ -10,8 +10,10 @@
  #include <netlink/route/link.h>
  #include <netlink/route/link/vlan.h>
  #include <linux/neighbour.h>
 +#include <dirent.h>
  
  #include "utils/common.h"
++#include "drivers/linux_ioctl.h"
  #include "vlan_util.h"
-@@ -122,25 +123,92 @@
+ 
+ /*
+@@ -122,25 +124,95 @@ vlan_add_error:
  }
  
  
@@ -69,40 +77,43 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
 +static void vlan_fdb_unpin_elsewhere(struct nl_sock *handle,
 +				     const char *if_name, const u8 *addr)
 +{
-+	char master[128];
-+	char path[sizeof("/sys/class/net//master") + sizeof(master)];
-+	char *br;
++	char br[IFNAMSIZ], path[128];
 +	struct dirent *d;
-+	ssize_t len;
 +	DIR *dir;
 +
-+	os_snprintf(path, sizeof(path), "/sys/class/net/%s/master", if_name);
-+	len = readlink(path, master, sizeof(master) - 1);
-+	if (len <= 0)
++	if (linux_br_get(br, if_name) < 0) {
++		wpa_printf(MSG_ERROR, "VLAN: %s is in no bridge", if_name);
 +		return;
-+	master[len] = '\0';
-+	br = os_strrchr(master, '/');
-+	br = br ? br + 1 : master;
-+
++	}
 +	os_snprintf(path, sizeof(path), "/sys/class/net/%s/brif", br);
 +	dir = opendir(path);
-+	if (!dir)
++	if (!dir) {
++		wpa_printf(MSG_ERROR, "VLAN: Failed to open %s: %s", path,
++			   strerror(errno));
 +		return;
++	}
 +	while ((d = readdir(dir))) {
 +		struct rtnl_link *rlink = NULL;
 +		int err;
 +
 +		if (d->d_name[0] == '.' || os_strcmp(d->d_name, if_name) == 0)
 +			continue;
-+		if (rtnl_link_get_kernel(handle, 0, d->d_name, &rlink) < 0)
-+			continue;
-+		err = vlan_fdb_send(handle, rtnl_link_get_ifindex(rlink), addr,
-+				    0);
-+		rtnl_link_put(rlink);
++		err = rtnl_link_get_kernel(handle, 0, d->d_name, &rlink);
++		if (err == 0) {
++			err = vlan_fdb_send(handle,
++					    rtnl_link_get_ifindex(rlink),
++					    addr, 0);
++			rtnl_link_put(rlink);
++		}
 +		if (err == 0)
 +			wpa_printf(MSG_DEBUG,
 +				   "VLAN: Removed forwarding entry " MACSTR
 +				   " on %s", MAC2STR(addr), d->d_name);
++		else if (err != -NLE_OBJ_NOTFOUND)
++			wpa_printf(MSG_ERROR,
++				   "VLAN: Deleting forwarding entry " MACSTR
++				   " on %s: %s", MAC2STR(addr), d->d_name,
++				   nl_geterror(err));
 +	}
 +	closedir(dir);
 +}
@@ -132,7 +143,7 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  
  	handle = nl_socket_alloc();
  	if (!handle)
-@@ -154,18 +222,12 @@
+@@ -154,18 +226,12 @@ int vlan_fdb(const char *if_name, const u8 *addr, int add)
  			   if_name, nl_geterror(err));
  		goto out;
  	}
@@ -155,7 +166,7 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  	if (err < 0 && !(err == -NLE_OBJ_NOTFOUND && !add)) {
  		wpa_printf(MSG_ERROR, "VLAN: %s forwarding entry " MACSTR
  			   " on %s: %s", add ? "Adding" : "Deleting",
-@@ -174,7 +236,6 @@
+@@ -174,7 +240,6 @@ int vlan_fdb(const char *if_name, const u8 *addr, int add)
  	}
  	ret = 0;
  out:
@@ -163,3 +174,6 @@ Signed-off-by: Andrei-Alexandru Bleortu <me@andrei-z.com>
  	nl_socket_free(handle);
  	return ret;
  }
+-- 
+2.47.3
+
