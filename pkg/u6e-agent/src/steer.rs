@@ -26,6 +26,9 @@ pub struct Client {
     btm: bool,
     /// It is a Wi-Fi Agile Multiband client.
     mbo: bool,
+    /// The channels it reported as ones it cannot operate on, each with its
+    /// global operating class.
+    non_operable: Vec<(u8, u8)>,
 }
 
 impl Client {
@@ -39,7 +42,17 @@ impl Client {
         // hostapd prints this of an MBO client alone: every one gives its
         // cellular capability when it associates (Agile Multiband 3.3).
         let mbo = a.get("mbo_cell_capa").is_some();
-        Some(Client { mac, btm, mbo })
+        let non_operable = (0..)
+            .map_while(|i| a.get(&format!("non_pref_chan[{i}]")))
+            .filter_map(non_operable)
+            .flatten()
+            .collect();
+        Some(Client {
+            mac,
+            btm,
+            mbo,
+            non_operable,
+        })
     }
 
     /// The request to move to `to`, or why the client may not be asked.
@@ -56,6 +69,14 @@ impl Client {
         // 802.11-2024, 11.21.7.3).
         if !self.btm {
             return Err("the client does not support BSS transition management".into());
+        }
+        // Nor steer an MBO client to a channel it cannot operate on (Agile
+        // Multiband 3.2).
+        if self.non_operable.iter().any(|&(c, ch)| covers(c, ch, to)) {
+            return Err(format!(
+                "the client reported that it cannot operate on channel {} (operating class {})",
+                to.channel, to.op_class
+            ));
         }
         let mut more = String::new();
         if force {
@@ -74,6 +95,48 @@ impl Client {
             to.channel,
             to.phy_type,
         ))
+    }
+}
+
+/// The channels of a client's non-preferred channel report, as hostapd prints
+/// it (`<operating class>:<preference>:<reason>:<channel>,...`), each with the
+/// class, if it is one of channels it cannot operate on: of preference 0.
+/// Any other preference only ranks them.
+fn non_operable(report: &str) -> Option<Vec<(u8, u8)>> {
+    let mut fields = report.split(':');
+    let class = fields.next()?.parse().ok()?;
+    if fields.next()? != "0" {
+        return None;
+    }
+    let channels = fields.nth(1)?.split(',').filter_map(|c| c.parse().ok());
+    Some(channels.map(|c| (class, c)).collect())
+}
+
+/// Whether `channel` of the operating class `class` is the one `to` is on. A
+/// 20 MHz class is compared by the target's primary channel whatever its
+/// width; a wider one with a target of that class, where some classes list the
+/// channel by its centre, not its primary (IEEE Std 802.11-2024, Table E-4).
+fn covers(class: u8, channel: u8, to: &Element) -> bool {
+    let only_20_mhz = matches!(class, 81 | 82 | 115 | 118 | 121 | 124 | 125 | 131 | 136);
+    // How far a primary channel can be from the centre listed.
+    let reach = match class {
+        132 => 2,
+        128 | 133 => 6,
+        129 | 134 => 14,
+        _ => 0,
+    };
+    let comparable = class == to.op_class || only_20_mhz && band(class) == band(to.op_class);
+    comparable && channel.abs_diff(to.channel) <= reach
+}
+
+/// The band of a global operating class (802.11-2024 Table E-4): 2.4, 5 or
+/// 6 GHz, or another.
+pub fn band(op_class: u8) -> u8 {
+    match op_class {
+        81..=84 => 0,
+        115..=130 => 1,
+        131..=137 => 2,
+        _ => 3,
     }
 }
 
@@ -143,5 +206,69 @@ mod tests {
         for force in [false, true] {
             assert_eq!(mbo("ext_capab=000008\n", force), None);
         }
+    }
+
+    /// A target on a channel the client reported with preference 0 is
+    /// refused, forced or not; one it only ranked low, or did not list, is
+    /// not.
+    #[test]
+    fn a_client_is_not_steered_to_a_channel_it_cannot_operate_on() {
+        let on = |op_class, channel| Element {
+            op_class,
+            channel,
+            ..target()
+        };
+        let refused = |reports: &[&str], to: &Element| {
+            let mut lines = String::from("mbo_cell_capa=1\n");
+            for (i, r) in reports.iter().enumerate() {
+                lines += &format!("non_pref_chan[{i}]={r}\n");
+            }
+            let c = client(&(lines + "ext_capab=000008\n"));
+            let got = [false, true].map(|force| c.request(to, force).is_err());
+            assert_eq!(got[0], got[1], "{reports:?}");
+            got[0]
+        };
+        // (report, class and primary channel of the target, refused)
+        for (report, (class, channel), no) in [
+            // The primary channel, by its 20 MHz class.
+            ("125:0:0:149", (128, 149), true),
+            ("124:0:0:149,153", (128, 153), true),
+            ("125:0:0:153,157", (128, 149), false),
+            ("81:0:3:1,6,11", (81, 6), true),
+            ("81:0:3:1,6", (83, 6), true),
+            // The same number in another band is another channel.
+            ("131:0:0:149", (128, 149), false),
+            ("81:0:0:5", (133, 5), false),
+            // A wide channel, by its centre.
+            ("128:0:0:155", (128, 149), true),
+            ("128:0:0:155", (128, 161), true),
+            ("128:0:0:138", (128, 149), false),
+            ("134:0:0:47", (134, 33), true),
+            ("134:0:0:47", (134, 61), true),
+            ("134:0:0:15", (134, 33), false),
+            ("133:0:0:39", (133, 37), true),
+            ("132:0:0:35", (132, 37), true),
+            ("132:0:0:35", (132, 41), false),
+            // A width it cannot use is no word on a narrower one.
+            ("129:0:0:50", (128, 36), false),
+            // Ranked, not ruled out.
+            ("125:1:0:149", (128, 149), false),
+            ("128:255:2:155", (128, 149), false),
+            // What does not read rules nothing out.
+            ("125:0:0:", (128, 149), false),
+            ("125:0", (128, 149), false),
+            ("x:0:0:149", (128, 149), false),
+        ] {
+            let got = refused(&[report], &on(class, channel));
+            assert_eq!(got, no, "{report} and {class}:{channel}");
+        }
+        assert!(!refused(&[], &target()));
+        // Any of several reports.
+        assert!(refused(&["81:1:0:1", "125:0:0:149"], &target()));
+        let c = client("ext_capab=000008\nnon_pref_chan[0]=125:0:0:149\n");
+        assert_eq!(
+            c.request(&target(), false).unwrap_err(),
+            "the client reported that it cannot operate on channel 149 (operating class 128)"
+        );
     }
 }

@@ -49,7 +49,7 @@ use crate::link::ConfigApplier;
 use crate::neighbors::{Hostapd, Target};
 use crate::nl80211::{self, Nl80211};
 use crate::regdomain::{self, RadioState, Switch};
-use crate::steer::Client;
+use crate::steer;
 use crate::wificonf::{self, Class, Conf, Set};
 
 /// Beacons a channel switch is announced in before it happens.
@@ -552,33 +552,22 @@ impl Apply {
             let Some(own) = targets.iter().find(|t| t.nr.bssid == bss.bssid) else {
                 continue;
             };
-            let band = band_group(own.nr.op_class);
+            let band = steer::band(own.nr.op_class);
             let sta_cmd = format!("STA {}", mac::format(sta.mac));
             let answer = self.hostapd.request(&bss.ifname, &sta_cmd);
-            let Some(client) = Client::read(&answer, sta.mac) else {
+            let Some(client) = steer::Client::read(&answer, sta.mac) else {
                 continue;
             };
             let req = targets
                 .iter()
                 .filter(|t| t.ssid == own.ssid && !ours.contains(&t.nr.bssid))
                 .filter_map(|t| Some((t.nr.op_class, client.request(&t.nr, true).ok()?)))
-                .max_by_key(|&(class, _)| band_group(class) == band);
+                .max_by_key(|&(class, _)| steer::band(class) == band);
             if let Some((_, req)) = req {
                 asked += usize::from(ask(&mut self.hostapd, &bss.ifname, &req).is_ok());
             }
         }
         asked
-    }
-}
-
-/// The band of a global operating class (802.11-2024 Table E-4): 2.4, 5 or
-/// 6 GHz, or another.
-fn band_group(op_class: u8) -> u8 {
-    match op_class {
-        81..=84 => 0,
-        115..=130 => 1,
-        131..=137 => 2,
-        _ => 3,
     }
 }
 
@@ -1321,6 +1310,23 @@ mod tests {
             "restart (wlan5: ssid changed), 0 of 1 clients steered first: installed and restarted"
         );
         assert!(r.requests().is_empty(), "{:?}", r.requests());
+    }
+
+    /// A client that cannot operate on the other AP's channel of its band is
+    /// asked to its BSS on another.
+    #[test]
+    fn a_restart_steers_a_client_where_it_can_operate() {
+        let mut r = Rig::new();
+        r.hostapds.lock().unwrap().said =
+            "mbo_cell_capa=3\nnon_pref_chan[0]=128:0:0:155\next_capab=000008\n";
+        let new = with5(&edit(WLAN5, "ssid=", "ssid=other"), 20);
+        assert!(r.run(signed(1, new)).ok);
+        let reqs = r.requests();
+        assert_eq!(reqs.len(), 1);
+        assert!(
+            reqs[0].starts_with("wlan5 BSS_TM_REQ 02:00:00:00:00:01 neighbor=02:00:00:00:00:26,"),
+            "{reqs:?}"
+        );
     }
 
     /// One apply at a time, each on its own thread; answers wait for the

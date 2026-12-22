@@ -1286,25 +1286,31 @@ pub mod tests {
         );
     }
 
-    /// A client that did not say it supports BSS transition is not asked,
-    /// forced or not, and the operator reads why.
+    /// A client that did not say it supports BSS transition, or that cannot
+    /// operate on the target's channel, is not asked, forced or not, and the
+    /// operator reads why.
     #[test]
     fn a_client_that_cannot_be_steered_is_refused_with_the_reason() {
         let mut r = Rig::new(ok);
-        *r.said.lock().unwrap() = "ext_capab=0000000001\n";
-        for force in [false, true] {
-            let res = r.run(CommandKind::Steer {
-                mac: STA,
-                target_bssid: TARGET,
-                force,
-            });
-            assert_eq!(
-                (res.ok, res.detail.as_str()),
-                (
-                    false,
-                    "the client does not support BSS transition management"
-                )
-            );
+        for (said, why) in [
+            (
+                "ext_capab=0000000001\n",
+                "the client does not support BSS transition management",
+            ),
+            (
+                "mbo_cell_capa=3\nnon_pref_chan[0]=125:0:0:149\next_capab=000008\n",
+                "the client reported that it cannot operate on channel 149 (operating class 128)",
+            ),
+        ] {
+            *r.said.lock().unwrap() = said;
+            for force in [false, true] {
+                let res = r.run(CommandKind::Steer {
+                    mac: STA,
+                    target_bssid: TARGET,
+                    force,
+                });
+                assert_eq!((res.ok, res.detail.as_str()), (false, why));
+            }
         }
         assert!(r.requests().is_empty());
     }
