@@ -7,17 +7,12 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::time::{Instant, sleep};
-use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::pki_types::ServerName;
-use u6e_proto::frame::{frame_body, write_frame};
+use tokio::time::{Instant, sleep_until};
+use u6e_proto::frame::write_frame;
 use u6e_proto::msg::{AgentMsg, CpuUse, SpeedTestReport};
 use u6e_proto::speedtest::{self, CHUNK, Chunks};
-use u6e_proto::tls::{self, Identity};
-use u6e_proto::{PROTOCOL, version};
 
-use crate::keys::KEY_CONTROLLER;
+use crate::dial;
 
 /// Each AP's pace, bit/s: download, upload.
 const PACE: [(f64, f64); 2] = [(941e6, 612e6), (702e6, 488e6)];
@@ -26,10 +21,7 @@ const CPU: [((u16, u16), (u16, u16)); 2] = [((612, 941), (705, 978)), ((655, 967
 
 /// Waits until `bytes` at `bps` have had their time since `t0`.
 async fn pace(t0: Instant, bytes: u64, bps: f64) {
-    let due = t0 + Duration::from_secs_f64(bytes as f64 * 8.0 / bps);
-    if due > Instant::now() {
-        sleep(due - Instant::now()).await;
-    }
+    sleep_until(t0 + Duration::from_secs_f64(bytes as f64 * 8.0 / bps)).await;
 }
 
 /// The test `id` of AP `ap`, its key `pem`, to the controller's agent
@@ -42,28 +34,14 @@ pub async fn run(
     time: Duration,
     bytes: u64,
 ) -> io::Result<()> {
-    let me = Identity::from_pem(pem).map_err(io::Error::other)?;
-    let controller = Identity::from_pem(KEY_CONTROLLER).map_err(io::Error::other)?;
-    let connector = TlsConnector::from(tls::client_config(&me, controller.public_key()));
-    let tcp = TcpStream::connect(addr).await?;
-    let name = ServerName::try_from("controller").map_err(io::Error::other)?;
-    let mut tls = connector.connect(name, tcp).await?;
-    let mut open = version::frame(PROTOCOL).to_vec();
+    let (mut tls, got) = dial(addr, pem).await?;
+    let mut open = Vec::new();
     write_frame(&mut open, &AgentMsg::SpeedTestOpen { id })?;
     tls.write_all(&open).await?;
     let (down_bps, up_bps) = PACE[ap];
     let mut buf = vec![0; CHUNK];
-    let mut got = Vec::new();
-    while frame_body(&got)?.is_none() {
-        let n = tls.read(&mut buf).await?;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        got.extend_from_slice(&buf[..n]);
-    }
-    let (_, used) = frame_body(&got)?.expect("a whole frame");
     let mut down = Chunks::default();
-    down.take(&got[used..]).map_err(io::Error::other)?;
+    down.take(&got).map_err(io::Error::other)?;
     let t0 = Instant::now();
     while !down.ended() {
         pace(t0, down.bytes(), down_bps).await;

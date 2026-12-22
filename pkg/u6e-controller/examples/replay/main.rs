@@ -105,6 +105,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{MissedTickBehavior, interval, sleep, sleep_until};
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::pki_types::ServerName;
 use u6e_controller::actions::{GROUPS_HEADER, USER_HEADER};
 use u6e_controller::agents::Timing;
@@ -1334,6 +1335,32 @@ async fn send<W: AsyncWrite + Unpin>(w: &mut W, msg: &AgentMsg) -> io::Result<()
     w.flush().await
 }
 
+/// A connection to the controller's agent listener at `addr` with the key
+/// `pem`, once both ends stated the same protocol, and what came after that.
+async fn dial(addr: SocketAddr, pem: &str) -> io::Result<(TlsStream<TcpStream>, Vec<u8>)> {
+    let me = Identity::from_pem(pem).map_err(io::Error::other)?;
+    let controller = Identity::from_pem(KEY_CONTROLLER).map_err(io::Error::other)?;
+    let connector = TlsConnector::from(tls::client_config(&me, controller.public_key()));
+    let tcp = TcpStream::connect(addr).await?;
+    let name = ServerName::try_from("controller").map_err(io::Error::other)?;
+    let mut link = connector.connect(name, tcp).await?;
+    link.write_all(&version::frame(PROTOCOL)).await?;
+    let (mut buf, mut chunk) = (Vec::new(), [0; 4096]);
+    loop {
+        if let Some((body, n)) = frame_body(&buf)? {
+            let theirs = version::decode(body);
+            if theirs != PROTOCOL {
+                let why = format!("controller speaks protocol {theirs}");
+                return Err(io::Error::other(why));
+            }
+            buf.drain(..n);
+            return Ok((link, buf));
+        }
+        let n = read(&mut link, &mut chunk).await?;
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
 /// One AP's agent for as long as the controller keeps it.
 async fn agent(
     addr: SocketAddr,
@@ -1341,29 +1368,9 @@ async fn agent(
     pem: &'static str,
     world: Arc<Mutex<World>>,
 ) -> io::Result<()> {
-    let me = Identity::from_pem(pem).map_err(io::Error::other)?;
-    let controller = Identity::from_pem(KEY_CONTROLLER).map_err(io::Error::other)?;
-    let connector = TlsConnector::from(tls::client_config(&me, controller.public_key()));
-    let tcp = TcpStream::connect(addr).await?;
-    let name = ServerName::try_from("controller").map_err(io::Error::other)?;
-    let link = connector.connect(name, tcp).await?;
+    let (link, mut buf) = dial(addr, pem).await?;
     let (mut rd, mut wr) = tokio::io::split(link);
-    wr.write_all(&version::frame(PROTOCOL)).await?;
-    let (mut buf, mut chunk) = (Vec::new(), [0; 4096]);
-    let theirs = loop {
-        if let Some((body, n)) = frame_body(&buf)? {
-            let v = version::decode(body);
-            buf.drain(..n);
-            break v;
-        }
-        let n = read(&mut rd, &mut chunk).await?;
-        buf.extend_from_slice(&chunk[..n]);
-    };
-    if theirs != PROTOCOL {
-        return Err(io::Error::other(format!(
-            "controller speaks protocol {theirs}"
-        )));
-    }
+    let mut chunk = [0; 4096];
     let hello = {
         let w = world.lock().unwrap_or_else(|e| e.into_inner());
         let a = &w.aps[ap];

@@ -245,7 +245,7 @@ pub fn table(
         ));
         offers.push(offer(
             mac(TV),
-            "C8D0834F1A22@Living Room TV",
+            "020000000004@Living Room TV",
             raop,
             "Living-Room-TV",
             7000,

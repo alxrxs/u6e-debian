@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
-use u6e_proto::mac;
+use u6e_controller::macauth;
 
 use crate::World;
 use crate::bao::Store;
@@ -23,10 +23,7 @@ pub const TOKEN: &str = "replay-bao-token";
 /// The mapping: the printer and the kitchen speaker on 20, the thermostat
 /// and the doorbell on 21.
 pub fn store() -> Arc<Mutex<Store>> {
-    let entry = |last: u8, description: &str| {
-        let m = mac::format(World::mac(last)).replace(':', "-");
-        json!({ "mac": m, "description": description })
-    };
+    let entry = |last: u8, description: &str| json!({ "mac": macauth::key(World::mac(last)), "description": description });
     let mapping = json!({ "vlans": {
         "devices": { "id": 20, "devices": [
             entry(7, "Office printer"),
@@ -54,7 +51,7 @@ pub fn store() -> Arc<Mutex<Store>> {
 pub fn vlan_of(store: &Mutex<Store>, m: [u8; 6]) -> Option<u16> {
     let store = store.lock().unwrap_or_else(|e| e.into_inner());
     let mapping = store.secrets.get("mac-auth")?.versions.last()?;
-    let key = mac::format(m).replace(':', "-");
+    let key = macauth::key(m);
     let groups = mapping.get("vlans")?.as_object()?;
     groups.values().find_map(|g| {
         let devices = g.get("devices")?.as_array()?;
