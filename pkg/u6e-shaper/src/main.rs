@@ -22,10 +22,8 @@ mod check;
 mod host;
 mod plan;
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{self, ErrorKind};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -43,6 +41,8 @@ use host::{Host, System};
 
 /// How long the agent may take to send its request.
 const REQUEST_WAIT: Duration = Duration::from_secs(10);
+/// The helper's lock, beside its socket: one request at a time.
+const LOCK: &str = "lock";
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -52,7 +52,7 @@ fn main() {
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["serve"] => serve(&dir),
         ["revert"] => {
-            let _lock = lock(&dir);
+            let _lock = file::lock(&dir.join(LOCK));
             revert_pending(&mut System::default(), &dir)
         }
         _ => {
@@ -70,7 +70,7 @@ fn serve(dir: &Path) -> io::Result<()> {
     let mut conn = local::agent_connection()?;
     conn.set_read_timeout(Some(REQUEST_WAIT))?;
     let req: Request = read_frame(&mut conn)?;
-    let _lock = lock(dir)?;
+    let _lock = file::lock(&dir.join(LOCK))?;
     handle(&mut System::default(), dir, &mut conn, req)
 }
 
@@ -132,21 +132,6 @@ fn revert_pending<H: Host>(h: &mut H, dir: &Path) -> io::Result<()> {
     remove(&dir.join("pending"))?;
     eprintln!("u6e-shaper: the shaping before the last sync is back");
     Ok(())
-}
-
-/// The helper's lock, held until dropped: one request at a time.
-fn lock(dir: &Path) -> io::Result<File> {
-    let f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(dir.join("lock"))?;
-    // SAFETY: flock on a descriptor this function owns.
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(f)
 }
 
 fn load<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {

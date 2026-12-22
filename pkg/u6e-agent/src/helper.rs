@@ -20,10 +20,9 @@
 //! group may open (`u6e-agent --config-helper`; see prep-rootfs.sh for the
 //! units). A connection carries one request and its reply.
 
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::DirBuilder;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -32,8 +31,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use u6e_proto::config::{self, config_sha256};
 use u6e_proto::frame::{read_frame, write_frame};
-use u6e_proto::local;
 use u6e_proto::msg::{Band, RadioConfig, SignedConfig};
+use u6e_proto::{file, local};
 
 use crate::hostapd::{self, Hostapd};
 use crate::wificonf::{self, Class};
@@ -363,21 +362,8 @@ impl Server {
     }
 
     /// Held while one helper works, so that two never interleave.
-    fn lock(&self) -> Result<File, String> {
-        let take = || {
-            let f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(self.dir.join(".lock"))?;
-            // SAFETY: flock on a descriptor this function owns.
-            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(f)
-        };
-        take().map_err(|e: io::Error| format!("{}: {e}", self.dir.display()))
+    fn lock(&self) -> Result<file::Lock, String> {
+        file::lock(&self.dir.join(".lock")).map_err(|e| format!("{}: {e}", self.dir.display()))
     }
 }
 

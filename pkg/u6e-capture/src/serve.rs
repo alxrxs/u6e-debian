@@ -16,21 +16,19 @@
 //! first, then the rest is sent. One thread, one `poll`.
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use u6e_proto::frame::{read_frame, write_frame};
 use u6e_proto::local::{poll, pollfd};
-use u6e_proto::mac;
 use u6e_proto::msg::{
     AgentMsg, CHUNK_MAX, CaptureChunk, CaptureMechanism, CaptureRequest, CaptureState,
 };
 use u6e_proto::netdev::wifi_port;
 use u6e_proto::packet::PacketSocket;
+use u6e_proto::{file, mac};
 
 use crate::filter;
 use crate::offload::{self, Devs, MIRROR, Paths};
@@ -64,25 +62,6 @@ pub struct Config {
 
 /// The helper's lock: one capture at a time.
 pub const LOCK: &str = "/run/u6e-capture/lock";
-
-/// The lock, if no other capture holds it.
-pub fn try_lock(paths: &Paths) -> io::Result<Option<File>> {
-    let f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(paths.at(LOCK))?;
-    // SAFETY: flock on a descriptor this function owns.
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let e = io::Error::last_os_error();
-        return match e.kind() {
-            ErrorKind::WouldBlock => Ok(None),
-            _ => Err(e),
-        };
-    }
-    Ok(Some(f))
-}
 
 /// The netdevs of this network namespace.
 pub fn netdevs() -> Vec<(String, u32)> {
@@ -133,7 +112,7 @@ pub fn run(cfg: &Config, mut conn: UnixStream, stop: RawFd) -> io::Result<()> {
     if let Err(why) = req.check() {
         return refuse(&mut conn, why);
     }
-    let Some(_lock) = try_lock(&cfg.paths)? else {
+    let Some(_lock) = file::try_lock(&cfg.paths.at(LOCK))? else {
         return refuse(&mut conn, "another capture runs on this AP".into());
     };
     if let Err(why) = offload::restore_from(&cfg.paths) {

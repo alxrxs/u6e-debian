@@ -25,7 +25,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::{env, process};
 
-use u6e_proto::{cmd, local};
+use u6e_proto::{cmd, file, local};
 
 use offload::Paths;
 
@@ -62,7 +62,7 @@ fn serve(paths: Paths) -> io::Result<()> {
 
 /// Gives the flows back, unless a live capture holds them.
 fn restore(paths: &Paths) -> io::Result<()> {
-    let Some(_lock) = serve::try_lock(paths)? else {
+    let Some(_lock) = file::try_lock(&paths.at(serve::LOCK))? else {
         return Ok(());
     };
     match offload::restore_from(paths) {
@@ -113,18 +113,15 @@ mod tests {
         let _ = nft_log(&p);
         let file = read(&p, RESTORE);
         fs::write(p.at(DEFUNCT_BY_MAC), "").unwrap();
-        let held = serve::try_lock(&p).unwrap().expect("the capture's lock");
+        let held = file::try_lock(&p.at(serve::LOCK)).unwrap();
+        assert!(held.is_some(), "the capture's lock");
         restore(&p).unwrap();
         assert!(pending(&p));
         assert_eq!(read(&p, RESTORE), file);
         assert_eq!(nft_log(&p), "", "its marks stay");
         assert_eq!(read(&p, DEFUNCT_BY_MAC), "", "its client is left alone");
-        // Once the capture is gone, the same step puts everything back. A
-        // child another test thread forked shares the lock until it execs.
+        // Once the capture is gone, the same step puts everything back.
         drop(held);
-        while serve::try_lock(&p).unwrap().is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
         restore(&p).unwrap();
         assert!(!pending(&p));
         assert!(!nft_log(&p).is_empty());

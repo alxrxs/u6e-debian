@@ -123,7 +123,7 @@ The spectrum helper speaks a line-based request and answers with `AgentMsg` fram
 | `netdev` | The access point's own interfaces, and their names as the helpers accept them: a BSS (`wlan5-1`, at most eight on a radio), its per-VLAN interface (`wlan5-1.20`), a client VLAN (`vlan20`) and its bridge (`br20`). A name that passes is safe in an argument vector and an nftables ruleset as it is. |
 | `cmd` | How the helpers run `tc` and `nft`: from an argument vector, never through a shell, killed after 30 s, with the first line of its complaint as the error |
 | `nft` | nftables as the helpers drive it: a script run by `nft -f -` as one transaction, the ingress chains of their tables |
-| `file` | A file replaced whole: written beside the old one, synced, renamed over it |
+| `file` | A file replaced whole: written beside the old one, synced, renamed over it. A lock file, held by one process at a time |
 | `mac` | Strict MAC and hex parsing: exactly the digits asked for, no sign, padding or trailing text, so what parses can go into a command line |
 | `text` | The cleaning of text a person reads |
 
