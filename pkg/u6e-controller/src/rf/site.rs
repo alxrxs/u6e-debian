@@ -53,6 +53,18 @@ pub struct SiteRadio {
     pub pins: Pins,
 }
 
+impl SiteRadio {
+    /// Its setting, a width the planner does not handle as its primary
+    /// channel's alone: such a radio, and its band, is left as it is.
+    pub fn setting(&self) -> Setting {
+        Setting {
+            channel: self.channel,
+            width: self.width.unwrap_or(20),
+            power: self.power,
+        }
+    }
+}
+
 /// The site file's country and its APs' radios, by AP.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Site {
@@ -193,12 +205,7 @@ pub fn edit(text: &str, changes: &[Change]) -> Result<String, Error> {
             .get(&c.ap)
             .and_then(|r| r.iter().find(|r| r.band == c.band))
             .ok_or_else(|| Error(format!("{} has no {key} radio in the site file", c.ap)))?;
-        let stated = Setting {
-            channel: now.channel,
-            width: now.width.unwrap_or(0),
-            power: now.power,
-        };
-        if stated != c.from {
+        if now.setting() != c.from {
             return Err(Error(format!(
                 "the site file changed: {}'s {key} radio is no longer as planned",
                 c.ap

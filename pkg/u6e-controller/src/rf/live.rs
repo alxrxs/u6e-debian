@@ -128,7 +128,7 @@ pub async fn converge(
             if only.is_some_and(|o| !o.contains(&key)) {
                 continue;
             }
-            if p.planned_dfs {
+            if p.radar {
                 entry.detail = format!(
                     "{} · DFS radar check, applies at next config push",
                     p.kept.clone().unwrap_or_default()

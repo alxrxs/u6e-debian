@@ -13,7 +13,8 @@
 //!   What the site file keeps (`planner: fixed`) and a radio whose AP is away
 //!   or runs other than the file says keep their channel; their spectrum is
 //!   taken first, so the others plan around it. `no_pri_sec_switch` keeps a
-//!   radio's primary channel.
+//!   radio's primary channel. A band with a radio of a width the planner does
+//!   not handle is left as it is: what that radio takes is not known.
 //! - **Score.** The airtime-fair (harmonic mean) throughput of its clients:
 //!   for each signal bin of the window's client time, the Shannon rate (with
 //!   a 6 dB implementation gap, capped at 1024-QAM 5/6) at the width and the
@@ -123,7 +124,7 @@ fn measure<'a>(hours: impl Iterator<Item = &'a Hour>) -> Option<Measure> {
         secs += h.secs;
         active += h.active_ms;
         busy += h.busy_ms;
-        own += (h.tx_ms + h.own_rx_ms).min(h.busy_ms);
+        own += h.own_ms();
         noise += h.noise;
         for (a, b) in rssi.iter_mut().zip(h.rssi) {
             *a += f64::from(b);
@@ -156,10 +157,9 @@ fn spectrum(history: &History) -> Spectrum {
             let Some(chans) = channels::block(radio.band, h.channel, h.width) else {
                 continue;
             };
-            let own = (h.tx_ms + h.own_rx_ms).min(h.busy_ms);
             for c in chans {
                 let e = s[b].entry(c).or_default();
-                e.0 += (h.busy_ms - own) as f64;
+                e.0 += (h.busy_ms - h.own_ms()) as f64;
                 e.1 += h.active_ms as f64;
             }
         }
@@ -261,14 +261,14 @@ pub struct Proposal {
     pub kept: Option<String>,
     /// It runs other than the site file says: a change not taken to it yet.
     pub pending: bool,
-    /// What the site file says it runs, as the radio would take it: its
-    /// power no more than its primary channel allows (the driver's limit),
-    /// and whether its block needs a radar check (DFS).
+    /// The power the site file states, as the radio would take it: no more
+    /// than its primary channel allows (the driver's limit).
     pub planned_power: Option<i32>,
-    pub planned_dfs: bool,
-    /// Why it is not moved live (a block that needs a radar check), when it
-    /// is not.
-    pub restart: Option<String>,
+    /// Whether the way from what it runs to where it is to go, the proposal
+    /// or, out of step, the file's setting, needs a radar check: it goes onto
+    /// a DFS block, which a live switch cannot, but the next configuration
+    /// push does.
+    pub radar: bool,
     /// The proposals it is applied with or not at all, by group number.
     pub group: Option<u32>,
     pub reason: String,
@@ -300,10 +300,8 @@ struct Item<'a> {
     /// Why its channel stays.
     kept: Option<String>,
     pending: bool,
-    /// The site file's power as the radio would take it, and whether its
-    /// block needs DFS.
+    /// The site file's power as the radio would take it.
     planned_power: Option<i32>,
-    planned_dfs: bool,
     /// Whether its power stays.
     power_kept: bool,
 }
@@ -318,12 +316,11 @@ struct Ctx<'a> {
     taken: Vec<(Band, Vec<u16>, String)>,
 }
 
-/// Where a radio may be: its block, its power limit when its AP reports
-/// one, and whether that needs a radar check.
+/// Where a radio may be: its block, and its power limit when its AP reports
+/// one.
 struct Place {
     chans: Vec<u16>,
     max: Option<i32>,
-    dfs: bool,
 }
 
 /// `p` as a radio held to `max` sends it.
@@ -376,9 +373,7 @@ impl Ctx<'_> {
         if band == Band::B6 && !channels::psc(primary) {
             return Err(format!("ch {primary} not a preferred scanning channel"));
         }
-        let dfs = self.dfs_of(band, &chans)?;
-        let max = self.power_limit(ap, band, primary);
-        if dfs && !self.rules.dfs {
+        if self.dfs_of(band, &chans)? && !self.rules.dfs {
             return Err("needs DFS, which is off".into());
         }
         let clash = self.taken.iter().find(|(b, other, who)| {
@@ -387,7 +382,8 @@ impl Ctx<'_> {
         if let Some((_, other, who)) = clash {
             return Err(format!("overlaps {who} ch {}", other[0]));
         }
-        Ok(Place { chans, max, dfs })
+        let max = self.power_limit(ap, band, primary);
+        Ok(Place { chans, max })
     }
 }
 
@@ -450,10 +446,17 @@ pub fn plan(inputs: &Inputs) -> Plan {
         rules.window_hours
     )];
     if table.is_none() {
-        notes.push(format!(
-            "No channel table for country {country:?}. Nothing proposed."
-        ));
+        notes.push(match &site.country {
+            Some(c) => format!("No channel table for country {c:?}. Nothing proposed."),
+            None => "The site file names no country. Nothing proposed.".into(),
+        });
     }
+    // The spectrum of a radio whose width it does not know is not known.
+    let unknown = |band| {
+        let mut all = site.aps.iter();
+        all.find(|(_, rs)| rs.iter().any(|r| r.band == band && r.width.is_none()))
+            .map(|(ap, _)| format!("{ap}'s width on this band not handled by the planner"))
+    };
     let mut ctx = Ctx {
         rules,
         country,
@@ -470,22 +473,21 @@ pub fn plan(inputs: &Inputs) -> Plan {
                 .copied()
                 .flatten()
                 .and_then(|s| s.radios.iter().find(|r| r.band == sr.band));
-            let width = sr.width.unwrap_or(20);
+            let current = sr.setting();
             let hours = history
                 .of(ap)
                 .filter(|(_, h)| h.band == sr.band)
                 .flat_map(|(_, h)| &h.hours);
             // Measured on what it runs: a radio out of step with the site file
             // runs other than the file says.
-            let on = radio.map_or((sr.channel, width), |r| (r.channel, r.width_mhz));
+            let on = radio.map_or((current.channel, current.width), |r| {
+                (r.channel, r.width_mhz)
+            });
             let measure = measure(hours.filter(|h| (h.channel, h.width) == on));
             // A power above the limit is the limit: the radio is held
             // there, clamped, which is never out of step.
             let limit = ctx.power_limit(ap, sr.band, sr.channel);
             let stated = sr.power.map(|p| capped(p, limit));
-            let dfs = channels::block(sr.band, sr.channel, width)
-                .and_then(|b| ctx.dfs_of(sr.band, &b).ok())
-                .unwrap_or(false);
             let mut pending = false;
             // What keeps the whole radio as it is.
             let whole = match (snap, radio) {
@@ -494,11 +496,11 @@ pub fn plan(inputs: &Inputs) -> Plan {
                 (_, None) => Some(format!("AP reports no {} GHz radio", view::band(sr.band))),
                 (_, Some(r)) if !r.up => Some("radio down".into()),
                 _ if sr.width.is_none() => Some("width not handled by the planner".into()),
-                (_, Some(r)) if (r.channel, r.width_mhz) != (sr.channel, width) => {
+                (_, Some(r)) if (r.channel, r.width_mhz) != (current.channel, current.width) => {
                     pending = true;
                     Some(format!(
-                        "runs ch {} at {} MHz, site file says ch {} at {width} MHz",
-                        r.channel, r.width_mhz, sr.channel
+                        "runs ch {} at {} MHz, site file says ch {} at {} MHz",
+                        r.channel, r.width_mhz, current.channel, current.width
                     ))
                 }
                 (_, Some(r))
@@ -514,7 +516,7 @@ pub fn plan(inputs: &Inputs) -> Plan {
                     ))
                 }
                 _ if sr.pins.radio => Some("pinned in site file (planner: fixed)".into()),
-                _ => None,
+                _ => unknown(sr.band),
             };
             let power_kept = sr.pins.power || whole.is_some();
             let channel = sr
@@ -530,7 +532,6 @@ pub fn plan(inputs: &Inputs) -> Plan {
                 kept,
                 pending,
                 planned_power: stated,
-                planned_dfs: dfs,
                 power_kept,
             });
         }
@@ -546,9 +547,8 @@ pub fn plan(inputs: &Inputs) -> Plan {
     let mut radios = Vec::new();
     for item in &items {
         let p = decide(&ctx, item);
-        let chans = channels::block(p.band, p.proposed.channel, p.proposed.width)
-            .unwrap_or_else(|| vec![p.proposed.channel]);
-        ctx.taken.push((p.band, chans, item.ap.to_owned()));
+        ctx.taken
+            .push((p.band, block_of(p.band, &p.proposed), item.ap.to_owned()));
         radios.push(p);
     }
     group(&mut radios);
@@ -609,14 +609,7 @@ pub fn clash(site: &Site, chosen: &[(String, Band, Setting)]) -> Option<String> 
     for (ap, radios) in &site.aps {
         for r in radios {
             let new = chosen.iter().find(|(a, b, _)| a == ap && *b == r.band);
-            let set = new.map_or(
-                Setting {
-                    channel: r.channel,
-                    width: r.width.unwrap_or(20),
-                    power: r.power,
-                },
-                |(_, _, s)| *s,
-            );
+            let set = new.map_or(r.setting(), |(_, _, s)| *s);
             all.push((ap.as_str(), r.band, set, new.is_some()));
         }
     }
@@ -648,7 +641,8 @@ struct Candidate {
     power_why: Option<String>,
     foreign: f64,
     measured: bool,
-    dfs: bool,
+    /// What its clients would hear of it over the SNR it hears them at, dB.
+    then_db: f64,
     score: f64,
 }
 
@@ -662,7 +656,7 @@ fn heard_over(power: Option<i32>, client: i32) -> f64 {
 fn candidate(ctx: &Ctx, item: &Item, clients: &[(f64, f64)], at: (u16, u16)) -> Option<Candidate> {
     let sr = item.site;
     let (primary, width) = at;
-    let from = sr.width.unwrap_or(20);
+    let from = sr.setting().width;
     let place = ctx.allowed(item.ap, sr.band, primary, width).ok()?;
     let now = item.measure.as_ref().map(|m| m.foreign);
     // Its own block is what it measured itself, whatever the primary.
@@ -693,7 +687,7 @@ fn candidate(ctx: &Ctx, item: &Item, clients: &[(f64, f64)], at: (u16, u16)) -> 
         power_why,
         foreign: foreign.unwrap_or(0.0),
         measured,
-        dfs: place.dfs,
+        then_db,
         score,
     })
 }
@@ -710,7 +704,7 @@ fn better(a: &Candidate, b: &Candidate, measured_first: bool) -> bool {
 /// The setting a radio is to take, and why.
 fn choose(ctx: &Ctx, item: &Item, clients: &[(f64, f64)]) -> (Option<Candidate>, Vec<String>) {
     let sr = item.site;
-    let width = sr.width.unwrap_or(20);
+    let width = sr.setting().width;
     let here = ctx.allowed(item.ap, sr.band, sr.channel, width).map(drop);
     let stay = candidate(ctx, item, clients, (sr.channel, width));
     if let Some(kept) = &item.kept {
@@ -747,16 +741,18 @@ fn choose(ctx: &Ctx, item: &Item, clients: &[(f64, f64)]) -> (Option<Candidate>,
         .iter()
         .filter(|c| c.measured && (c.primary, c.width) != (sr.channel, width));
     match moves.reduce(|a, b| if better(b, a, false) { b } else { a }) {
-        Some(b) if b.score >= stay.score * (1.0 + GAIN) => {
-            let why = format!(
-                "quieter ch {} at {} MHz: {:.0} % vs {:.0} % other networks · +{:.0} % for clients",
-                b.primary,
-                b.width,
-                b.foreign,
-                stay.foreign,
-                (b.score / stay.score - 1.0) * 100.0
+        Some(b) if b.score > stay.score && b.score >= stay.score * (1.0 + GAIN) => {
+            let quieter = format!(
+                "quieter ch {} at {} MHz: {:.0} % vs {:.0} % other networks",
+                b.primary, b.width, b.foreign, stay.foreign
             );
-            (Some(b.clone()), vec![why])
+            // Over no air at all, there is no telling how much better.
+            let more = (stay.score > 0.0).then(|| {
+                let gain = (b.score / stay.score - 1.0) * 100.0;
+                format!("+{gain:.0} % for clients")
+            });
+            let why = [Some(quieter), more].into_iter().flatten();
+            (Some(b.clone()), why.collect())
         }
         _ => (Some(stay), Vec::new()),
     }
@@ -764,35 +760,29 @@ fn choose(ctx: &Ctx, item: &Item, clients: &[(f64, f64)]) -> (Option<Candidate>,
 
 fn decide(ctx: &Ctx, item: &Item) -> Proposal {
     let sr = item.site;
-    let width = sr.width.unwrap_or(20);
-    let current = Setting {
-        channel: sr.channel,
-        width,
-        power: sr.power,
-    };
+    let current = sr.setting();
     let m = item.measure.as_ref();
     let clients = clients(m);
     let (chosen, mut why) = choose(ctx, item, &clients);
     let client = ctx.rules.client_dbm;
-    let limit = ctx.power_limit(item.ap, sr.band, sr.channel);
-    let p_now = sr.power.map(|p| capped(p, limit));
+    let now_db = heard_over(item.planned_power, client);
+    let runs = item.live.map(runs);
     let mut p = Proposal {
         ap: item.ap.to_owned(),
         radio: channels::radio(sr.band),
         band: sr.band,
         current,
         proposed: current,
-        runs: item.live.map(runs),
+        runs,
         measure: item.measure.clone(),
         predicted_busy: m.map(|m| m.busy),
-        snr: (!clients.is_empty()).then(|| tenth(&clients) + heard_over(p_now, client)),
+        snr: (!clients.is_empty()).then(|| tenth(&clients) + now_db),
         snr_change: 0.0,
         measured: m.is_some(),
         kept: item.kept.clone(),
         pending: item.pending,
         planned_power: item.planned_power,
-        planned_dfs: item.planned_dfs,
-        restart: None,
+        radar: false,
         group: None,
         reason: String::new(),
     };
@@ -802,20 +792,26 @@ fn decide(ctx: &Ctx, item: &Item) -> Proposal {
             width: c.width,
             power: c.power,
         };
-        let now_db = heard_over(p_now, client);
-        let then_db =
-            heard_over(c.power.map(|x| capped(x, limit)), client) - widening(width, c.width);
-        p.snr_change = then_db - now_db;
+        p.snr_change = c.then_db - now_db;
         p.measured = c.measured;
         if let Some(m) = m.filter(|_| !clients.is_empty()) {
-            let airtime = score(&clients, width, c.width, now_db, then_db, c.foreign).1;
+            let airtime = score(
+                &clients,
+                current.width,
+                c.width,
+                now_db,
+                c.then_db,
+                c.foreign,
+            )
+            .1;
             p.predicted_busy = Some((c.foreign + m.own * airtime).min(100.0));
         }
-        let moves = block_of(sr.band, &p.proposed) != block_of(sr.band, &current);
-        if c.dfs && moves {
-            p.restart = Some("DFS radar check (CAC) · applies at next config push".into());
-        }
         why.extend(c.power_why);
+    }
+    if p.pending || p.changes() {
+        let to = block_of(sr.band, &p.proposed);
+        let goes = to != block_of(sr.band, &runs.unwrap_or(current));
+        p.radar = goes && ctx.dfs_of(sr.band, &to).unwrap_or(false);
     }
     if m.is_none() && item.kept.is_none() && !p.changes() {
         why.push(format!("nothing measured in {} h", ctx.rules.window_hours));
@@ -1078,7 +1074,7 @@ mod tests {
         }
         // A whole AP kept: none of its radios changes, and ap1 moves its
         // 2.4 GHz radio instead.
-        let pinned = SITE.replace("    ap2:\n", "    ap2:  # planner: fixed\n");
+        let pinned = replaced(SITE, "    ap2:\n", "    ap2:  # planner: fixed\n");
         let p = run(
             &pinned,
             &[("ap1", Some(&a)), ("ap2", Some(&b))],
@@ -1112,7 +1108,8 @@ mod tests {
                 .channel,
             165
         );
-        let kept = SITE.replace(
+        let kept = replaced(
+            SITE,
             "          channel: 36\n",
             "          channel: 36\n          no_pri_sec_switch: 1\n",
         );
@@ -1142,7 +1139,7 @@ mod tests {
         assert!(r6.predicted_busy.unwrap() < r6.measure.as_ref().unwrap().busy);
         // Applied: the same hours planned again with the file at 24 dBm and
         // the radio sending at it propose nothing.
-        let applied = SITE.replace("\"6\": 18}", "\"6\": 24}");
+        let applied = replaced(SITE, "\"6\": 18}", "\"6\": 24}");
         let mut ap2 = fixture("ap2");
         (ap1[2].dbm, ap2[2].dbm) = (24, 24);
         let mut h = History::new(24);
@@ -1153,11 +1150,9 @@ mod tests {
             &h,
             &rules(),
         );
-        assert!(
-            !of(&p, "ap1/radio6").changes(),
-            "{}",
-            of(&p, "ap1/radio6").reason
-        );
+        let r6 = of(&p, "ap1/radio6");
+        assert!(!r6.changes() && !r6.pending, "{}", r6.reason);
+        assert_eq!(r6.current.power, Some(24));
         // Clients all close by give power back, at most 6 dB under the
         // limit; applied, it holds there too.
         let mut close = fixture("ap1");
@@ -1169,18 +1164,20 @@ mod tests {
         close[1].dbm = 23 - POWER_RANGE;
         let mut h = History::new(24);
         let (a, b) = both(&mut h, &close, &fixture("ap2"));
-        let lowered = SITE.replace("      radios:\n        \"5\":\n          hw_mode: a\n          channel: 36\n", "      txpower: {\"5\": 17}\n      radios:\n        \"5\":\n          hw_mode: a\n          channel: 36\n");
+        let lowered = replaced(
+            SITE,
+            "      radios:\n        \"5\":\n          hw_mode: a\n          channel: 36\n",
+            "      txpower: {\"5\": 17}\n      radios:\n        \"5\":\n          hw_mode: a\n          channel: 36\n",
+        );
         let p = run(
             &lowered,
             &[("ap1", Some(&a)), ("ap2", Some(&b))],
             &h,
             &rules(),
         );
-        assert!(
-            !of(&p, "ap1/radio5").changes(),
-            "{}",
-            of(&p, "ap1/radio5").reason
-        );
+        let r5 = of(&p, "ap1/radio5");
+        assert!(!r5.changes() && !r5.pending, "{}", r5.reason);
+        assert_eq!(r5.current.power, Some(17));
     }
 
     #[test]
@@ -1211,7 +1208,8 @@ mod tests {
         ap1[2].dbm = 19;
         let (mut a, b) = both(&mut h, &ap1, &ap2);
         a.radios[2].max_txpower_dbm = 19;
-        let raised = SITE.replace(
+        let raised = replaced(
+            SITE,
             "      radios:\n        \"5\":\n          hw_mode: a\n          channel: 36\n",
             "      txpower: {\"6\": 26}\n      radios:\n        \"5\":\n          hw_mode: a\n          channel: 36\n",
         );
@@ -1260,7 +1258,7 @@ mod tests {
             r5.reason
         );
         assert!(r5.predicted_busy.unwrap() < 20.0);
-        assert_eq!(r5.restart, None);
+        assert!(!r5.radar);
         // Not worth it: a block only a little quieter.
         let mut h = History::new(24);
         let mut before = fixture("ap1");
@@ -1279,7 +1277,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dfs_move_is_marked_a_restart_with_a_radar_check() {
+    fn a_way_onto_dfs_spectrum_needs_a_radar_check() {
         let mut h = History::new(24);
         let mut before = fixture("ap1");
         before[1] = sim(Band::B5, 52, 80, 20, 6, 3, &[-70]);
@@ -1292,7 +1290,101 @@ mod tests {
         let p = run(SITE, &[("ap1", Some(&a)), ("ap2", Some(&b))], &h, &dfs);
         let r5 = of(&p, "ap1/radio5");
         assert_eq!(r5.proposed.channel, 52, "{}", r5.reason);
-        assert!(r5.restart.as_deref().unwrap().contains("radar check (CAC)"));
+        assert!(r5.radar);
+        // Committed: it still runs the old block, so the way there needs the
+        // check; on the block, a power out of step does not.
+        let file = site::edit(
+            SITE,
+            &[site::Change {
+                ap: "ap1".into(),
+                band: Band::B5,
+                from: r5.current,
+                to: r5.proposed,
+            }],
+        )
+        .unwrap();
+        let p = run(&file, &[("ap1", Some(&a)), ("ap2", Some(&b))], &h, &dfs);
+        assert!(of(&p, "ap1/radio5").pending && of(&p, "ap1/radio5").radar);
+        let mut there = fixture("ap1");
+        (there[1].channel, there[1].dbm) = (52, 10);
+        let (_, a) = snapshots(&there);
+        let p = run(&file, &[("ap1", Some(&a)), ("ap2", Some(&b))], &h, &dfs);
+        assert!(of(&p, "ap1/radio5").pending && !of(&p, "ap1/radio5").radar);
+    }
+
+    /// A radio on a channel full of others' traffic scores nothing: another
+    /// as full is no better, and one with any air left is, by no percentage.
+    #[test]
+    fn a_full_channel_is_left_only_for_air() {
+        for (busy, change) in [(100, false), (90, true)] {
+            let mut h = History::new(24);
+            let mut before = fixture("ap1");
+            before[1] = sim(Band::B5, 165, 80, 23, busy, 0, &[-70]);
+            seed(&mut h, "ap1", &before, 3);
+            let mut now = fixture("ap1");
+            (now[1].busy, now[1].own) = (100, 0);
+            let (a, b) = both(&mut h, &now, &fixture("ap2"));
+            let p = run(SITE, &[("ap1", Some(&a)), ("ap2", Some(&b))], &h, &rules());
+            let r5 = of(&p, "ap1/radio5");
+            assert_eq!(r5.changes(), change, "{}", r5.reason);
+            if change {
+                assert_eq!(
+                    r5.reason,
+                    "quieter ch 165 at 80 MHz: 90 % vs 100 % other networks"
+                );
+            }
+        }
+    }
+
+    /// The effect of a move is of the power the radio may send where it goes,
+    /// not of its limit where it is.
+    #[test]
+    fn a_move_to_a_higher_limit_is_heard_louder() {
+        let mut h = History::new(24);
+        let mut before = fixture("ap1");
+        before[1] = sim(Band::B5, 165, 80, 23, 8, 4, &[-70]);
+        seed(&mut h, "ap1", &before, 3);
+        let mut now = fixture("ap1");
+        (now[1].busy, now[1].dbm) = (50, 17);
+        let (mut a, b) = both(&mut h, &now, &fixture("ap2"));
+        a.power_limits[1] = limit(Band::B5, 36, 64, 17);
+        let p = run(SITE, &[("ap1", Some(&a)), ("ap2", Some(&b))], &h, &rules());
+        let r5 = of(&p, "ap1/radio5");
+        assert_eq!(at(&r5.proposed), (165, 80, Some(23)), "{}", r5.reason);
+        assert_eq!((r5.planned_power, r5.snr_change), (Some(17), 6.0));
+    }
+
+    /// A 2.4 GHz radio at 40 MHz takes spectrum the planner does not know of:
+    /// it and the others of its band stay, and say why.
+    #[test]
+    fn a_band_with_a_width_it_does_not_know_is_left_alone() {
+        let mut h = History::new(24);
+        let (a, b) = both(&mut h, &fixture("ap1"), &fixture("ap2"));
+        let wide = replaced(
+            SITE,
+            "\"24\": {hw_mode: g, channel: 6}",
+            "\"24\": {hw_mode: g, channel: 6, ht_capab: \"[HT40+]\"}",
+        );
+        let own = "      radios:\n        \"24\": {hw_mode: g, channel: 6}\n        \"5\":\n";
+        let wide = replaced(&wide, "      radios:\n        \"5\":\n", own);
+        let p = run(&wide, &[("ap1", Some(&a)), ("ap2", Some(&b))], &h, &rules());
+        let kept = |key| of(&p, key).kept.as_deref();
+        assert_eq!(
+            kept("ap2/radio24"),
+            Some("width not handled by the planner")
+        );
+        assert_eq!(
+            kept("ap1/radio24"),
+            Some("ap2's width on this band not handled by the planner")
+        );
+        assert!(changed(&p).is_empty(), "{:?}", changed(&p));
+        assert_eq!(kept("ap1/radio5"), None);
+    }
+
+    /// `text` with the first `from`, which must be in it, made `to`.
+    fn replaced(text: &str, from: &str, to: &str) -> String {
+        assert!(text.contains(from), "{from:?}");
+        text.replacen(from, to, 1)
     }
 
     /// ap1's 6 GHz radio moves onto the block ap2's leaves for a quieter one:
@@ -1376,7 +1468,18 @@ mod tests {
         let mut none = rules();
         none.countries.clear();
         let p = run(SITE, &[("ap1", Some(&a)), ("ap2", Some(&b))], &h, &none);
-        assert!(p.notes[1].contains("No channel table"));
+        assert!(p.notes[1].contains("No channel table for country \"ZZ\""));
+        let nowhere = replaced(SITE, "    country: ZZ\n", "");
+        let q = run(
+            &nowhere,
+            &[("ap1", Some(&a)), ("ap2", Some(&b))],
+            &h,
+            &rules(),
+        );
+        assert_eq!(
+            q.notes[1],
+            "The site file names no country. Nothing proposed."
+        );
         assert!(
             p.radios
                 .iter()

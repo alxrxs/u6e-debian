@@ -59,6 +59,9 @@ const FETCH_EVERY: Duration = Duration::from_secs(60);
 /// The most radios one apply names.
 const MAX_RADIOS: usize = 16;
 
+/// Why a radio is not moved live onto a DFS block.
+const RADAR: &str = "DFS radar check (CAC) · applies at next config push";
+
 /// What the last apply did.
 #[derive(Debug, Clone)]
 struct Applied {
@@ -248,8 +251,8 @@ fn proposal(p: &Proposal) -> Value {
     if let Some(w) = p.planned_power {
         o["planned_power"] = w.into();
     }
-    if let Some(r) = &p.restart {
-        o["restart"] = r.clone().into();
+    if p.radar {
+        o["restart"] = RADAR.into();
     }
     if let Some(g) = p.group {
         o["group"] = g.into();
@@ -565,7 +568,7 @@ pub async fn apply(Ext(web): Ext<Web>, req: HeaderMap, body: Bytes) -> Response 
                         .filter(|(k, _)| *k == key)
                         .map(|(_, r)| r)
                         .collect();
-                    let (ok, detail) = if rs.is_empty() && p.restart.is_some() {
+                    let (ok, detail) = if rs.is_empty() && p.radar {
                         (
                             false,
                             "committed · DFS radar check, applies at next config push".to_owned(),
@@ -704,8 +707,7 @@ mod tests {
             kept: None,
             pending: false,
             planned_power: Some(18),
-            planned_dfs: false,
-            restart: None,
+            radar: false,
             group,
             reason: String::new(),
         }

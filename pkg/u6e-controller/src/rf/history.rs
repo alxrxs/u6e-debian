@@ -12,7 +12,8 @@ use u6e_proto::msg::{Band, Radio, Snapshot};
 
 use crate::time::unix;
 
-/// The hours kept unless the configuration says otherwise.
+/// The hours kept unless the configuration says otherwise: a day, so that a
+/// plan rests on the evening's load as on the morning's.
 pub const WINDOW: u64 = 24;
 /// The signal histogram's lowest bin and its width, dBm; a signal outside
 /// it counts in the bin at its end.
@@ -57,6 +58,11 @@ impl Hour {
             noise: 0.0,
             rssi: [0.0; RSSI_BINS],
         }
+    }
+
+    /// The airtime the radio and its clients took of the busy time.
+    pub fn own_ms(&self) -> u64 {
+        (self.tx_ms + self.own_rx_ms).min(self.busy_ms)
     }
 }
 
