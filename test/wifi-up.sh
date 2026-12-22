@@ -62,4 +62,23 @@ for k in sae psk-mab owe; do
 	if render "WIFI_SSIDS=('ssid-a|$k|5|42|td')" > /dev/null 2>&1; then r=taken; else r=refused; fi
 	check "td on $k" refused $r
 done
+
+# subnet <VLAN> [<site.conf line>...]: the OCE IP subnet identifier there.
+subnet() {
+	local vlan=$1
+	shift
+	render "WIFI_SSIDS=('ssid-a|sae|5|$vlan')" "$@" | sed -n 's/^oce_ip_subnet_id=//p'
+}
+# differ <what> <got> <other>: two identifiers, not the same.
+differ() {
+	if [[ $2 =~ ^[0-9a-f]{12}$ && $3 =~ ^[0-9a-f]{12}$ && $2 != "$3" ]]; then echo "ok:   $1"; else echo "FAIL: $1: '$2' and '$3'"; bad=1; fi
+}
+id=$(subnet 42)
+check "another AP of the site has the same subnet identifier" "$id" \
+	"$(subnet 42 MGMT_ADDR=192.0.2.17/24 AP_HOSTNAME=u6e-ap2 'WIFI_COLORS="44 55 66"')"
+differ "another VLAN has another" "$id" "$(subnet 43)"
+differ "another site's VLAN of the same number has another" "$id" \
+	"$(subnet 42 "CONTROLLER_KEY=$(printf '%064d' 7)")"
+differ "without a controller, VLANs still differ" \
+	"$(subnet 42 'unset CONTROLLER CONTROLLER_KEY')" "$(subnet 43 'unset CONTROLLER CONTROLLER_KEY')"
 exit $bad

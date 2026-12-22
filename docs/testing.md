@@ -59,7 +59,8 @@ test/ap-image.sh
 
 - no BSS offers WNM sleep mode;
 - every radio has the country (802.11d), and only the 5 and 6 GHz ones have the 802.11h options;
-- an `ent` SSID sets transition disable only with the option `td`, which no other kind takes.
+- an `ent` SSID sets transition disable only with the option `td`, which no other kind takes;
+- the OCE IP subnet identifier is the same on every access point of a site and differs between VLANs and between sites.
 
 ```sh
 test/wifi-up.sh

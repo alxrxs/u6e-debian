@@ -170,7 +170,7 @@ These are optional. Without `CONTROLLER`, the access point runs no controller li
 | Setting | Example | What it does |
 |---|---|---|
 | `CONTROLLER` | `controller.example.org:8443` | The controller's agent listener (`host:port`). |
-| `CONTROLLER_KEY` | 64 hex digits | The controller's Ed25519 public key, which the agent pins. A plain value, not a secret. |
+| `CONTROLLER_KEY` | 64 hex digits | The controller's Ed25519 public key, which the agent pins. A plain value, not a secret. It also sets the site's OCE IP subnet identifiers apart from other sites'; without it, another site with the same VLAN number advertises the same ones. |
 | `CONFIG_KEY` | 64 hex digits | The public half of the controller's configuration key, which signs live Wi-Fi configurations. Without it, the access point applies none. |
 | `agent_key` | function, per access point | The access point's Ed25519 private key (PKCS#8 PEM). The controller lists its public half. |
 

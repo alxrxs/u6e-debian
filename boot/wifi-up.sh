@@ -26,9 +26,11 @@ set -euo pipefail
 FTKEY=$(wifi_ft_key)
 # 802.11r: every AP serving an SSID derives the same mobility domain from it.
 mdid() { printf %s "$1" | md5sum | cut -c1-4; }
-# OCE IP Subnet Identifier: the same for every BSS on a VLAN, on every AP,
-# without revealing the subnet.
-subnet_id() { printf 'vlan/%s' "$1" | md5sum | cut -c1-12; }
+# OCE IP Subnet Identifier: the same for every BSS on a VLAN, on every AP of
+# the site, without revealing the subnet. The controller's public key sets it
+# apart from another site's VLAN of the same number, where a client that kept
+# its address would have the wrong one; without a controller nothing does.
+subnet_id() { printf '%svlan/%s' "${CONTROLLER_KEY:+$CONTROLLER_KEY/}" "$1" | md5sum | cut -c1-12; }
 
 # Per radio.
 radio="country_code=$WIFI_COUNTRY
