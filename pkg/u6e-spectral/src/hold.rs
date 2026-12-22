@@ -2,12 +2,14 @@
 //! and the frame they make.
 //!
 //! A sample states the in-band power (`noise + rssi`, dBm) and each bin's
-//! magnitude scaled down by `max_exp`; a bin's share of that power is its
-//! squared magnitude over the sum of all of them, as FFT_eval (the tool that
-//! comes with the driver's spectral support) computes it:
+//! magnitude; a bin's share of that power is its squared magnitude over the
+//! sum of all of them, as FFT_eval (the tool that comes with the driver's
+//! spectral support) computes it:
 //!
-//!   dBm(i) = noise + rssi + 20 log10(m(i)) - 10 log10(sum m(j)^2),
-//!   m(i) = bin(i) << max_exp, a 0 counted as 1.
+//!   dBm(i) = noise + rssi + 20 log10(bin(i)) - 10 log10(sum bin(j)^2),
+//!
+//! a 0 counted as 1. FFT_eval shifts each bin by the sample's `max_exp`
+//! first, which multiplies both logarithms alike and so changes nothing.
 
 use std::sync::LazyLock;
 
@@ -18,8 +20,6 @@ use crate::sample::Sample;
 /// 20 log10 of each byte a bin holds, 0 taken as 1.
 static DB20: LazyLock<[f32; 256]> =
     LazyLock::new(|| std::array::from_fn(|b| 20.0 * (b.max(1) as f32).log10()));
-/// 20 log10(2): one step of `max_exp`.
-const DB20_2: f32 = 6.020_6;
 
 /// What the held samples cover; a sample of another segment starts afresh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,14 +49,8 @@ impl Hold {
             self.peak.clear();
             self.peak.resize(segment.bins, f32::MIN);
         }
-        let scale = u32::from(s.max_exp.min(7));
-        let squares: u64 = s
-            .bins
-            .iter()
-            .map(|&b| (u64::from(b.max(1)) << scale).pow(2))
-            .sum();
-        let offset = (s.noise + i32::from(s.rssi)) as f32 + DB20_2 * scale as f32
-            - 10.0 * (squares as f32).log10();
+        let squares: u64 = s.bins.iter().map(|&b| u64::from(b.max(1)).pow(2)).sum();
+        let offset = (s.noise + i32::from(s.rssi)) as f32 - 10.0 * (squares as f32).log10();
         for (p, &b) in self.peak.iter_mut().zip(s.bins) {
             *p = p.max(offset + DB20[usize::from(b)]);
         }
@@ -134,20 +128,6 @@ mod tests {
         assert_eq!(peaks, [3, 40]);
         // A tone 20 dB above 63 others takes most of the power.
         assert!(f.bins[3] - f.bins[0] == 20, "{} {}", f.bins[3], f.bins[0]);
-    }
-
-    /// max_exp scales every bin alike: the shares, so the dBm, do not move.
-    #[test]
-    fn max_exp_leaves_the_shares_alone() {
-        let bins: Vec<u8> = (0..128).map(|i| (i % 50 + 1) as u8).collect();
-        let mut a = Hold::default();
-        a.add(&sample(&bins, 20));
-        let mut b = Hold::default();
-        b.add(&Sample {
-            max_exp: 3,
-            ..sample(&bins, 20)
-        });
-        assert_eq!(a.take("r", 0), b.take("r", 0));
     }
 
     #[test]

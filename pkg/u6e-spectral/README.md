@@ -33,10 +33,10 @@ Every other sandbox setting is at its most restrictive (`ProtectSystem=strict`, 
 - **On the radio's own channel**, while it serves clients. ath11k's files live under the radio's stable name (`/sys/kernel/debug/ieee80211/<radio>/ath11k/`). The helper writes only these files, and only with its own values.
 - **Bounded rate.** ath11k's `background` mode samples without end (about 2300 samples a second on a busy 5 GHz radio), which costs the kernel a third of a core. The helper uses `manual` mode instead, triggering 8 samples per frame, so it chooses the rate: 64 samples a second.
 - **FFT.** 512 points, of which the 256 in-band bins are reported, about 285 bytes a frame on the wire.
-- **Decoding.** Each sample states the in-band power (`noise + rssi`, dBm) and each bin's magnitude scaled by `max_exp`. A bin's power is its share of the total, as the driver's `FFT_eval` tool computes it:
+- **Decoding.** Each sample states the in-band power (`noise + rssi`, dBm) and each bin's magnitude. A bin's power is its share of the total, as the driver's `FFT_eval` tool computes it:
 
   ```text
-  dBm(i) = noise + rssi + 20·log10(m(i)) − 10·log10(Σ m(j)²),   m(i) = bin(i) << max_exp (a 0 counted as 1)
+  dBm(i) = noise + rssi + 20·log10(bin(i)) − 10·log10(Σ bin(j)²)   (a 0 counted as 1)
   ```
 
 - **Peak hold.** Each frame period (125 ms) holds every bin at the highest power it saw.
