@@ -8,6 +8,7 @@
 use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::time::Duration;
 
 use u6e_proto::msg::{Band, RateMode, Station};
 
@@ -20,7 +21,7 @@ const NLMSG_DONE: u16 = 3;
 pub const NLA_TYPE_MASK: u16 = 0x3fff;
 /// How long a reply may take: a dump of the interfaces asks the firmware for
 /// each one's transmit power, and may wait for the RTNL lock before.
-const REPLY_WAIT: libc::time_t = 2;
+const REPLY_WAIT: Duration = Duration::from_secs(2);
 /// Past the largest piece the kernel cuts a dump into, 32 KiB.
 const REPLY_MAX: usize = 64 << 10;
 
@@ -199,7 +200,7 @@ impl Nl80211 {
     pub fn open() -> io::Result<Self> {
         let fd = netlink_socket()?;
         let timeout = libc::timeval {
-            tv_sec: REPLY_WAIT,
+            tv_sec: REPLY_WAIT.as_secs() as _,
             tv_usec: 0,
         };
         // SAFETY: `timeout` is a valid timeval of the size passed.
