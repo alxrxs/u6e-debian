@@ -55,7 +55,7 @@ const QUIET_CAP: usize = 4096;
 #[derive(Debug, Default)]
 pub struct Guards {
     pub bindings: Bindings,
-    /// The VLANs enforced on.
+    /// The VLANs whose offending frames the filters in place drop.
     pub enforce: Vec<u16>,
     /// The site's DHCP servers and relays: only their acknowledgements bind.
     pub dhcp_servers: Vec<Ipv4Addr>,
@@ -144,12 +144,12 @@ impl Guards {
                 Some(found(Guard::Tag, None, detail, true))
             }
             What::Arp { sha, spa } => {
-                if let Some(other) = self.bindings.owner(*spa, src, now) {
+                if let Some(other) = self.bindings.owner(*spa, src) {
                     let detail = format!("claims {spa}, bound to {}", mac::format(other));
                     return Some(found(Guard::Arp, Some((*spa).into()), detail, true));
                 }
-                let lies = *sha != src
-                    && (self.bindings.holds_any(src, now) || self.bindings.holds_any(*sha, now));
+                let lies =
+                    *sha != src && (self.bindings.holds_any(src) || self.bindings.holds_any(*sha));
                 lies.then(|| match sha {
                     [0, 0, 0, 0, 0, 0] if spa.is_unspecified() => {
                         let detail = "sends ARP the filters cannot read".into();
@@ -202,10 +202,7 @@ impl Guards {
                 Some(found(Guard::Dhcp, Some((*ip).into()), detail, true))
             }
             What::Ra(ra) => {
-                let offender = self
-                    .ra_offenders
-                    .get(&src)
-                    .is_some_and(|&u| u > now.boot_ms);
+                let offender = self.ra_offenders.contains_key(&src);
                 let Some(why) = rogue(ra) else {
                     // Its sender's advertisements are all dropped for the
                     // hour.
@@ -227,7 +224,7 @@ impl Guards {
                 Some(found(Guard::Ra, None, detail, true))
             }
             What::Conn { src: ip } => {
-                let other = self.bindings.owner(*ip, src, now)?;
+                let other = self.bindings.owner(*ip, src)?;
                 let detail = format!("uses {ip}, bound to {}", mac::format(other));
                 Some(found(Guard::Source, Some((*ip).into()), detail, true))
             }

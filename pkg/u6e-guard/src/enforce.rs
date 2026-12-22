@@ -41,20 +41,31 @@ use crate::dhcp;
 use crate::frame::{DESTINATION, FRAGMENT, HOP_BY_HOP, ROUTING};
 use crate::ports::Port;
 
-/// The shared block of the guards' filters.
+/// The shared block of the guards' filters; nothing else on an AP uses one.
 pub const BLOCK: u32 = 64;
-/// Each guard's counted drop action.
-const ACTIONS: [(Guard, u32); 5] = [
-    (Guard::Arp, 64_001),
-    (Guard::Dhcp, 64_002),
-    (Guard::Ra, 64_003),
-    (Guard::Source, 64_004),
-    (Guard::Tag, 64_005),
+const GUARDS: [Guard; 5] = [
+    Guard::Arp,
+    Guard::Dhcp,
+    Guard::Ra,
+    Guard::Source,
+    Guard::Tag,
 ];
 
+/// The index of `g`'s counted drop action, from the block's number so that it
+/// is no action's `tc` numbers by itself, which count from 1.
+fn action(g: Guard) -> u32 {
+    BLOCK * 1000
+        + match g {
+            Guard::Arp => 1,
+            Guard::Dhcp => 2,
+            Guard::Ra => 3,
+            Guard::Source => 4,
+            Guard::Tag => 5,
+        }
+}
+
 fn drop_by(g: Guard) -> String {
-    let index = ACTIONS.iter().find(|(a, _)| *a == g).map_or(0, |(_, i)| *i);
-    format!("action gact index {index}")
+    format!("action gact index {}", action(g))
 }
 
 /// A filter of the block: its protocol, chain, priority and handle.
@@ -267,7 +278,7 @@ fn actions(path: &Path) -> io::Result<BTreeMap<u32, u64>> {
 /// `dropped` it is followed by.
 fn counts(text: &str) -> BTreeMap<u32, u64> {
     let mut out = BTreeMap::new();
-    let mut index = None;
+    let mut index: Option<u32> = None;
     for l in text.lines() {
         let mut words = l.split_whitespace();
         while let Some(w) = words.next() {
@@ -276,16 +287,18 @@ fn counts(text: &str) -> BTreeMap<u32, u64> {
             } else if w == "(dropped"
                 && let (Some(i), Some(n)) = (index.take(), words.next())
             {
-                out.insert(i, n.trim_end_matches(',').parse().unwrap_or(0));
+                out.extend(n.trim_end_matches(',').parse().map(|n| (i, n)));
             }
         }
     }
     out
 }
 
-/// How long the actions may stay bound once their qdiscs are gone: the
-/// kernel frees the block's filters a moment later.
+/// How long the actions may stay bound once their qdiscs are gone, and how
+/// often that is looked at: the kernel frees the block's filters a moment
+/// later.
 const UNBIND_WAIT: Duration = Duration::from_secs(2);
+const UNBIND_EVERY: Duration = Duration::from_millis(50);
 
 /// Removes the guards' qdiscs, wherever they are, and then their actions.
 pub fn clear(path: &Path) -> io::Result<()> {
@@ -301,12 +314,15 @@ pub fn clear(path: &Path) -> io::Result<()> {
     let deadline = Instant::now() + UNBIND_WAIT;
     loop {
         let held = actions(path)?;
-        let ours = ACTIONS.iter().filter(|(_, i)| held.contains_key(i));
+        let ours = GUARDS
+            .map(action)
+            .into_iter()
+            .filter(|i| held.contains_key(i));
         let lines: Vec<String> = ours
-            .map(|(_, i)| format!("actions delete action gact index {i}"))
+            .map(|i| format!("actions delete action gact index {i}"))
             .collect();
         match batch(path, &lines) {
-            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Err(_) if Instant::now() < deadline => thread::sleep(UNBIND_EVERY),
             done => return done,
         }
     }
@@ -360,11 +376,15 @@ impl Enforcer {
             Err(e) => {
                 // Unknown state: back to dropping nothing, and all again
                 // next time.
-                let _ = clear(&self.tc);
                 self.attached.clear();
                 self.held = None;
                 self.actions = false;
-                Err(e)
+                Err(match clear(&self.tc) {
+                    Ok(()) => e,
+                    Err(c) => {
+                        io::Error::other(format!("{e}; and clearing the guards' filters: {c}"))
+                    }
+                })
             }
         }
     }
@@ -395,11 +415,7 @@ impl Enforcer {
             return (lines, (want, None, self.actions));
         }
         if !self.actions {
-            lines.extend(
-                ACTIONS
-                    .iter()
-                    .map(|(_, i)| format!("actions add action drop index {i}")),
-            );
+            lines.extend(GUARDS.map(|g| format!("actions add action drop index {}", action(g))));
         }
         lines.extend(
             want.difference(&still)
@@ -488,10 +504,12 @@ impl Enforcer {
             return Ok(Vec::new());
         }
         let counts = actions(&self.tc)?;
-        let ours = ACTIONS
-            .iter()
-            .map(|(g, i)| (*g, counts.get(i).copied().unwrap_or(0)));
-        Ok(ours.collect())
+        let count = |g| {
+            let n = counts.get(&action(g)).copied();
+            let missing = || io::Error::other(format!("tc shows no count of action {}", action(g)));
+            Ok((g, n.ok_or_else(missing)?))
+        };
+        GUARDS.into_iter().map(count).collect()
     }
 }
 

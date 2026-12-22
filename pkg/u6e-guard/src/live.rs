@@ -133,14 +133,7 @@ fn the_guards_read_and_drop_on_a_real_kernel() {
             while Instant::now() < deadline {
                 match socket.recv(&mut buf).unwrap() {
                     Some(r) if r.ifindex == port.ifindex => {
-                        let f = match r.tag {
-                            Some(vid) => Some(frame::Frame {
-                                src: buf[6..12].try_into().unwrap(),
-                                what: frame::What::Tagged { vid },
-                            }),
-                            None => frame::parse(&buf[..r.len]),
-                        };
-                        if let Some(f) = f {
+                        if let Some(f) = frame::read(&buf[..r.len], r.tag) {
                             g.take(&port, &f, at);
                         }
                     }

@@ -64,12 +64,13 @@ fn wifi(dir: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
     use u6e_proto::testing::TestDir;
 
-    fn netdev(net: &Path, name: &str, ifindex: i32, master: Option<&str>, wifi: bool) {
+    /// A network interface as sysfs has it under `net`, on the bridge `master`.
+    pub fn netdev(net: &Path, name: &str, ifindex: i32, master: Option<&str>, wifi: bool) {
         let d = net.join(name);
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("ifindex"), format!("{ifindex}\n")).unwrap();

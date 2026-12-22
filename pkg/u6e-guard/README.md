@@ -57,7 +57,7 @@ Headers are kept up to 96 bytes; DHCP messages, mDNS messages and router adverti
 
 Unicast between two clients of one BSS is forwarded inside the NSS and never reaches the host, so ARP inspection sees a client's broadcast ARP and its ARP to anything outside its BSS.
 
-**Ports.** Each VLAN's bridge is `br<id>`; its Wi-Fi ports are the BSSs and the per-VLAN 802.1Q interfaces hostapd makes on them, and its other port is the uplink's VLAN interface, where the DHCP servers' answers arrive. Ports come and go with clients and Wi-Fi restarts, so they are looked at again every 2 s, and the BPF program, which names their interface indices, is rebuilt when they change.
+**Ports.** Each VLAN's bridge is `br<id>`; its Wi-Fi ports are the BSSs and the per-VLAN 802.1Q interfaces hostapd makes on them, and its other port is the uplink's VLAN interface, where the DHCP servers' answers arrive. Ports come and go with clients and Wi-Fi restarts, so they are looked at again every 2 s, and the BPF program, which names their interface indices, is rebuilt when they change. The program names at most 160 ports; the journal says when an access point has more, and those past it are neither read nor enforced on.
 
 ## Bindings
 
@@ -134,6 +134,7 @@ The agent connects to `/run/u6e-guard/sock` (members of its group only), one req
 | Violations kept | 256 |
 | RA offender memory | 1 hour |
 | Bindings in a seed or mode | 16 384 |
+| Ports guarded | 160 |
 | Port rescan | Every 2 s |
 | Drop count read | Every 30 s while enforcing |
 | mDNS devices, offers, queries | 96, 256, 256 (32 offers and 32 queries per device) |
@@ -148,6 +149,7 @@ The least recently heard entry is evicted for a new one. The whole table at ever
 ## Failure behaviour
 
 - `clear` runs before serving and after stopping, and fails loudly when `tc` cannot remove the qdiscs and actions, so a guard that is not running drops nothing.
+- When `tc` refuses a change, everything the guards had it hold is taken out again: nothing drops, the violations say so, and the whole is tried again every 2 s.
 - Restarted guards forget their seed and mode; the agent hands both back, seed first, so no enforcing mode meets an empty table.
 - Frames of interest that come faster than the guards read them are lost to them (`tc` still drops what it should); the journal says how many, at most every 30 s.
 - A malformed or truncated mDNS message yields what was read whole before the fault, marked incomplete.

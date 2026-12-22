@@ -40,13 +40,14 @@ pub const WHOLE: u32 = 1600;
 use Ins::{Jump, Label, Op};
 
 /// The ports a program names at most, so its first jumps stay within the
-/// 255 instructions a classic BPF jump can skip; an AP has a few dozen.
+/// 255 instructions a classic BPF jump can skip; an AP has a few dozen. No
+/// port past them is guarded.
 pub const MAX_PORTS: usize = 160;
 
-/// The program for `ports` (the first [`MAX_PORTS`] of them).
+/// The program for `ports`, at most [`MAX_PORTS`].
 pub fn program(ports: &[Port]) -> Vec<libc::sock_filter> {
     let mut p: Vec<Ins<&str>> = vec![Op(LD | ABS, IFINDEX)];
-    for port in ports.iter().take(MAX_PORTS) {
+    for port in ports {
         let to = if port.wifi { "wifi" } else { "uplink" };
         p.push(Jump(JMP | JEQ, port.ifindex as u32, to));
     }
@@ -289,18 +290,18 @@ mod tests {
     }
 
     #[test]
-    fn many_ports_still_fit_the_jumps() {
-        let many: Vec<Port> = (0..MAX_PORTS as i32 + 40)
+    fn as_many_ports_as_are_guarded_fit_the_jumps() {
+        let many: Vec<Port> = (1..=MAX_PORTS as i32)
             .map(|i| Port {
                 ifindex: i,
                 name: format!("p{i}"),
                 vlan: 42,
-                wifi: i % 2 == 0,
+                wifi: true,
             })
             .collect();
-        let prog = program(&many);
         let arp = arp_frame(CLIENT, CLIENT, [0; 4], 1);
-        assert_eq!(run(&prog, &arp, 0), SHORT);
-        assert_eq!(run(&prog, &arp, MAX_PORTS as u32 + 2), 0, "past the cap");
+        let prog = program(&many);
+        assert_eq!(run(&prog, &arp, 1), SHORT);
+        assert_eq!(run(&prog, &arp, MAX_PORTS as u32), SHORT);
     }
 }

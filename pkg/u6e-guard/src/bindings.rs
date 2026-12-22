@@ -5,7 +5,9 @@
 //! of the DHCP servers' leases (until their expiry, on the wall clock the
 //! controller stated them in; each seed replaces the one before), or
 //! statically. A client's release or decline unbinds what was learnt or
-//! seeded. The table counts its changes, so a reader can tell when to look
+//! seeded. A binding is in force from the change that makes it until
+//! [`Bindings::expire`] finds its time up, for the rules and the filters
+//! alike. The table counts its changes, so a reader can tell when to look
 //! again.
 
 use std::collections::BTreeMap;
@@ -53,7 +55,7 @@ impl Held {
             || self.seeded.is_some_and(|u| u > now.wall_ms)
     }
 
-    /// Until when it holds, on the wall clock; `None` for good.
+    /// Until when it binds, on the wall clock; `None` for good.
     fn until(&self, now: Clock) -> Option<u64> {
         if self.fixed {
             return None;
@@ -113,8 +115,11 @@ impl Bindings {
         self.change(now, |held| {
             held.values_mut().for_each(|h| h.seeded = None);
             for b in leases {
-                let h = held.entry((b.mac, b.ip)).or_default();
-                h.seeded = h.seeded.max(Some(b.expires_ms.unwrap_or(u64::MAX)));
+                let until = b.expires_ms.unwrap_or(u64::MAX);
+                if until > now.wall_ms {
+                    let h = held.entry((b.mac, b.ip)).or_default();
+                    h.seeded = h.seeded.max(Some(until));
+                }
             }
         });
     }
@@ -138,38 +143,36 @@ impl Bindings {
         }
     }
 
-    pub fn bound(&self, mac: [u8; 6], ip: Ipv4Addr, now: Clock) -> bool {
-        self.held.get(&(mac, ip)).is_some_and(|h| h.holds(now))
+    pub fn bound(&self, mac: [u8; 6], ip: Ipv4Addr) -> bool {
+        self.held.contains_key(&(mac, ip))
     }
 
     /// Whether `mac` holds any address.
-    pub fn holds_any(&self, mac: [u8; 6], now: Clock) -> bool {
-        let mine = self
-            .held
-            .range((mac, Ipv4Addr::UNSPECIFIED)..=(mac, Ipv4Addr::BROADCAST));
-        mine.into_iter().any(|(_, h)| h.holds(now))
+    pub fn holds_any(&self, mac: [u8; 6]) -> bool {
+        let mine = (mac, Ipv4Addr::UNSPECIFIED)..=(mac, Ipv4Addr::BROADCAST);
+        self.held.range(mine).next().is_some()
     }
 
     /// Another MAC `ip` is bound to, when it is not bound to `not` too: an
     /// address two MACs hold is either's.
-    pub fn owner(&self, ip: Ipv4Addr, not: [u8; 6], now: Clock) -> Option<[u8; 6]> {
-        if self.bound(not, ip, now) {
+    pub fn owner(&self, ip: Ipv4Addr, not: [u8; 6]) -> Option<[u8; 6]> {
+        if self.bound(not, ip) {
             return None;
         }
-        let mut held = self.held.iter();
-        held.find(|((_, i), h)| *i == ip && h.holds(now))
-            .map(|((m, _), _)| *m)
+        let mut held = self.held.keys();
+        held.find(|(_, i)| *i == ip).map(|(m, _)| *m)
     }
 
     /// The bindings in force, by MAC and address.
     pub fn list(&self, now: Clock) -> Vec<Binding> {
-        let held = self.held.iter().filter(|(_, h)| h.holds(now));
-        held.map(|((mac, ip), h)| Binding {
-            mac: *mac,
-            ip: *ip,
-            expires_ms: h.until(now),
-        })
-        .collect()
+        self.held
+            .iter()
+            .map(|((mac, ip), h)| Binding {
+                mac: *mac,
+                ip: *ip,
+                expires_ms: h.until(now),
+            })
+            .collect()
     }
 }
 
@@ -202,10 +205,9 @@ mod tests {
         let mut t = Bindings::default();
         t.learn(A, ip(10), 1000, at(1000, 1000));
         assert_eq!(t.generation, 1);
-        assert!(t.bound(A, ip(10), at(1999, 1999)) && !t.bound(A, ip(10), at(2000, 2000)));
-        assert!(!t.bound(B, ip(10), at(1000, 1000)));
-        assert_eq!(t.owner(ip(10), B, at(1000, 1000)), Some(A));
-        assert_eq!(t.owner(ip(10), A, at(1000, 1000)), None);
+        assert!(!t.bound(B, ip(10)));
+        assert_eq!(t.owner(ip(10), B), Some(A));
+        assert_eq!(t.owner(ip(10), A), None);
         // A renewal moves the end; an older acknowledgement does not.
         t.learn(A, ip(10), 1500, at(1500, 1500));
         t.learn(A, ip(10), 1000, at(1500, 1500));
@@ -213,6 +215,11 @@ mod tests {
         assert_eq!(t.generation, 2);
         t.release(A, ip(10), at(1600, 1600));
         assert_eq!((t.list(at(1600, 1600)), t.generation), (vec![], 3));
+        t.learn(A, ip(10), 1000, at(2000, 2000));
+        t.expire(at(2999, 2999));
+        assert!(t.bound(A, ip(10)));
+        t.expire(at(3000, 3000));
+        assert_eq!((t.bound(A, ip(10)), t.generation), (false, 5));
     }
 
     #[test]
@@ -221,14 +228,14 @@ mod tests {
         // Booted at the image's build date, a day before the true time.
         t.learn(A, ip(10), 3_600_000, at(5_000, 5_000));
         let synced = at(86_400_000 + 6_000, 6_000);
-        assert!(t.bound(A, ip(10), synced));
         assert_eq!(
             t.list(synced),
             [binding(A, 10, Some(86_400_000 + 3_605_000))]
         );
         t.expire(synced);
         assert_eq!(t.list(synced).len(), 1);
-        assert!(!t.bound(A, ip(10), at(90_000_000, 3_605_000)));
+        t.expire(at(90_000_000, 3_605_000));
+        assert!(!t.bound(A, ip(10)));
     }
 
     #[test]
@@ -244,18 +251,17 @@ mod tests {
             t.list(now),
             [binding(A, 10, Some(9000)), binding(B, 11, Some(9000))]
         );
-        assert!(t.holds_any(B, now) && !t.holds_any([2, 0, 0, 0, 0, 3], now));
+        assert!(t.holds_any(B) && !t.holds_any([2, 0, 0, 0, 0, 3]));
         // The next seed no longer has B's lease: it goes; A keeps what was
         // seen here.
         t.seed(&[], now);
         assert_eq!(t.list(now), [binding(A, 10, Some(5000))]);
         t.statics(&[binding(B, 20, None)], now);
-        assert!(t.bound(B, ip(20), at(u64::MAX - 1, u64::MAX - 1)));
-        t.expire(at(6000, 6000));
+        t.expire(at(u64::MAX - 1, u64::MAX - 1));
         assert_eq!(t.list(at(6000, 6000)), [binding(B, 20, None)]);
         // Released, a static address stays bound.
         t.release(B, ip(20), at(6000, 6000));
-        assert!(t.bound(B, ip(20), at(6000, 6000)));
+        assert!(t.bound(B, ip(20)));
         t.statics(&[], at(6000, 6000));
         assert_eq!(t.list(at(6000, 6000)), []);
     }
@@ -268,9 +274,9 @@ mod tests {
             &[binding(A, 10, Some(9000)), binding(B, 10, Some(9000))],
             now,
         );
-        assert_eq!(t.owner(ip(10), A, now), None);
-        assert_eq!(t.owner(ip(10), B, now), None);
-        assert!(t.owner(ip(10), [2, 0, 0, 0, 0, 3], now).is_some());
+        assert_eq!(t.owner(ip(10), A), None);
+        assert_eq!(t.owner(ip(10), B), None);
+        assert!(t.owner(ip(10), [2, 0, 0, 0, 0, 3]).is_some());
     }
 
     #[test]
@@ -281,6 +287,11 @@ mod tests {
         t.seed(&[binding(A, 10, Some(9000))], now);
         t.release(B, ip(1), now);
         t.expire(now);
+        // A lease that is over binds nothing.
+        t.seed(
+            &[binding(A, 10, Some(9000)), binding(B, 11, Some(1000))],
+            now,
+        );
         assert_eq!(t.generation, 1);
     }
 }

@@ -5,8 +5,10 @@
 //! connection (`u6e_proto::guard`), a member of its group only, each with a
 //! second to say what it wants. Enforcement follows every change that bears
 //! on it (bindings, the VLANs enforced on, the ports, the rogue advertisers)
-//! at once, its drop counts are read every [`COUNTS_EVERY`] while it lasts,
-//! and on the way out nothing is left dropping.
+//! before the next frame is read, its drop counts are read every
+//! [`COUNTS_EVERY`] while it lasts, and on the way out nothing is left
+//! dropping. What `tc` or the socket refused is tried again when the ports
+//! are next looked at; until then nothing drops, and the violations say so.
 
 use std::collections::HashMap;
 use std::io;
@@ -18,11 +20,12 @@ use std::time::{Duration, Instant};
 use u6e_proto::frame::{read_frame, write_frame};
 use u6e_proto::guard::{Reply, Request};
 use u6e_proto::local::{self, poll, pollfd};
+use u6e_proto::log::Failures;
 use u6e_proto::msg::{Binding, Guard, GuardConfig};
 use u6e_proto::packet::PacketSocket;
 
 use crate::bindings::Clock;
-use crate::capture::{self, WHOLE};
+use crate::capture::{self, MAX_PORTS, WHOLE};
 use crate::enforce::{self, Enforcer};
 use crate::frame;
 use crate::mdns;
@@ -66,15 +69,18 @@ struct Server<'a> {
     services: Table,
     ports: Vec<Port>,
     by_index: HashMap<i32, Port>,
+    /// The VLANs the controller says to enforce on.
+    enforce: Vec<u16>,
     enforcer: Enforcer,
-    enforced: Option<Shape>,
+    /// What `tc` was last asked for, and whether it refused.
+    asked: Option<Shape>,
+    refused: bool,
     started_ms: u64,
     /// Each guard's drops, as last read.
     dropped: Vec<(Guard, u64)>,
     /// The frames the socket had no room for, as last said.
     lost: u64,
-    /// The last failure of each kind, logged once until it changes.
-    failed: HashMap<&'static str, String>,
+    failed: HashMap<&'static str, Failures>,
 }
 
 /// Serves `listener` until `stop` is readable.
@@ -85,20 +91,7 @@ pub fn run(
     stop: RawFd,
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
-    let mut s = Server {
-        cfg,
-        socket,
-        guards: Guards::default(),
-        services: Table::default(),
-        ports: Vec::new(),
-        by_index: HashMap::new(),
-        enforcer: Enforcer::new(cfg.tc.clone()),
-        enforced: None,
-        started_ms: Clock::now().wall_ms,
-        dropped: Vec::new(),
-        lost: 0,
-        failed: HashMap::new(),
-    };
+    let mut s = Server::new(cfg, socket);
     let mut next_scan = Instant::now();
     let mut next_counts = Instant::now();
     let mut buf = vec![0u8; WHOLE as usize];
@@ -111,6 +104,7 @@ pub fn run(
             s.read_counts();
             next_counts = Instant::now() + COUNTS_EVERY;
         }
+        s.enforce();
         let wait = next_scan.saturating_duration_since(Instant::now());
         let mut fds =
             [s.socket.fd(), listener.as_raw_fd(), stop].map(|fd| pollfd(fd, libc::POLLIN));
@@ -128,44 +122,66 @@ pub fn run(
                 s.serve(sock);
             }
         }
-        s.enforce();
     }
 }
 
-impl Server<'_> {
-    fn log_once(&mut self, what: &'static str, e: Option<String>) {
-        match e {
-            Some(e) if self.failed.get(what) != Some(&e) => {
-                eprintln!("u6e-guard: {what}: {e}");
-                self.failed.insert(what, e);
-            }
-            Some(_) => {}
-            None => {
-                self.failed.remove(what);
-            }
+impl<'a> Server<'a> {
+    fn new(cfg: &'a Config, socket: PacketSocket) -> Self {
+        Server {
+            cfg,
+            socket,
+            guards: Guards::default(),
+            services: Table::default(),
+            ports: Vec::new(),
+            by_index: HashMap::new(),
+            enforce: Vec::new(),
+            enforcer: Enforcer::new(cfg.tc.clone()),
+            asked: None,
+            refused: false,
+            started_ms: Clock::now().wall_ms,
+            dropped: Vec::new(),
+            lost: 0,
+            failed: HashMap::new(),
         }
     }
 
-    /// Looks at the ports again, the capture following them, and forgets
-    /// what expired, of the guards and of the services.
+    /// Logs how `what` went, a failure that goes on once.
+    fn note<T>(&mut self, what: &'static str, done: &io::Result<T>) {
+        self.failed
+            .entry(what)
+            .or_insert_with(|| Failures::new(format!("u6e-guard: {what}")))
+            .note(done.as_ref().err().map(ToString::to_string));
+    }
+
+    /// Looks at the ports again, the socket's program following them, and
+    /// forgets what expired, of the guards and of the services.
     fn maintain(&mut self) {
-        match ports::scan(&self.cfg.net) {
-            Ok(ports) if ports != self.ports => {
-                let watched = self
-                    .socket
-                    .filter(&capture::program(&ports))
-                    .err()
-                    .map(|e| e.to_string());
-                self.log_once("capture", watched);
-                self.by_index = ports.iter().map(|p| (p.ifindex, p.clone())).collect();
-                self.ports = ports;
-            }
-            Ok(_) => {}
-            Err(e) => self.log_once("ports", Some(e.to_string())),
-        }
+        let scanned = ports::scan(&self.cfg.net).and_then(|ports| self.watch(ports));
+        self.note("ports", &scanned);
         let now = Clock::now();
         self.guards.expire(now);
         self.services.expire(now.boot_ms);
+        if self.refused {
+            self.asked = None;
+        }
+    }
+
+    /// Guards `ports` from now on, those past [`MAX_PORTS`] left alone. Only
+    /// the ports whose frames are read are ever enforced on, so no frame is
+    /// dropped that is not reported.
+    fn watch(&mut self, mut ports: Vec<Port>) -> io::Result<()> {
+        let found = ports.len();
+        ports.truncate(MAX_PORTS);
+        if ports != self.ports {
+            self.socket.filter(&capture::program(&ports))?;
+            self.by_index = ports.iter().map(|p| (p.ifindex, p.clone())).collect();
+            self.ports = ports;
+        }
+        if found > MAX_PORTS {
+            let why = format!("{found}, of which only the first {MAX_PORTS} are guarded");
+            return Err(io::Error::other(why));
+        }
+        Ok(())
     }
 
     fn read_counts(&mut self) {
@@ -175,65 +191,64 @@ impl Server<'_> {
             eprintln!("u6e-guard: {n} frames came faster than they are read: not looked at");
             self.lost = lost;
         }
-        match self.enforcer.dropped() {
-            Ok(d) if !d.is_empty() => self.dropped = d,
-            Ok(_) => {}
-            Err(e) => self.log_once("drop counts", Some(e.to_string())),
+        let dropped = self.enforcer.dropped();
+        self.note("drop counts", &dropped);
+        if let Ok(d) = dropped
+            && !d.is_empty()
+        {
+            self.dropped = d;
         }
     }
 
     fn read_frames(&mut self, buf: &mut [u8]) {
+        let read = self.read_burst(buf);
+        self.note("frames", &read);
+    }
+
+    fn read_burst(&mut self, buf: &mut [u8]) -> io::Result<()> {
         for _ in 0..BURST {
-            match self.socket.recv(buf) {
-                Ok(Some(r)) => {
-                    let Some(port) = self.by_index.get(&r.ifindex) else {
-                        continue;
-                    };
-                    let f = match (r.tag, mac_at(buf)) {
-                        (Some(vid), Some(src)) => Some(frame::Frame {
-                            src,
-                            what: frame::What::Tagged { vid },
-                        }),
-                        _ => frame::parse(&buf[..r.len]),
-                    };
-                    let now = Clock::now();
-                    if let Some(f) = f {
-                        self.guards.take(port, &f, now);
-                    }
-                    let frame = &buf[..r.len];
-                    if r.tag.is_none()
-                        && let (Some(m), Some(src)) = (mdns::payload(frame), mac_at(frame))
-                    {
-                        self.services
-                            .take(port, src, m.payload, m.direct, now.boot_ms);
-                    }
-                }
-                Ok(None) => return,
-                Err(e) => {
-                    self.log_once("capture", Some(e.to_string()));
-                    return;
-                }
+            let Some(r) = self.socket.recv(buf)? else {
+                break;
+            };
+            let Some(port) = self.by_index.get(&r.ifindex) else {
+                continue;
+            };
+            let bytes = &buf[..r.len];
+            let now = Clock::now();
+            if let Some(f) = frame::read(bytes, r.tag) {
+                self.guards.take(port, &f, now);
+            }
+            if r.tag.is_none()
+                && let (Some(m), Some(src)) = (mdns::payload(bytes), frame::mac_at(bytes, 6))
+            {
+                self.services
+                    .take(port, src, m.payload, m.direct, now.boot_ms);
             }
         }
+        Ok(())
+    }
+
+    fn serve(&mut self, sock: UnixStream) {
+        let served = self.serve_one(sock);
+        self.note("a request", &served);
     }
 
     /// Answers one connection's request, if it comes from the agent's group.
-    fn serve(&mut self, mut sock: UnixStream) {
+    fn serve_one(&mut self, mut sock: UnixStream) -> io::Result<()> {
         if !local::member(&sock, self.cfg.gid) {
-            return;
+            return Err(io::Error::other("a peer outside the agent's group"));
         }
-        let setup = sock
-            .set_nonblocking(false)
-            .and_then(|()| sock.set_read_timeout(Some(CLIENT_WAIT)))
-            .and_then(|()| sock.set_write_timeout(Some(CLIENT_WAIT)));
-        if setup.is_err() {
-            return;
+        sock.set_nonblocking(false)?;
+        sock.set_read_timeout(Some(CLIENT_WAIT))?;
+        sock.set_write_timeout(Some(CLIENT_WAIT))?;
+        match read_frame(&mut sock) {
+            Ok(req) => write_frame(&mut sock, &self.answer(req)),
+            Err(e) => {
+                // Of another image's agent, say: it is told what is wrong.
+                let _ = write_frame(&mut sock, &Reply::Refused(format!("not a request: {e}")));
+                Err(e)
+            }
         }
-        let Ok(req) = read_frame::<_, Request>(&mut sock) else {
-            return;
-        };
-        let reply = self.answer(req);
-        let _ = write_frame(&mut sock, &reply);
     }
 
     fn answer(&mut self, req: Request) -> Reply {
@@ -268,13 +283,13 @@ impl Server<'_> {
             Request::Mode(c) => match mode(&c) {
                 Err(why) => Reply::Refused(why),
                 Ok(()) => {
-                    if c.enforce != self.guards.enforce {
+                    if c.enforce != self.enforce {
                         match c.enforce.as_slice() {
                             [] => eprintln!("u6e-guard: reporting only"),
                             v => eprintln!("u6e-guard: enforcing on VLANs {v:?}"),
                         }
                     }
-                    self.guards.enforce = c.enforce;
+                    self.enforce = c.enforce;
                     self.guards.dhcp_servers = c.dhcp_servers;
                     self.guards.dhcp_relays = c.dhcp_relays;
                     self.guards.bindings.statics(&c.statics, now);
@@ -288,27 +303,25 @@ impl Server<'_> {
     fn enforce(&mut self) {
         let shape = Shape {
             generation: self.guards.bindings.generation,
-            enforce: self.guards.enforce.clone(),
+            enforce: self.enforce.clone(),
             ports: self.ports.clone(),
             ra: self.guards.ra_offenders.keys().copied().collect(),
         };
-        if self.enforced.as_ref() == Some(&shape) {
+        if self.asked.as_ref() == Some(&shape) {
             return;
         }
         let bindings = self.guards.bindings.list(Clock::now());
         let synced = self
             .enforcer
             .sync(&shape.ports, &shape.enforce, &bindings, &shape.ra);
-        let failed = synced.as_ref().err().map(|e| e.to_string());
-        self.log_once("enforcement", failed);
-        // A failure is tried again with the next change.
-        self.enforced = synced.is_ok().then_some(shape);
+        self.note("enforcement", &synced);
+        self.refused = synced.is_err();
+        self.guards.enforce = match synced {
+            Ok(()) => shape.enforce.clone(),
+            Err(_) => Vec::new(),
+        };
+        self.asked = Some(shape);
     }
-}
-
-/// The source MAC of the frame in `buf`.
-fn mac_at(buf: &[u8]) -> Option<[u8; 6]> {
-    buf.get(6..12)?.try_into().ok()
 }
 
 fn check(bindings: &[Binding]) -> Result<(), String> {
@@ -331,22 +344,18 @@ mod tests {
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixDatagram;
     use std::thread;
-    use u6e_proto::msg::{EventKind, Guard};
+    use u6e_proto::msg::EventKind;
+
+    use crate::ports::tests::netdev;
     use u6e_proto::testing::TestDir;
 
     /// A guard serving `dir/sock` with no ports, until `stop` is written to.
     fn start(dir: &TestDir, gid: u32) -> (UnixDatagram, thread::JoinHandle<io::Result<()>>) {
         let sock = dir.path().join("sock");
         let listener = UnixListener::bind(&sock).unwrap();
-        let net = dir.path().join("net");
-        std::fs::create_dir_all(&net).unwrap();
+        std::fs::create_dir(dir.path().join("net")).unwrap();
         let (stop_tx, stop_rx) = UnixDatagram::pair().unwrap();
-        let cfg = Config {
-            gid,
-            net,
-            tc: crate::enforce::tests::fake_tc(dir.path(), ""),
-            rescan: Duration::from_millis(50),
-        };
+        let cfg = Config { gid, ..config(dir) };
         let run = thread::spawn(move || run(&cfg, listener, silent(), stop_rx.as_raw_fd()));
         (stop_tx, run)
     }
@@ -457,20 +466,92 @@ mod tests {
     }
 
     #[test]
-    fn a_violation_reads_as_an_event() {
-        let mut g = Guards::default();
-        let port = Port {
-            ifindex: 1,
-            name: "wlan5".into(),
-            vlan: 42,
-            wifi: true,
-        };
+    fn what_is_no_request_is_refused() {
+        let dir = TestDir::new();
+        let (stop, run) = start(&dir, own_gid());
+        let mut s = UnixStream::connect(dir.path().join("sock")).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write_frame(&mut s, &0xffu8).unwrap();
+        let reply: Reply = read_frame(&mut s).unwrap();
+        assert!(matches!(&reply, Reply::Refused(why) if why.starts_with("not a request: ")));
+        stop.send(b"x").unwrap();
+        run.join().unwrap().unwrap();
+    }
+
+    fn config(dir: &TestDir) -> Config {
+        Config {
+            gid: own_gid(),
+            net: dir.path().join("net"),
+            tc: crate::enforce::tests::fake_tc(dir.path(), ""),
+            rescan: Duration::from_millis(50),
+        }
+    }
+
+    /// A tagged frame on the interface `ifindex`; whether it was reported as
+    /// dropped.
+    fn reported(s: &mut Server, ifindex: i32, last: u8) -> bool {
         let f = frame::Frame {
-            src: [2, 0, 0, 0, 0, 1],
+            src: [2, 0, 0, 0, 0, last],
             what: frame::What::Tagged { vid: 0 },
         };
-        g.take(&port, &f, crate::rules::tests::now(5));
-        let events = g.after(0);
-        assert!(matches!(&events[0].1.kind, EventKind::GuardViolation(v) if v.guard == Guard::Tag));
+        let port = s.by_index[&ifindex].clone();
+        s.guards.take(&port, &f, Clock::now());
+        let (_, event) = s.guards.after(0).pop().unwrap();
+        match event.kind {
+            EventKind::GuardViolation(v) => v.dropped,
+            k => panic!("{k:?}"),
+        }
+    }
+
+    /// The stand-in for tc refuses what names `fail0`.
+    #[test]
+    fn a_frame_is_reported_as_dropped_only_while_tc_drops_it() {
+        let dir = TestDir::new();
+        let cfg = config(&dir);
+        netdev(&cfg.net, "fail0", 10, Some("br42"), true);
+        let mut s = Server::new(&cfg, silent());
+        let runs = || std::fs::read_to_string(dir.path().join("log")).unwrap_or_default();
+        s.enforce = vec![42];
+        s.maintain();
+        s.enforce();
+        assert!(!reported(&mut s, 10, 1), "tc refused");
+        // It is asked again at the next look at the ports, not at every wake.
+        let once = runs();
+        s.enforce();
+        assert_eq!(runs(), once);
+        s.maintain();
+        s.enforce();
+        assert_eq!(runs(), once.repeat(2));
+        // The port in the way gone, the other is enforced on.
+        std::fs::remove_dir_all(cfg.net.join("fail0")).unwrap();
+        netdev(&cfg.net, "wlan5", 11, Some("br42"), true);
+        s.maintain();
+        s.enforce();
+        assert!(reported(&mut s, 11, 2));
+    }
+
+    #[test]
+    fn only_ports_whose_frames_are_read_are_enforced_on() {
+        let dir = TestDir::new();
+        let cfg = config(&dir);
+        for i in 1..=MAX_PORTS as i32 + 3 {
+            netdev(&cfg.net, &format!("w{i:03}"), i, Some("br42"), true);
+        }
+        // A socket that takes no program: no port is read, none enforced on.
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let mut s = Server::new(&cfg, PacketSocket::over(file.into()));
+        s.maintain();
+        assert!(s.ports.is_empty() && s.by_index.is_empty());
+        // One that does: as many as a program names, the rest said.
+        s.socket = silent();
+        s.enforce = vec![42];
+        s.maintain();
+        s.enforce();
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert_eq!(log.matches("qdisc add dev w").count(), MAX_PORTS);
+        assert_eq!(
+            s.failed["ports"].last(),
+            Some("163, of which only the first 160 are guarded")
+        );
     }
 }

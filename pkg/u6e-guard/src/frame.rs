@@ -103,7 +103,7 @@ fn u16_at(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?))
 }
 
-fn mac_at(b: &[u8], at: usize) -> Option<[u8; 6]> {
+pub fn mac_at(b: &[u8], at: usize) -> Option<[u8; 6]> {
     b.get(at..at + 6)?.try_into().ok()
 }
 
@@ -121,7 +121,19 @@ fn is_ext(nh: u8) -> bool {
     matches!(nh, HOP_BY_HOP | ROUTING | FRAGMENT | DESTINATION)
 }
 
-/// The frame in `b`, an Ethernet frame as the packet socket gives it.
+/// The frame in `b` as the packet socket gives it, `tag` the VLAN of the tag
+/// the kernel took off it.
+pub fn read(b: &[u8], tag: Option<u16>) -> Option<Frame> {
+    match tag {
+        Some(vid) => Some(Frame {
+            src: mac_at(b, 6)?,
+            what: What::Tagged { vid },
+        }),
+        None => parse(b),
+    }
+}
+
+/// The frame in `b`, an Ethernet frame.
 pub fn parse(b: &[u8]) -> Option<Frame> {
     let src = mac_at(b, 6)?;
     let body = b.get(14..)?;
