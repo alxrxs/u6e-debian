@@ -1236,7 +1236,7 @@ fn steer_json(s: &Steer) -> Map<String, Value> {
 
 /// Whether a client that began a session at `began` followed a steering
 /// request of `asked`: within [`MOVE_MS`] after it, [`SLACK_MS`] either way.
-fn followed(asked: u64, began: u64) -> bool {
+pub fn followed(asked: u64, began: u64) -> bool {
     (asked.saturating_sub(SLACK_MS)..=asked + MOVE_MS + SLACK_MS).contains(&began)
 }
 

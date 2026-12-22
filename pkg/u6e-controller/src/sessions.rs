@@ -43,6 +43,7 @@ use u6e_proto::msg::{AuthKind, Band, Event, EventKind, Flows, Snapshot, StationA
 
 use crate::leases::Leases;
 use crate::radius::Line;
+use crate::roaming;
 use crate::room::make_room;
 use crate::sleep_proxy::Turn;
 use crate::state::{Action, Naming, Shared};
@@ -183,8 +184,10 @@ struct Recent {
     eap_start: Option<(String, u64)>,
     /// EAP's last failure or timeout, and when.
     failure: Option<(End, u64)>,
-    /// The last operator's action that worked on it, by whom, and when.
-    action: Option<(&'static str, Option<String>, u64)>,
+    /// An operator's last kick or block that worked, and when.
+    cut: Option<(End, u64)>,
+    /// An operator's last steer that worked, whose, and when.
+    steer: Option<(Option<String>, u64)>,
 }
 
 impl Recent {
@@ -192,7 +195,8 @@ impl Recent {
         let times = [
             self.eap_start.as_ref().map(|e| e.1),
             self.failure.as_ref().map(|f| f.1),
-            self.action.as_ref().map(|a| a.2),
+            self.cut.as_ref().map(|c| c.1),
+            self.steer.as_ref().map(|s| s.1),
         ];
         times.into_iter().flatten().max().unwrap_or(0)
     }
@@ -284,14 +288,10 @@ impl Sessions {
     /// before its cause came, so the window runs to when that was seen.
     fn cause(&self, mac: &[u8; 6], seen: u64, session: &Session) -> End {
         let fresh = |t: u64| t >= session.start_ms && t <= seen && seen - t <= CAUSE_WINDOW_MS;
-        let r = self.recent.get(mac);
-        match r.and_then(|r| r.action.clone()).filter(|a| fresh(a.2)) {
-            Some(("kick", by, _)) => return End::Kicked { by },
-            Some(("block", by, _)) => return End::Blocked { by },
-            _ => {}
-        }
-        if let Some((end, _)) = r.and_then(|r| r.failure.clone()).filter(|f| fresh(f.1)) {
-            return end;
+        let recent = self.recent.get(mac).into_iter();
+        let mut causes = recent.flat_map(|r| [&r.cut, &r.failure]).flatten();
+        if let Some((end, _)) = causes.find(|(_, at)| fresh(*at)) {
+            return end.clone();
         }
         if session.inactive_ms >= INACTIVE_MS {
             return End::Inactive;
@@ -405,10 +405,10 @@ impl Sessions {
     /// association. A roam ends the session it leaves without an `Ended`
     /// entry: the new `Joined` says where it came from.
     fn join(&mut self, mac: [u8; 6], place: Place, began: u64, at: u64) {
-        let steered = self.recent.get(&mac).and_then(|r| r.action.clone());
-        let steered_by = steered
-            .filter(|a| a.0 == "steer" && a.2 <= at && at - a.2 <= CAUSE_WINDOW_MS)
-            .and_then(|a| a.1);
+        let steer = self.recent.get(&mac).and_then(|r| r.steer.clone());
+        let steered_by = steer
+            .filter(|(_, asked)| roaming::followed(*asked, began))
+            .and_then(|(by, _)| by);
         let mut from = None;
         let mut prior = None;
         let mut left = None;
@@ -703,8 +703,12 @@ impl Sessions {
     pub fn action(&mut self, a: &Action) {
         let Some(mac) = a.mac else { return };
         let at = unix_ms(a.at);
-        if a.ok {
-            self.recent(mac).action = Some((a.action, a.user.clone(), at));
+        let by = a.user.clone();
+        match a.action {
+            "kick" if a.ok => self.recent(mac).cut = Some((End::Kicked { by }, at)),
+            "block" if a.ok => self.recent(mac).cut = Some((End::Blocked { by }, at)),
+            "steer" if a.ok => self.recent(mac).steer = Some((by, at)),
+            _ => {}
         }
         let what = What::Action {
             action: a.action.to_owned(),
@@ -1209,8 +1213,13 @@ mod tests {
                 by: Some("admin".into())
             })
         );
+        // What the operator does to it besides changes nothing of that.
+        let blocked_and_limited = |s: &mut Sessions, at| {
+            act(s, "block", at);
+            act(s, "limit", at + 500);
+        };
         assert_eq!(
-            cycle(&mut s, &|s, at| act(s, "block", at)),
+            cycle(&mut s, &blocked_and_limited),
             Some(End::Blocked {
                 by: Some("admin".into())
             })
@@ -1240,13 +1249,18 @@ mod tests {
         disassoc(&mut s, "ap1", 0, t + CAUSE_WINDOW_MS + 11_000);
         assert_eq!(ends(&s)[0], Some(End::Left));
         let t = t + 200_000;
+        let steered = |s: &Sessions| match &s.timeline.of(&MAC).last().unwrap().what {
+            What::Joined { from: Some(r), .. } => r.steered_by.clone(),
+            other => panic!("{other:?}"),
+        };
         assoc(&mut s, "ap1", 0, t);
         act(&mut s, "steer", t + 1000);
         assoc(&mut s, "ap2", 1, t + 3000);
-        let What::Joined { from, .. } = &s.timeline.of(&MAC).last().unwrap().what else {
-            panic!()
-        };
-        assert_eq!(from.as_ref().unwrap().steered_by.as_deref(), Some("admin"));
+        assert_eq!(steered(&s).as_deref(), Some("admin"));
+        // As the roaming has it: one that moves long after did not follow it.
+        act(&mut s, "steer", t + 100_000);
+        assoc(&mut s, "ap1", 0, t + 115_000);
+        assert_eq!(steered(&s), None);
     }
 
     /// EAP's steps go into the timeline, its success timed from its start.
