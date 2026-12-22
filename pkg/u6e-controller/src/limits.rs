@@ -205,13 +205,14 @@ pub async fn set_client(
         mac: Some(m),
         about: said(r),
     };
-    ctx.everywhere(&web.access, sync, |p| {
+    let state = web.state.clone();
+    ctx.everywhere(&web.access, sync, move |p| {
         let before = p.limits.clone();
         match r {
             Some(r) => p.limits.clients.insert(m, r),
             None => p.limits.clients.remove(&m),
         };
-        changed(&before, p, &web.state)
+        changed(&before, p, &state)
     })
     .await
 }
@@ -242,13 +243,14 @@ pub async fn set_ssid(Ext(web): Ext<Web>, req: HeaderMap, body: Bytes) -> Respon
         mac: None,
         about: format!("{ssid:?}: {}", said(r)),
     };
-    ctx.everywhere(&web.access, sync, |p| {
+    let state = web.state.clone();
+    ctx.everywhere(&web.access, sync, move |p| {
         let before = p.limits.clone();
         match r {
-            Some(r) => p.limits.ssids.insert(ssid.clone(), r),
+            Some(r) => p.limits.ssids.insert(ssid, r),
             None => p.limits.ssids.remove(&ssid),
         };
-        changed(&before, p, &web.state)
+        changed(&before, p, &state)
     })
     .await
 }

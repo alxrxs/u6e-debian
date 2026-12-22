@@ -27,11 +27,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::Mutex;
+use u6e_proto::log::Failures;
 use u6e_proto::msg::{Rate, check_limits};
 use u6e_proto::{file, mac};
 
 use crate::limits::RateLimits;
+use crate::state::{Shared, State};
 
 /// The clients blocked, by MAC.
 pub type Blocked = BTreeSet<[u8; 6]>;
@@ -217,28 +219,83 @@ struct ConfigFile {
     signed_ms: Option<u64>,
 }
 
-/// The file, saved one save at a time.
+/// The file, saved one save at a time. The mark that the policy changed is
+/// taken off and put back only while the file is held, so whoever holds it
+/// and finds no mark knows the file has everything.
 #[derive(Clone)]
-pub struct Store(Arc<Mutex<PathBuf>>);
+pub struct Store(Arc<Mutex<Held>>);
+
+struct Held {
+    path: PathBuf,
+    failures: Failures,
+}
 
 impl Store {
     pub fn new(path: PathBuf) -> Self {
-        Store(Arc::new(Mutex::new(path)))
+        let what = format!(
+            "u6e-controller: {}: the policy was not saved",
+            path.display()
+        );
+        let failures = Failures::new(what);
+        Store(Arc::new(Mutex::new(Held { path, failures })))
     }
 
-    /// The path, held until the guard is dropped: no other save starts
-    /// meanwhile.
-    pub async fn lock(&self) -> MutexGuard<'_, PathBuf> {
-        self.0.lock().await
+    /// Does `work` with the file held, off the runtime's threads; it goes on
+    /// to its end though the caller goes away.
+    async fn held<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Held) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let mut held = Arc::clone(&self.0).lock_owned().await;
+        tokio::task::spawn_blocking(move || work(&mut held))
+            .await
+            .map_err(io::Error::other)?
     }
-}
 
-/// Replaces the decisions at `path` with `policy`, off the runtime's threads.
-pub async fn write(path: &Path, policy: Policy) -> io::Result<()> {
-    let path = path.to_owned();
-    tokio::task::spawn_blocking(move || save(&path, &policy))
+    /// Saves the policy of `state` if it changed; whether the file has it.
+    /// One that could not be saved stays marked, for the next save.
+    pub async fn save(&self, state: &Shared) -> bool {
+        let state = state.clone();
+        let saved = self.held(move |held| {
+            if !state.write().take_dirty() {
+                return Ok(());
+            }
+            let policy = state.read().policy();
+            let saved = save(&held.path, &policy);
+            if saved.is_err() {
+                state.write().mark_dirty();
+            }
+            held.failures
+                .note(saved.as_ref().err().map(|e| e.to_string()));
+            saved
+        });
+        saved.await.is_ok()
+    }
+
+    /// Has `change` made to the policy, saved if that changed anything, and
+    /// taken into `state`; then what `then` makes of the state, or why
+    /// `change` refused. What could not be saved is not taken.
+    pub async fn change<T: Send + 'static>(
+        &self,
+        state: &Shared,
+        change: impl FnOnce(&mut Policy) -> Result<bool, String> + Send + 'static,
+        then: impl FnOnce(&State) -> T + Send + 'static,
+    ) -> io::Result<Result<T, String>> {
+        let state = state.clone();
+        self.held(move |held| {
+            let mut next = state.read().policy();
+            match change(&mut next) {
+                Ok(true) => save(&held.path, &next)?,
+                Ok(false) => {}
+                Err(why) => return Ok(Err(why)),
+            }
+            let mut state = state.write();
+            state.blocked = next.blocked;
+            state.limits = next.limits;
+            Ok(Ok(then(&state)))
+        })
         .await
-        .map_err(io::Error::other)?
+    }
 }
 
 /// The decisions saved at `path`; none when there is no file yet. A file that
@@ -514,6 +571,32 @@ mod tests {
         fs::write(&path, text).unwrap();
         let c = load(&path).unwrap().configs["ap1"];
         assert_eq!((c.seq, c.signed_ms), (7, 7));
+    }
+
+    /// A policy that could not be saved stays to be saved, whoever tried;
+    /// one saved already is not written again.
+    #[tokio::test]
+    async fn what_could_not_be_saved_is_saved_later() {
+        let dir = TestDir::new();
+        let path = dir.path().join("made/later/policy.json");
+        let state = Shared::new(State::new([("ap1".to_owned(), "ap1".to_owned())]));
+        let store = Store::new(path.clone());
+        assert!(store.save(&state).await, "nothing to save");
+        state.write().hold("ap1", "a test").unwrap();
+        assert!(!store.save(&state).await);
+        assert!(state.read().is_dirty());
+        let block = |p: &mut Policy| Ok(p.blocked.insert([2, 0, 0, 0, 0, 1]));
+        assert!(store.change(&state, block, |_| ()).await.is_err());
+        assert!(state.read().blocked.is_empty(), "not saved, not taken");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert!(store.save(&state).await);
+        assert!(!state.read().is_dirty());
+        assert!(load(&path).unwrap().holds.contains_key("ap1"));
+        assert_eq!(store.change(&state, block, |_| 7).await.unwrap(), Ok(7));
+        assert_eq!(load(&path).unwrap().blocked, state.read().blocked);
+        let refuse = |_: &mut Policy| Err("no".to_owned());
+        let refused = store.change(&state, refuse, |_| ()).await.unwrap();
+        assert_eq!(refused, Err("no".into()));
     }
 
     /// A crash after the new file is written, before it is renamed: the old

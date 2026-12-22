@@ -639,8 +639,8 @@ pub struct State {
     /// Configurations sent and rollouts ended, by result, for the metrics.
     pub apply_counts: BTreeMap<&'static str, u64>,
     pub rollout_counts: BTreeMap<&'static str, u64>,
-    /// The policy changed since it was saved; the session that changed it
-    /// saves it.
+    /// The policy changed since it was saved: whoever changed it, or else
+    /// the next message of any AP, has it saved (`policy::Store`).
     policy_dirty: bool,
     /// What each radio's snapshots said over the RF planner's window.
     pub history: History,
@@ -919,14 +919,18 @@ impl State {
         ))
     }
 
-    /// Whether the policy changed since this was last asked, which the asker
-    /// then saves.
-    pub fn take_dirty(&mut self) -> bool {
+    /// Whether the policy changed since it was last saved.
+    pub fn is_dirty(&self) -> bool {
+        self.policy_dirty
+    }
+
+    /// Takes off the mark that the policy changed, to save it.
+    pub(crate) fn take_dirty(&mut self) -> bool {
         std::mem::take(&mut self.policy_dirty)
     }
 
     /// Marks the policy as still to be saved, after a save that failed.
-    pub fn mark_dirty(&mut self) {
+    pub(crate) fn mark_dirty(&mut self) {
         self.policy_dirty = true;
     }
 

@@ -20,7 +20,6 @@ use u6e_proto::config::config_sha256;
 use u6e_proto::mac;
 use u6e_proto::msg::{ConfigApplied, RadioConfig};
 
-use crate::agents::save_policy;
 use crate::frames;
 use crate::images::{self, MANIFEST_MAX, image_name};
 use crate::policy::Store;
@@ -166,11 +165,9 @@ async fn kept(local: &Local, r: Result<String, String>) -> Reply {
     match r {
         Err(why) => done(false, why),
         Ok(detail) => {
-            local.state.write().take_dirty();
-            if save_policy(local.policy.clone(), local.state.clone()).await {
+            if local.policy.save(&local.state).await {
                 done(true, detail)
             } else {
-                local.state.write().mark_dirty();
                 done(
                     false,
                     format!("{detail}, but the policy file was not saved"),

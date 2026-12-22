@@ -43,7 +43,6 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 
-use crate::agents::save_policy;
 use crate::configs::unix_ms;
 use crate::images::{Adding, Images, Kept};
 use crate::policy::{Phase, Store};
@@ -57,9 +56,9 @@ pub const GATE_MAX: Duration = Duration::from_secs(30 * 60);
 pub const STAGE_MAX: Duration = Duration::from_secs(45 * 60);
 /// How often a gate's verdict is looked for.
 const POLL: Duration = Duration::from_millis(250);
-/// The waits between the tries of a policy save.
+/// The waits before each try of a policy save.
 const SAVE_TRIES: [Duration; 3] = [
-    Duration::from_millis(250),
+    Duration::ZERO,
     Duration::from_millis(500),
     Duration::from_secs(1),
 ];
@@ -239,17 +238,12 @@ impl Engine {
     /// what a restarted controller goes on from, so a step is taken only
     /// once it is saved. Whether it is.
     async fn save(&self) -> bool {
-        let inner = &self.0;
-        if !inner.state.write().take_dirty() {
-            return true;
-        }
-        for backoff in SAVE_TRIES {
-            if save_policy(inner.policy.clone(), inner.state.clone()).await {
+        for wait in SAVE_TRIES {
+            sleep(wait).await;
+            if self.0.policy.save(&self.0.state).await {
                 return true;
             }
-            sleep(backoff).await;
         }
-        inner.state.write().mark_dirty();
         false
     }
 

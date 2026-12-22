@@ -45,7 +45,7 @@ use crate::config::Config;
 use crate::http::{error, json_response};
 use crate::images::image_name;
 use crate::names::Lookups;
-use crate::policy::{self, Policy, Store};
+use crate::policy::{Policy, Store};
 use crate::rf::{self, Planner};
 use crate::rollout::Engine;
 use crate::state::{Action, Shared, State, Waiter, action_name};
@@ -301,14 +301,14 @@ async fn act(
         CommandKind::Unblock { .. } => false,
         _ => return ctx.where_it_is(&web.access, kind).await,
     };
-    let change = |p: &mut Policy| {
+    let change = move |p: &mut Policy| {
         Ok(if blocking {
             p.blocked.insert(mac)
         } else {
             p.blocked.remove(&mac)
         })
     };
-    ctx.everywhere(&web.access, |_| kind, change).await
+    ctx.everywhere(&web.access, move |_| kind, change).await
 }
 
 /// How a command sent to one AP ended.
@@ -432,10 +432,11 @@ impl Ctx<'_> {
     pub(crate) async fn everywhere(
         &self,
         access: &Access,
-        kind: impl FnOnce(&State) -> CommandKind,
-        change: impl FnOnce(&mut Policy) -> Result<bool, String>,
+        kind: impl FnOnce(&State) -> CommandKind + Send + 'static,
+        change: impl FnOnce(&mut Policy) -> Result<bool, String> + Send + 'static,
     ) -> Response {
-        let (aps, kind) = match self.save(access, kind, change).await {
+        let told = |state: &State| (state.connected(), kind(state));
+        let (aps, kind) = match access.policy.change(self.state, change, told).await {
             Ok(Ok(done)) => done,
             Ok(Err(why)) => {
                 self.record(None, false, why.clone());
@@ -476,27 +477,6 @@ impl Ctx<'_> {
         let ok = all.iter().all(|o| o.ok());
         let body = json!({ "ok": ok, "results": results });
         (status.unwrap_or(StatusCode::OK), json_response(&body)).into_response()
-    }
-
-    /// Makes `change` to the policy, one save at a time, and takes it into
-    /// the state; the APs connected then, which are to be told, and what.
-    async fn save(
-        &self,
-        access: &Access,
-        kind: impl FnOnce(&State) -> CommandKind,
-        change: impl FnOnce(&mut Policy) -> Result<bool, String>,
-    ) -> std::io::Result<Result<(Vec<String>, CommandKind), String>> {
-        let path = access.policy.lock().await;
-        let mut next = self.state.read().policy();
-        match change(&mut next) {
-            Ok(true) => policy::write(&path, next.clone()).await?,
-            Ok(false) => {}
-            Err(why) => return Ok(Err(why)),
-        }
-        let mut state = self.state.write();
-        state.blocked = next.blocked;
-        state.limits = next.limits;
-        Ok(Ok((state.connected(), kind(&state))))
     }
 }
 

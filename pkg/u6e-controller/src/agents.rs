@@ -45,7 +45,7 @@ use u6e_proto::tls::{self, AllowedKeys};
 use u6e_proto::{PROTOCOL, version};
 
 use crate::names::{self, Lookups};
-use crate::policy::{self, Store};
+use crate::policy::Store;
 use crate::spectrum::Limits;
 use crate::state::{FLOWS_WATCHED, Registration, Shared, TICK_WATCHED};
 use crate::{captures, clean, macauth, speedtest};
@@ -482,8 +482,9 @@ impl Session {
             }
         }
         self.conn.inbuf.drain(..used);
-        if self.state.write().take_dirty() {
-            tokio::spawn(save_policy(self.store.clone(), self.state.clone()));
+        if self.state.read().is_dirty() {
+            let (store, state) = (self.store.clone(), self.state.clone());
+            tokio::spawn(async move { store.save(&state).await });
         }
         if want_key {
             self.send(&CtlMsg::WantKey).await?;
@@ -518,21 +519,6 @@ impl Session {
             self.conn.send(msg).await
         }
     }
-}
-
-/// Saves the policy as the state holds it now, one save at a time; whether
-/// it was saved.
-pub(crate) async fn save_policy(store: Store, state: Shared) -> bool {
-    let path = store.lock().await;
-    let p = state.read().policy();
-    let saved = policy::write(&path, p).await;
-    if let Err(e) = &saved {
-        eprintln!(
-            "u6e-controller: {}: the policy was not saved: {e}",
-            path.display()
-        );
-    }
-    saved.is_ok()
 }
 
 /// A socket that counts what it receives, TLS records included: what the
