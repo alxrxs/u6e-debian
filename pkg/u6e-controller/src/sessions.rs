@@ -838,7 +838,11 @@ impl Sessions {
             let at = self.open[&mac].last_ms;
             self.close(mac, at, End::Unobserved);
         }
-        let before = (self.closed.len(), self.timeline.total());
+        let kept = |s: &Self| {
+            let names = (s.totals.len(), s.certs.len());
+            (s.closed.len(), s.timeline.total(), names)
+        };
+        let before = kept(self);
         let cutoff = now_ms.saturating_sub(SESSIONS_KEEP_MS);
         while self
             .closed
@@ -855,7 +859,7 @@ impl Sessions {
         self.certs.retain(|_, c| c.seen_ms >= cutoff);
         self.recent
             .retain(|_, r| r.newest() + CAUSE_WINDOW_MS.max(ROAM_WINDOW_MS) >= now_ms);
-        self.dirty |= before != (self.closed.len(), self.timeline.total());
+        self.dirty |= before != kept(self);
     }
 
     /// The open session of `mac`.
@@ -1405,6 +1409,15 @@ mod tests {
         s.tick(T0 + SESSIONS_KEEP_MS + 1, |_| true);
         assert_eq!(s.of(&MAC).count(), 0);
         assert_eq!(s.timeline.total(), 0);
+        // A name past its keeping leaves the file too, though nothing else
+        // changed.
+        s.radius(&[line(T0, true, Some(1_900_000_000))]);
+        s.tick(T0 + 8 * DAY_MS, |_| true);
+        assert!(s.take_dirty() && s.timeline.total() == 0);
+        s.tick(T0 + 9 * DAY_MS, |_| true);
+        assert!(!s.take_dirty() && s.certs().len() == 1);
+        s.tick(T0 + IDENTITY_KEEP_MS + 1, |_| true);
+        assert!(s.take_dirty() && s.certs().is_empty());
     }
 
     fn leases_of(entries: &[([u8; 6], &str, u64)]) -> Leases {
