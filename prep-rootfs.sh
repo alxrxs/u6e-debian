@@ -169,6 +169,8 @@ Wants=systemd-networkd.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+# A oneshot unit has no start timeout of its own.
+TimeoutStartSec=5min
 ExecStartPre=/bin/sh -c 'until ip -4 addr show $MGMT_IF 2>/dev/null | grep -q $MGMT_IP; do sleep 1; done'
 ExecStart=/usr/sbin/modprobe netconsole
 ExecStart=/bin/sh -c 'T=/sys/kernel/config/netconsole/u6e; mkdir -p \$T && echo $MGMT_IF > \$T/dev_name && echo $MGMT_IP > \$T/local_ip && echo $MGMT_BCAST > \$T/remote_ip && echo 6666 > \$T/remote_port && echo 1 > \$T/enabled'
@@ -1238,7 +1240,7 @@ wait_for() { # <seconds> <what> <test...>
 }
 pin() { # <irq name> <cpu mask>
 	irq=$(awk -v n="$1" '$NF == n {sub(":", "", $1); print $1; exit}' /proc/interrupts)
-	[ -n "$irq" ] && echo "$2" > "/proc/irq/$irq/smp_affinity"
+	{ [ -n "$irq" ] && echo "$2" > "/proc/irq/$irq/smp_affinity"; } || echo "u6e-nss: IRQ $1 not pinned" >&2
 }
 # The GMAC's RX filter (promiscuous for the client bridge, the VLAN filter) only
 # reaches the hardware while the host owns it, and a takeover on a link networkd
