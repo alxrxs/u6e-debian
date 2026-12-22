@@ -8,6 +8,12 @@ use std::net::Ipv4Addr;
 const OPTIONS: usize = 240;
 const COOKIE: [u8; 4] = [99, 130, 83, 99];
 
+/// The UDP ports of a server and of a client, over IPv4 and IPv6.
+pub const SERVER: u16 = 67;
+pub const CLIENT: u16 = 68;
+pub const SERVER6: u16 = 547;
+pub const CLIENT6: u16 = 546;
+
 pub const ACK: u8 = 5;
 pub const DECLINE: u8 = 4;
 pub const RELEASE: u8 = 7;

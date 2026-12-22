@@ -19,7 +19,6 @@ mod live;
 mod offload;
 mod pcapng;
 mod serve;
-mod sock;
 
 use std::ffi::CStr;
 use std::io;

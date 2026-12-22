@@ -34,8 +34,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use u6e_proto::msg::{Binding, Guard};
+use u6e_proto::packet::ICMPV6;
 use u6e_proto::{cmd, mac};
 
+use crate::dhcp;
+use crate::frame::{DESTINATION, FRAGMENT, HOP_BY_HOP, ROUTING};
 use crate::ports::Port;
 
 /// The shared block of the guards' filters.
@@ -79,7 +82,9 @@ fn fixed() -> Vec<String> {
             0,
             3,
             &format!(
-                "flower ip_proto udp src_port 67 dst_port 68 {}",
+                "flower ip_proto udp src_port {} dst_port {} {}",
+                dhcp::SERVER,
+                dhcp::CLIENT,
                 drop_by(Guard::Dhcp)
             ),
         ),
@@ -88,18 +93,22 @@ fn fixed() -> Vec<String> {
             0,
             4,
             &format!(
-                "flower ip_proto udp src_port 547 dst_port 546 {}",
+                "flower ip_proto udp src_port {} dst_port {} {}",
+                dhcp::SERVER6,
+                dhcp::CLIENT6,
                 drop_by(Guard::Dhcp)
             ),
         ),
     ];
-    // ICMPv6, or an extension header it may sit behind (hop-by-hop, routing,
-    // fragment, destination), in a first fragment; extension headers past
-    // those the dissector walks; ICMPv6 whose type it left 0.
-    let ext = ["0x00", "0x2b", "0x2c", "0x3c"];
-    let first = ext.iter().chain(&["icmpv6"]);
-    let first = first.map(|p| format!("ip_flags frag/firstfrag ip_proto {p}"));
-    let past = ext.iter().map(|p| format!("ip_flags nofrag ip_proto {p}"));
+    // ICMPv6, or an extension header it may sit behind, in a first fragment;
+    // extension headers past those the dissector walks; ICMPv6 whose type it
+    // left 0.
+    let ext = [HOP_BY_HOP, ROUTING, FRAGMENT, DESTINATION];
+    let first = ext.iter().chain(&[ICMPV6]);
+    let first = first.map(|p| format!("ip_flags frag/firstfrag ip_proto {p:#04x}"));
+    let past = ext
+        .iter()
+        .map(|p| format!("ip_flags nofrag ip_proto {p:#04x}"));
     let untyped = ["ip_flags nofrag ip_proto icmpv6 type 0".to_owned()];
     for m in first.chain(past).chain(untyped) {
         lines.push(f(

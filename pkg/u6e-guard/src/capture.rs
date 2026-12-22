@@ -20,27 +20,22 @@
 //! made again when they change.
 
 use std::io;
-use std::mem;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use u6e_proto::bpf::{
     ABS, ALU, AND, B, H, IFINDEX, IND, Ins, JEQ, JGE, JMP, JSET, LD, LDX, LEN, MSH, RET,
     VLAN_TAG_PRESENT, assemble,
 };
+use u6e_proto::packet::{
+    ETH_8021AD, ETH_8021Q, ETH_ARP, ETH_IPV4, ETH_IPV6, ICMPV6, PacketSocket, TCP, UDP,
+};
 
 use crate::ports::Port;
-
-const ETH_P_ALL: u16 = 0x0003;
-const SOL_PACKET: libc::c_int = 263;
-const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
-const PACKET_AUXDATA: libc::c_int = 8;
-const TP_STATUS_VLAN_VALID: u32 = 1 << 4;
+use crate::{dhcp, frame, mdns};
 
 /// What a frame of interest keeps: the headers alone, or a DHCP or mDNS
 /// message or router advertisement whole.
 const SHORT: u32 = 96;
-const WHOLE: u32 = 1600;
-const MDNS: u32 = crate::mdns::PORT as u32;
+pub const WHOLE: u32 = 1600;
 
 use Ins::{Jump, Label, Op};
 
@@ -61,17 +56,17 @@ pub fn program(ports: &[Port]) -> Vec<libc::sock_filter> {
         Op(LD | ABS, VLAN_TAG_PRESENT),
         Jump(JMP | JEQ, 1, "short"),
         Op(LD | H | ABS, 12),
-        Jump(JMP | JEQ, 0x8100, "short"),
-        Jump(JMP | JEQ, 0x88a8, "short"),
-        Jump(JMP | JEQ, 0x0806, "short"),
-        Jump(JMP | JEQ, 0x0800, "wifi4"),
-        Jump(JMP | JEQ, 0x86dd, "wifi6"),
+        Jump(JMP | JEQ, ETH_8021Q.into(), "short"),
+        Jump(JMP | JEQ, ETH_8021AD.into(), "short"),
+        Jump(JMP | JEQ, ETH_ARP.into(), "short"),
+        Jump(JMP | JEQ, ETH_IPV4.into(), "wifi4"),
+        Jump(JMP | JEQ, ETH_IPV6.into(), "wifi6"),
         Op(RET, 0),
         Label("wifi4"),
         Op(LDX | B | MSH, 14),
         Op(LD | B | ABS, 23),
-        Jump(JMP | JEQ, 6, "tcp"),
-        Jump(JMP | JEQ, 17, "udp"),
+        Jump(JMP | JEQ, TCP.into(), "tcp"),
+        Jump(JMP | JEQ, UDP.into(), "udp"),
         Op(RET, 0),
         // No fragment's flags, any fragment of a datagram (more fragments,
         // or an offset).
@@ -88,24 +83,23 @@ pub fn program(ports: &[Port]) -> Vec<libc::sock_filter> {
         Op(LD | H | ABS, 20),
         Jump(JMP | JSET, 0x1fff, "short"),
         Op(LD | H | IND, 14),
-        Jump(JMP | JEQ, MDNS, "whole"),
+        Jump(JMP | JEQ, mdns::PORT.into(), "whole"),
         Op(LD | H | IND, 16),
-        Jump(JMP | JEQ, MDNS, "whole"),
+        Jump(JMP | JEQ, mdns::PORT.into(), "whole"),
         Op(LD | H | ABS, 20),
         Jump(JMP | JSET, 0x2000, "short"),
         Op(LD | H | IND, 14),
-        Jump(JMP | JEQ, 67, "whole"),
-        Jump(JMP | JEQ, 68, "whole"),
+        Jump(JMP | JEQ, dhcp::SERVER.into(), "whole"),
+        Jump(JMP | JEQ, dhcp::CLIENT.into(), "whole"),
         Op(RET, SHORT),
         Label("wifi6"),
         Op(LD | B | ABS, 20),
-        Jump(JMP | JEQ, 58, "icmp6"),
-        Jump(JMP | JEQ, 17, "udp6"),
-        // Hop-by-hop, routing, fragment, destination options.
-        Jump(JMP | JEQ, 0, "whole"),
-        Jump(JMP | JEQ, 43, "whole"),
-        Jump(JMP | JEQ, 44, "whole"),
-        Jump(JMP | JEQ, 60, "whole"),
+        Jump(JMP | JEQ, ICMPV6.into(), "icmp6"),
+        Jump(JMP | JEQ, UDP.into(), "udp6"),
+        Jump(JMP | JEQ, frame::HOP_BY_HOP.into(), "whole"),
+        Jump(JMP | JEQ, frame::ROUTING.into(), "whole"),
+        Jump(JMP | JEQ, frame::FRAGMENT.into(), "whole"),
+        Jump(JMP | JEQ, frame::DESTINATION.into(), "whole"),
         Op(RET, 0),
         // Shorter than its 8-byte header, of type 0, or an advertisement.
         Label("icmp6"),
@@ -114,44 +108,44 @@ pub fn program(ports: &[Port]) -> Vec<libc::sock_filter> {
         Op(RET, SHORT),
         Label("icmp6_type"),
         Op(LD | B | ABS, 54),
-        Jump(JMP | JEQ, 134, "whole"),
+        Jump(JMP | JEQ, frame::ROUTER_ADVERTISEMENT.into(), "whole"),
         Jump(JMP | JEQ, 0, "short"),
         Op(RET, 0),
         Label("udp6"),
         Op(LD | H | ABS, 54),
-        Jump(JMP | JEQ, 547, "short"),
-        Jump(JMP | JEQ, MDNS, "whole"),
+        Jump(JMP | JEQ, dhcp::SERVER6.into(), "short"),
+        Jump(JMP | JEQ, mdns::PORT.into(), "whole"),
         Op(LD | H | ABS, 56),
-        Jump(JMP | JEQ, MDNS, "whole"),
+        Jump(JMP | JEQ, mdns::PORT.into(), "whole"),
         Op(RET, 0),
         Label("uplink"),
         Op(LD | H | ABS, 12),
-        Jump(JMP | JEQ, 0x0800, "uplink4"),
-        Jump(JMP | JEQ, 0x86dd, "uplink6"),
+        Jump(JMP | JEQ, ETH_IPV4.into(), "uplink4"),
+        Jump(JMP | JEQ, ETH_IPV6.into(), "uplink6"),
         Op(RET, 0),
         Label("uplink4"),
         Op(LD | B | ABS, 23),
-        Jump(JMP | JEQ, 17, "uplink_udp"),
+        Jump(JMP | JEQ, UDP.into(), "uplink_udp"),
         Op(RET, 0),
         Label("uplink_udp"),
         Op(LD | H | ABS, 20),
         Jump(JMP | JSET, 0x1fff, "drop"),
         Op(LDX | B | MSH, 14),
         Op(LD | H | IND, 14),
-        Jump(JMP | JEQ, 67, "whole"),
-        Jump(JMP | JEQ, MDNS, "whole"),
+        Jump(JMP | JEQ, dhcp::SERVER.into(), "whole"),
+        Jump(JMP | JEQ, mdns::PORT.into(), "whole"),
         Op(LD | H | IND, 16),
-        Jump(JMP | JEQ, MDNS, "whole"),
+        Jump(JMP | JEQ, mdns::PORT.into(), "whole"),
         Op(RET, 0),
         Label("uplink6"),
         Op(LD | B | ABS, 20),
-        Jump(JMP | JEQ, 17, "uplink_udp6"),
+        Jump(JMP | JEQ, UDP.into(), "uplink_udp6"),
         Op(RET, 0),
         Label("uplink_udp6"),
         Op(LD | H | ABS, 54),
-        Jump(JMP | JEQ, MDNS, "whole"),
+        Jump(JMP | JEQ, mdns::PORT.into(), "whole"),
         Op(LD | H | ABS, 56),
-        Jump(JMP | JEQ, MDNS, "whole"),
+        Jump(JMP | JEQ, mdns::PORT.into(), "whole"),
         Op(RET, 0),
         Label("short"),
         Op(RET, SHORT),
@@ -163,143 +157,12 @@ pub fn program(ports: &[Port]) -> Vec<libc::sock_filter> {
     assemble(&p)
 }
 
-/// A frame read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Received {
-    pub len: usize,
-    pub ifindex: i32,
-    /// The VLAN of the tag the kernel took off the frame, if it did.
-    pub tag: Option<u16>,
-}
-
-/// The packet socket.
-pub struct Capture {
-    fd: OwnedFd,
-}
-
-impl Capture {
-    /// A socket on every interface that keeps nothing until [`Capture::watch`].
-    pub fn open() -> io::Result<Self> {
-        // SAFETY: plain socket creation; the descriptor is owned at once.
-        let fd = unsafe {
-            libc::socket(
-                libc::AF_PACKET,
-                libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-                i32::from(ETH_P_ALL.to_be()),
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: a fresh descriptor this process owns.
-        let c = Capture {
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
-        };
-        c.option(SOL_PACKET, PACKET_IGNORE_OUTGOING, &1i32)?;
-        c.option(SOL_PACKET, PACKET_AUXDATA, &1i32)?;
-        c.attach(&[libc::sock_filter {
-            code: RET,
-            jt: 0,
-            jf: 0,
-            k: 0,
-        }])?;
-        // What arrived before the filter was in place passed none.
-        let mut buf = [0; 64];
-        while c.recv(&mut buf)?.is_some() {}
-        Ok(c)
-    }
-
-    fn option<T>(&self, level: libc::c_int, name: libc::c_int, value: &T) -> io::Result<()> {
-        // SAFETY: `value` is a valid T of the size passed.
-        let r = unsafe {
-            libc::setsockopt(
-                self.fd.as_raw_fd(),
-                level,
-                name,
-                (value as *const T).cast(),
-                mem::size_of::<T>() as libc::socklen_t,
-            )
-        };
-        if r != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    fn attach(&self, prog: &[libc::sock_filter]) -> io::Result<()> {
-        let fprog = libc::sock_fprog {
-            len: u16::try_from(prog.len()).map_err(io::Error::other)?,
-            filter: prog.as_ptr().cast_mut(),
-        };
-        self.option(libc::SOL_SOCKET, libc::SO_ATTACH_FILTER, &fprog)
-    }
-
-    /// Keeps the frames of interest of `ports` from now on.
-    pub fn watch(&self, ports: &[Port]) -> io::Result<()> {
-        self.attach(&program(ports))
-    }
-
-    /// The next frame into `buf`, if one is waiting: its length, the
-    /// interface it came in on, and the VLAN tag the kernel took off it.
-    pub fn recv(&self, buf: &mut [u8]) -> io::Result<Option<Received>> {
-        // SAFETY: zeroed sockaddr_ll and msghdr are valid for recvmsg to fill.
-        let mut from: libc::sockaddr_ll = unsafe { mem::zeroed() };
-        let mut control = [0u64; 8];
-        let mut iov = libc::iovec {
-            iov_base: buf.as_mut_ptr().cast(),
-            iov_len: buf.len(),
-        };
-        // SAFETY: as above.
-        let mut msg: libc::msghdr = unsafe { mem::zeroed() };
-        msg.msg_name = (&raw mut from).cast();
-        msg.msg_namelen = mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
-        msg.msg_iov = &raw mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = control.as_mut_ptr().cast();
-        msg.msg_controllen = mem::size_of_val(&control) as _;
-        // SAFETY: every buffer msg points at is valid for its stated length.
-        let n = unsafe { libc::recvmsg(self.fd.as_raw_fd(), &raw mut msg, 0) };
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            return match e.kind() {
-                io::ErrorKind::WouldBlock => Ok(None),
-                _ => Err(e),
-            };
-        }
-        let mut tag = None;
-        // SAFETY: the kernel filled `msg` and its control buffer; the
-        // CMSG macros walk only within them.
-        unsafe {
-            let mut c = libc::CMSG_FIRSTHDR(&raw const msg);
-            while !c.is_null() {
-                if (*c).cmsg_level == SOL_PACKET && (*c).cmsg_type == PACKET_AUXDATA {
-                    let aux: libc::tpacket_auxdata =
-                        std::ptr::read_unaligned(libc::CMSG_DATA(c).cast());
-                    if aux.tp_status & TP_STATUS_VLAN_VALID != 0 {
-                        tag = Some(aux.tp_vlan_tci & 0x0fff);
-                    }
-                }
-                c = libc::CMSG_NXTHDR(&raw const msg, c);
-            }
-        }
-        Ok(Some(Received {
-            len: n as usize,
-            ifindex: from.sll_ifindex,
-            tag,
-        }))
-    }
-
-    pub fn fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
-    }
-
-    /// A capture that never has a frame, for tests that need none.
-    #[cfg(test)]
-    pub fn closed() -> Self {
-        let s = std::os::unix::net::UnixDatagram::unbound().unwrap();
-        s.set_nonblocking(true).unwrap();
-        Capture { fd: s.into() }
-    }
+/// The guards' packet socket, on every interface; it keeps nothing until it
+/// is given a [`program`].
+pub fn open() -> io::Result<PacketSocket> {
+    let s = PacketSocket::open(None)?;
+    s.ignore_outgoing()?;
+    Ok(s)
 }
 
 #[cfg(test)]
@@ -337,7 +200,7 @@ mod tests {
     #[test]
     fn the_program_keeps_the_frames_of_interest() {
         let prog = program(&ports());
-        let dhcp = crate::dhcp::tests::message(2, 5, [192, 0, 2, 10], Some(60));
+        let dhcp = dhcp::tests::message(2, 5, [192, 0, 2, 10], Some(60));
         let ack = ipv4_frame(CLIENT, [192, 0, 2, 1], 17, &udp(67, 68, &dhcp));
         let ra = ipv6_frame(CLIENT, 58, &ra_body(0, &[]));
         let ns = ipv6_frame(CLIENT, 58, &[135, 0, 0, 0, 0, 0, 0, 0]);
@@ -397,7 +260,7 @@ mod tests {
         let ns = ipv6_frame(CLIENT, 58, &[135, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(run_tagged(&prog, &ns, 21, true), SHORT);
         // Behind an extension header, whole.
-        let (nh, payload) = crate::frame::tests::behind(&[(0, 0)], 58, &ra_body(0, &[]));
+        let (nh, payload) = behind(&[(0, 0)], 58, &ra_body(0, &[]));
         assert_eq!(run(&prog, &ipv6_frame(CLIENT, nh, &payload), 21), WHOLE);
         // Any fragment of a datagram, its headers; no TCP fragment.
         let mut fragment = ipv4_frame(CLIENT, [192, 0, 2, 10], 17, &udp(5000, 53, &[]));

@@ -323,6 +323,7 @@ fn dhcp_name(kind: u8) -> String {
 pub mod tests {
     use super::*;
     use crate::frame::{self, tests::*};
+    use u6e_proto::packet::ICMPV6;
 
     pub const OTHER: [u8; 6] = [2, 0, 0, 0, 0, 2];
     const ROUTER: [u8; 6] = [2, 0, 0, 0, 0, 0xfe];
@@ -764,11 +765,11 @@ pub mod tests {
     fn icmpv6_that_may_hide_an_advertisement_is_dropped_and_reported() {
         let mut g = guards(&[42]);
         let echo = [128, 0, 0, 0, 0, 1, 0, 1];
-        let (frag, first) = behind(&[(frame::FRAGMENT, 0)], frame::ICMPV6, &echo);
+        let (frag, first) = behind(&[(frame::FRAGMENT, 0)], ICMPV6, &echo);
         let deep = vec![(frame::DESTINATION, 0); frame::EXT_MAX + 1];
-        let (dest, deep) = behind(&deep, frame::ICMPV6, &ra_body(1800, &[]));
+        let (dest, deep) = behind(&deep, ICMPV6, &ra_body(1800, &[]));
         let (nh, cut) = behind(&[(frame::DESTINATION, 0)], frame::DESTINATION, &[]);
-        let (afrag, atomic) = behind(&[(frame::FRAGMENT, 0)], frame::ICMPV6, &ra_body(1800, &[]));
+        let (afrag, atomic) = behind(&[(frame::FRAGMENT, 0)], ICMPV6, &ra_body(1800, &[]));
         for (last, nh, l4) in [
             (0x11, frag, first),
             (0x12, dest, deep),

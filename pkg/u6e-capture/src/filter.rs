@@ -22,6 +22,7 @@ use u6e_proto::bpf::{
     PKTTYPE, RET, W, assemble,
 };
 use u6e_proto::msg::{CaptureFilter, FilterProto};
+use u6e_proto::packet::{ETH_ARP, ETH_IPV4, ETH_IPV6, ICMP, ICMPV6, TCP, UDP};
 
 use Ins::{Jump, Label, Op};
 
@@ -82,9 +83,9 @@ fn v6_at(p: &mut Vec<Ins<L>>, at: u32, ip: [u8; 16], to: L, part: u32) {
 /// The filter on an IPv4 packet at `b`, then `keep`.
 fn v4(p: &mut Vec<Ins<L>>, f: &CaptureFilter, b: u32, keep: L) {
     let proto = match f.proto {
-        Some(FilterProto::Tcp) => Some(6),
-        Some(FilterProto::Udp) => Some(17),
-        Some(FilterProto::Icmp) => Some(1),
+        Some(FilterProto::Tcp) => Some(TCP),
+        Some(FilterProto::Udp) => Some(UDP),
+        Some(FilterProto::Icmp) => Some(ICMP),
         Some(FilterProto::Arp) => return p.push(Op(RET, 0)),
         None => None,
     };
@@ -96,10 +97,10 @@ fn v4(p: &mut Vec<Ins<L>>, f: &CaptureFilter, b: u32, keep: L) {
     if proto.is_some() || f.port.is_some() {
         p.push(Op(LD | B | ABS, b + 9));
         match proto {
-            Some(n) => p.push(Jump(JMP | JEQ, n, ("v4_proto", b))),
+            Some(n) => p.push(Jump(JMP | JEQ, n.into(), ("v4_proto", b))),
             None => p.extend([
-                Jump(JMP | JEQ, 6, ("v4_proto", b)),
-                Jump(JMP | JEQ, 17, ("v4_proto", b)),
+                Jump(JMP | JEQ, TCP.into(), ("v4_proto", b)),
+                Jump(JMP | JEQ, UDP.into(), ("v4_proto", b)),
             ]),
         }
         p.extend([Op(RET, 0), Label(("v4_proto", b))]);
@@ -134,9 +135,9 @@ fn v4(p: &mut Vec<Ins<L>>, f: &CaptureFilter, b: u32, keep: L) {
 /// The filter on an IPv6 packet at `b`, then `keep`.
 fn v6(p: &mut Vec<Ins<L>>, f: &CaptureFilter, b: u32, keep: L) {
     let proto = match f.proto {
-        Some(FilterProto::Tcp) => Some(6),
-        Some(FilterProto::Udp) => Some(17),
-        Some(FilterProto::Icmp) => Some(58),
+        Some(FilterProto::Tcp) => Some(TCP),
+        Some(FilterProto::Udp) => Some(UDP),
+        Some(FilterProto::Icmp) => Some(ICMPV6),
         Some(FilterProto::Arp) => return p.push(Op(RET, 0)),
         None => None,
     };
@@ -148,10 +149,10 @@ fn v6(p: &mut Vec<Ins<L>>, f: &CaptureFilter, b: u32, keep: L) {
     if proto.is_some() || f.port.is_some() {
         p.push(Op(LD | B | ABS, b + 6));
         match proto {
-            Some(n) => p.push(Jump(JMP | JEQ, n, ("v6_proto", b))),
+            Some(n) => p.push(Jump(JMP | JEQ, n.into(), ("v6_proto", b))),
             None => p.extend([
-                Jump(JMP | JEQ, 6, ("v6_proto", b)),
-                Jump(JMP | JEQ, 17, ("v6_proto", b)),
+                Jump(JMP | JEQ, TCP.into(), ("v6_proto", b)),
+                Jump(JMP | JEQ, UDP.into(), ("v6_proto", b)),
             ]),
         }
         p.extend([Op(RET, 0), Label(("v6_proto", b))]);
@@ -184,9 +185,9 @@ fn body(p: &mut Vec<Ins<L>>, f: &CaptureFilter, l2: bool, keep: L) {
     if l2 {
         p.extend([
             Op(LD | H | ABS, 12),
-            Jump(JMP | JEQ, 0x0800, ("v4", b)),
-            Jump(JMP | JEQ, 0x86dd, ("v6", b)),
-            Jump(JMP | JEQ, 0x0806, ("arp", b)),
+            Jump(JMP | JEQ, ETH_IPV4.into(), ("v4", b)),
+            Jump(JMP | JEQ, ETH_IPV6.into(), ("v6", b)),
+            Jump(JMP | JEQ, ETH_ARP.into(), ("arp", b)),
             Op(RET, 0),
         ]);
     } else {

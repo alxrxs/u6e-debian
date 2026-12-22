@@ -5,7 +5,7 @@
 //! connection (`u6e_proto::guard`), a member of its group only, each with a
 //! second to say what it wants. Enforcement follows every change that bears
 //! on it (bindings, the VLANs enforced on, the ports, the rogue advertisers)
-//! at once, its drop counts are read every [`DROPS_EVERY`] while it lasts,
+//! at once, its drop counts are read every [`COUNTS_EVERY`] while it lasts,
 //! and on the way out nothing is left dropping.
 
 use std::collections::HashMap;
@@ -19,9 +19,10 @@ use u6e_proto::frame::{read_frame, write_frame};
 use u6e_proto::guard::{Reply, Request};
 use u6e_proto::local::{self, poll, pollfd};
 use u6e_proto::msg::{Binding, Guard, GuardConfig};
+use u6e_proto::packet::PacketSocket;
 
 use crate::bindings::Clock;
-use crate::capture::Capture;
+use crate::capture::{self, WHOLE};
 use crate::enforce::{self, Enforcer};
 use crate::frame;
 use crate::mdns;
@@ -35,8 +36,9 @@ const BURST: usize = 256;
 const CLIENT_WAIT: Duration = Duration::from_secs(1);
 /// Bindings a seed or a mode may carry at most.
 const MAX_BINDINGS: usize = 16_384;
-/// How often the drop counts are read while enforcing: each read runs tc.
-const DROPS_EVERY: Duration = Duration::from_secs(30);
+/// How often what tc and the socket dropped is read: while enforcing, a read
+/// runs tc.
+const COUNTS_EVERY: Duration = Duration::from_secs(30);
 
 pub struct Config {
     /// The agent's group: only its members are served.
@@ -59,7 +61,7 @@ struct Shape {
 
 struct Server<'a> {
     cfg: &'a Config,
-    capture: Capture,
+    socket: PacketSocket,
     guards: Guards,
     services: Table,
     ports: Vec<Port>,
@@ -69,16 +71,23 @@ struct Server<'a> {
     started_ms: u64,
     /// Each guard's drops, as last read.
     dropped: Vec<(Guard, u64)>,
+    /// The frames the socket had no room for, as last said.
+    lost: u64,
     /// The last failure of each kind, logged once until it changes.
     failed: HashMap<&'static str, String>,
 }
 
 /// Serves `listener` until `stop` is readable.
-pub fn run(cfg: &Config, listener: UnixListener, capture: Capture, stop: RawFd) -> io::Result<()> {
+pub fn run(
+    cfg: &Config,
+    listener: UnixListener,
+    socket: PacketSocket,
+    stop: RawFd,
+) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let mut s = Server {
         cfg,
-        capture,
+        socket,
         guards: Guards::default(),
         services: Table::default(),
         ports: Vec::new(),
@@ -87,23 +96,24 @@ pub fn run(cfg: &Config, listener: UnixListener, capture: Capture, stop: RawFd) 
         enforced: None,
         started_ms: Clock::now().wall_ms,
         dropped: Vec::new(),
+        lost: 0,
         failed: HashMap::new(),
     };
     let mut next_scan = Instant::now();
-    let mut next_drops = Instant::now();
-    let mut buf = vec![0u8; 2048];
+    let mut next_counts = Instant::now();
+    let mut buf = vec![0u8; WHOLE as usize];
     loop {
         if Instant::now() >= next_scan {
             s.maintain();
             next_scan = Instant::now() + cfg.rescan;
         }
-        if Instant::now() >= next_drops {
-            s.read_drops();
-            next_drops = Instant::now() + DROPS_EVERY;
+        if Instant::now() >= next_counts {
+            s.read_counts();
+            next_counts = Instant::now() + COUNTS_EVERY;
         }
         let wait = next_scan.saturating_duration_since(Instant::now());
         let mut fds =
-            [s.capture.fd(), listener.as_raw_fd(), stop].map(|fd| pollfd(fd, libc::POLLIN));
+            [s.socket.fd(), listener.as_raw_fd(), stop].map(|fd| pollfd(fd, libc::POLLIN));
         poll(&mut fds, wait)?;
         let [frames, asked, stopped] = fds.map(|fd| fd.revents != 0);
         if stopped {
@@ -141,7 +151,11 @@ impl Server<'_> {
     fn maintain(&mut self) {
         match ports::scan(&self.cfg.net) {
             Ok(ports) if ports != self.ports => {
-                let watched = self.capture.watch(&ports).err().map(|e| e.to_string());
+                let watched = self
+                    .socket
+                    .filter(&capture::program(&ports))
+                    .err()
+                    .map(|e| e.to_string());
                 self.log_once("capture", watched);
                 self.by_index = ports.iter().map(|p| (p.ifindex, p.clone())).collect();
                 self.ports = ports;
@@ -154,7 +168,13 @@ impl Server<'_> {
         self.services.expire(now.boot_ms);
     }
 
-    fn read_drops(&mut self) {
+    fn read_counts(&mut self) {
+        let lost = self.socket.lost();
+        if lost > self.lost {
+            let n = lost - self.lost;
+            eprintln!("u6e-guard: {n} frames came faster than they are read: not looked at");
+            self.lost = lost;
+        }
         match self.enforcer.dropped() {
             Ok(d) if !d.is_empty() => self.dropped = d,
             Ok(_) => {}
@@ -164,7 +184,7 @@ impl Server<'_> {
 
     fn read_frames(&mut self, buf: &mut [u8]) {
         for _ in 0..BURST {
-            match self.capture.recv(buf) {
+            match self.socket.recv(buf) {
                 Ok(Some(r)) => {
                     let Some(port) = self.by_index.get(&r.ifindex) else {
                         continue;
@@ -327,11 +347,13 @@ mod tests {
             tc: crate::enforce::tests::fake_tc(dir.path(), ""),
             rescan: Duration::from_millis(50),
         };
-        let run = thread::spawn(move || {
-            let capture = Capture::closed();
-            run(&cfg, listener, capture, stop_rx.as_raw_fd())
-        });
+        let run = thread::spawn(move || run(&cfg, listener, silent(), stop_rx.as_raw_fd()));
         (stop_tx, run)
+    }
+
+    /// A packet socket that never has a frame.
+    fn silent() -> PacketSocket {
+        PacketSocket::over(UnixDatagram::unbound().unwrap().into())
     }
 
     fn ask(dir: &TestDir, req: &Request) -> io::Result<Reply> {

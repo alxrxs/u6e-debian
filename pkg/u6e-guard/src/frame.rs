@@ -8,13 +8,10 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use u6e_proto::packet::{ETH_8021AD, ETH_8021Q, ETH_ARP, ETH_IPV4, ETH_IPV6, ICMPV6, TCP, UDP};
+
 use crate::dhcp::{self, Message};
 
-const ETH_ARP: u16 = 0x0806;
-const ETH_IPV4: u16 = 0x0800;
-const ETH_IPV6: u16 = 0x86dd;
-const ETH_8021Q: u16 = 0x8100;
-const ETH_8021AD: u16 = 0x88a8;
 /// IPv6 extension headers: hop-by-hop, routing, fragment, destination.
 pub const HOP_BY_HOP: u8 = 0;
 pub const ROUTING: u8 = 43;
@@ -26,10 +23,8 @@ pub const DESTINATION: u8 = 60;
 /// it reads only on a walk's next step; behind two more not even the
 /// protocol.
 pub const EXT_MAX: usize = 15;
-const TCP: u8 = 6;
-const UDP: u8 = 17;
-pub const ICMPV6: u8 = 58;
-const ROUTER_ADVERTISEMENT: u8 = 134;
+/// The ICMPv6 type.
+pub const ROUTER_ADVERTISEMENT: u8 = 134;
 
 /// A frame of interest, with the MAC that sent it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,12 +176,12 @@ fn ipv4(b: &[u8]) -> Option<What> {
         UDP => {
             let msg = || dhcp::parse(l4.get(8..).unwrap_or_default());
             Some(match (u16_at(l4, 0), u16_at(l4, 2)) {
-                (Some(67), Some(68)) => What::Dhcp {
+                (Some(dhcp::SERVER), Some(dhcp::CLIENT)) => What::Dhcp {
                     src,
                     server: true,
                     msg: msg(),
                 },
-                (Some(68), Some(67)) => What::Dhcp {
+                (Some(dhcp::CLIENT), Some(dhcp::SERVER)) => What::Dhcp {
                     src,
                     server: false,
                     msg: msg(),
@@ -230,7 +225,7 @@ fn ipv6(b: &[u8]) -> Option<What> {
         ICMPV6 if deep => Some(What::Hidden(Hidden::Deep)),
         ICMPV6 if l4.len() < 8 || l4[0] == 0 => Some(What::Hidden(Hidden::Cut)),
         ICMPV6 if l4[0] == ROUTER_ADVERTISEMENT => Some(What::Ra(Ra { ext, ..ra(l4) })),
-        UDP if (u16_at(l4, 0), u16_at(l4, 2)) == (Some(547), Some(546)) => {
+        UDP if (u16_at(l4, 0), u16_at(l4, 2)) == (Some(dhcp::SERVER6), Some(dhcp::CLIENT6)) => {
             Some(What::Dhcp6Server {
                 src,
                 kind: l4.get(8).copied(),

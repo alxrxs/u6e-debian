@@ -23,7 +23,7 @@ use u6e_proto::testing::{ifindex, in_netns, ip, raw, send};
 
 use crate::bindings::Clock;
 
-use crate::capture::Capture;
+use crate::capture;
 use crate::dhcp;
 use crate::enforce::{self, Enforcer};
 use crate::frame::{self, tests::*};
@@ -124,14 +124,14 @@ fn the_guards_read_and_drop_on_a_real_kernel() {
             wifi: true,
         };
         let ports = [port.clone()];
-        let capture = Capture::open().unwrap();
-        capture.watch(&ports).unwrap();
+        let socket = capture::open().unwrap();
+        socket.filter(&capture::program(&ports)).unwrap();
         let (client, out) = (raw("c0"), raw("o1"));
         let read = |g: &mut Guards, at: Clock| {
             let deadline = Instant::now() + Duration::from_millis(300);
             let mut buf = [0u8; 2048];
             while Instant::now() < deadline {
-                match capture.recv(&mut buf).unwrap() {
+                match socket.recv(&mut buf).unwrap() {
                     Some(r) if r.ifindex == port.ifindex => {
                         let f = match r.tag {
                             Some(vid) => Some(frame::Frame {

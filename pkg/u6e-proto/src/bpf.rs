@@ -1,4 +1,4 @@
-//! Classic BPF as the AP's root helpers' packet sockets run it: the opcodes
+//! Classic BPF as the root helpers' packet sockets (`packet`) run it: the opcodes
 //! their programs use, an assembler that resolves labels into the forward
 //! jumps the kernel takes, and an interpreter of that subset, which their
 //! tests run the programs with as the kernel would.

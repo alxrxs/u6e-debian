@@ -149,6 +149,7 @@ The least recently heard entry is evicted for a new one. The whole table at ever
 
 - `clear` runs before serving and after stopping, and fails loudly when `tc` cannot remove the qdiscs and actions, so a guard that is not running drops nothing.
 - Restarted guards forget their seed and mode; the agent hands both back, seed first, so no enforcing mode meets an empty table.
+- Frames of interest that come faster than the guards read them are lost to them (`tc` still drops what it should); the journal says how many, at most every 30 s.
 - A malformed or truncated mDNS message yields what was read whole before the fault, marked incomplete.
 
 ## Tests

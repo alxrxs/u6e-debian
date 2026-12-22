@@ -6,8 +6,8 @@
 //! and (feature `tls`, which includes `digest`) the post-quantum, key-pinned
 //! TLS configuration of the link. `guard`, `shaper` and `capture` are the
 //! AP's own sockets between the agent and its client guards, its rate-limit
-//! helper and its capture helper; `local`, `bpf`, `cmd`, `ecm`, `netdev` and
-//! `nft` are what the AP's root helpers share; `text` cleans what a person reads of
+//! helper and its capture helper; `local`, `bpf`, `cmd`, `ecm`, `netdev`,
+//! `nft` and `packet` are what the AP's root helpers share; `text` cleans what a person reads of
 //! it; `speedtest` is the chunked stream of a speed test's own connection.
 //! Each end opens with the frozen version frame of `version`, so ends of
 //! different protocols tell so before either decodes a message.
@@ -28,6 +28,7 @@ pub mod mac;
 pub mod msg;
 pub mod netdev;
 pub mod nft;
+pub mod packet;
 pub mod shaper;
 pub mod speedtest;
 #[cfg(any(test, feature = "testing"))]

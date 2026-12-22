@@ -73,7 +73,7 @@ fn serve() -> io::Result<()> {
     };
     // What a guard that ended without its last step left behind.
     enforce::clear(&cfg.tc)?;
-    let capture = capture::Capture::open()?;
+    let capture = capture::open()?;
     eprintln!("u6e-guard: reporting only until the controller says otherwise");
     serve::run(&cfg, local::listener()?, capture, stop.as_raw_fd())
 }

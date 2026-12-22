@@ -31,11 +31,11 @@ use u6e_proto::msg::{
     CaptureState, FilterProto,
 };
 use u6e_proto::netdev::wifi_port;
+use u6e_proto::packet::PacketSocket;
 
 use crate::filter;
 use crate::offload::{self, Devs, MIRROR, Paths};
 use crate::pcapng::{self, Direction, ETHERNET, RAW};
-use crate::sock::PacketSocket;
 
 /// A chunk is sent once the next block would take it past this; one block
 /// (a packet of the longest snaplen) fits [`CHUNK_MAX`] whatever.
@@ -44,6 +44,10 @@ const CHUNK_TARGET: usize = 64 << 10;
 const OUT_MAX: usize = 2 * (CHUNK_MAX + 64);
 const FLUSH_EVERY: Duration = Duration::from_secs(1);
 const RESCAN_EVERY: Duration = Duration::from_secs(2);
+/// What each packet socket is to hold for the helper: a burst while it
+/// writes. An AP image's default is 1 MiB, and a plain SO_RCVBUF is capped at
+/// twice net.core.rmem_max (about 416 KiB).
+const RCVBUF: usize = 2 << 20;
 /// How long the agent may take to send its request, and to take the last
 /// frames once the capture ended.
 const AGENT_WAIT: Duration = Duration::from_secs(5);
@@ -182,7 +186,7 @@ pub fn run(cfg: &Config, mut conn: UnixStream, stop: RawFd) -> io::Result<()> {
         req.max_bytes,
         req.snaplen,
         describe(&req.filter),
-        c.ports.rcvbuf() >> 10,
+        c.held >> 10,
         how_said(how)
     );
     let reason = c.serve(stop);
@@ -222,6 +226,8 @@ struct Capture {
     marked: Devs,
     conn: UnixStream,
     ports: PacketSocket,
+    /// The bytes the kernel holds for `ports`.
+    held: usize,
     mirror: Option<PacketSocket>,
     /// The Wi-Fi ports by index, as last looked at.
     names: BTreeMap<u32, String>,
@@ -237,6 +243,15 @@ struct Capture {
     started: Instant,
 }
 
+/// A packet socket for the capture, on the interface `ifindex` or on every
+/// one, and the bytes the kernel holds for it.
+fn socket(ifindex: Option<i32>) -> io::Result<(PacketSocket, usize)> {
+    let s = PacketSocket::open(ifindex)?;
+    s.timestamps()?;
+    let held = s.hold(RCVBUF)?;
+    Ok((s, held))
+}
+
 /// Why the capture ends.
 enum End {
     Size,
@@ -250,10 +265,10 @@ impl Capture {
         mirror_dev: Option<u32>,
         conn: UnixStream,
     ) -> io::Result<Self> {
-        let ports = PacketSocket::open(None)?;
+        let (ports, held) = socket(None)?;
         let mirror = match (how, mirror_dev) {
             (CaptureMechanism::Mirror, Some(i)) => {
-                let s = PacketSocket::open(Some(i as i32))?;
+                let s = socket(Some(i as i32))?.0;
                 s.filter(&filter::mirror(req.mac, &req.filter, req.snaplen))?;
                 Some(s)
             }
@@ -266,6 +281,7 @@ impl Capture {
             marked: Devs::default(),
             conn,
             ports,
+            held,
             mirror,
             names: BTreeMap::new(),
             netdevs: cfg.netdevs,
@@ -532,9 +548,7 @@ impl Capture {
             mechanism: Some(self.how),
             bytes: self.bytes,
             packets: self.packets,
-            dropped: self.drops
-                + self.ports.drops()
-                + self.mirror.as_ref().map_or(0, |m| m.drops()),
+            dropped: self.drops + self.ports.lost() + self.mirror.as_ref().map_or(0, |m| m.lost()),
             reason: reason.into(),
         }
     }
