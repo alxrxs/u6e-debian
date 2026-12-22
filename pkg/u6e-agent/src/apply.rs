@@ -270,7 +270,7 @@ pub struct Apply {
     /// The image's build time: no sequence number at or below it applies.
     floor: Option<u64>,
     /// The time a configuration's validity is judged by
-    /// ([`wificonf::now_ms`]).
+    /// ([`wificonf::synced_ms`]).
     now: fn() -> Option<u64>,
     steer_grace: Duration,
     switch_wait: Duration,
@@ -295,7 +295,7 @@ impl Apply {
             ap,
             last_seq: 0,
             floor,
-            now: wificonf::now_ms,
+            now: wificonf::synced_ms,
             steer_grace: STEER_GRACE,
             switch_wait: SWITCH_WAIT,
         }

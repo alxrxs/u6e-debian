@@ -48,6 +48,8 @@ const QOS_MGMT_SOCKET: &str = "/run/u6e-qos/sock";
 /// synchronized it): until it is, the clock may still be at the image's build
 /// date (the AP has no RTC).
 pub const SYNCHRONIZED: &str = "/run/systemd/timesync/synchronized";
+/// The most a radio's file may be: several times what eight BSSs take, and
+/// three radios' fit in a frame.
 const TEXT_MAX: usize = 64 << 10;
 
 /// The settings whose value hostapd opens as a file or a socket (its
@@ -148,7 +150,7 @@ pub struct Section {
 }
 
 impl Section {
-    /// Every value of `key`, in order.
+    /// Each setting with its values, in the order the file has them.
     fn values(&self) -> BTreeMap<&str, Vec<&str>> {
         let mut m: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for (k, v) in &self.lines {
@@ -287,72 +289,20 @@ pub struct Set {
     pub old: String,
 }
 
-/// How a radio's hostapd file changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Change {
-    Unchanged,
-    /// Settings hostapd applies by `SET`, in place.
-    InPlace(Vec<Set>),
-    /// Only where the radio operates changed.
-    Channel(Target),
-    /// Anything else, and why.
-    Restart(String),
-}
-
-/// What it takes the radio of `band` to go from `old` to `new`; a restart's
-/// reason names the radio or the BSS it is about.
-pub fn classify(band: Band, old: &Conf, new: &Conf) -> Change {
-    let radio = iface(band);
-    let names = |c: &Conf| c.bsss.iter().map(|b| b.iface.clone()).collect::<Vec<_>>();
-    if names(old) != names(new) {
-        return Change::Restart(format!("{radio}: the BSSs changed"));
-    }
-    let (mut sets, mut channel) = (Vec::new(), false);
-    for (i, (o, n)) in old.bsss.iter().zip(&new.bsss).enumerate() {
-        let (ov, nv) = (o.values(), n.values());
-        let keys = ov.keys().chain(nv.keys()).collect::<BTreeSet<_>>();
-        for &key in keys {
-            let (a, b) = (ov.get(key), nv.get(key));
-            if a == b {
-                continue;
-            }
-            match (a.map(Vec::as_slice), b.map(Vec::as_slice)) {
-                (Some([old]), Some([value])) if IN_PLACE.contains(&key) => sets.push(Set {
-                    iface: n.iface.clone(),
-                    key: key.to_owned(),
-                    value: (*value).to_owned(),
-                    old: (*old).to_owned(),
-                }),
-                _ if i == 0 && CHANNEL.contains(&key) && ht_unchanged(key, a, b) => channel = true,
-                _ => return Change::Restart(format!("{}: {key} changed", n.iface)),
-            }
-        }
-    }
-    match (channel, sets.is_empty()) {
-        (false, true) => Change::Unchanged,
-        (false, false) => Change::InPlace(sets),
-        (true, true) => target(band, &new.bsss[0]).map_or_else(
-            || Change::Restart(format!("{radio}: the new channel cannot be told")),
-            Change::Channel,
-        ),
-        (true, false) => {
-            Change::Restart(format!("{radio}: the channel and other settings changed"))
-        }
-    }
-}
-
-/// The helper's verdict on one radio, for the agent, which sees only the
-/// proposed configuration: what it takes, and what it may tell of the
-/// installed one (the in-place settings' old values, whether the channel
-/// moves), none of it secret.
+/// What it takes one radio to go from the installed configuration to the
+/// proposed one. The helper's verdict, for the agent, which sees only the
+/// proposed configuration: it may tell of the installed one the in-place
+/// settings' old values and whether the channel moves, none of it secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Class {
     Unchanged,
+    /// Settings hostapd applies by `SET`, in place.
     InPlace(Vec<Set>),
     /// Only the channel or width changed: to the proposed file's.
     Channel,
     /// Only the transmit power changed.
     Power,
+    /// Anything else, and why; the reason names the radio or the BSS.
     Restart {
         reason: String,
         moved: bool,
@@ -371,19 +321,57 @@ pub fn class(old: &RadioConfig, new: &RadioConfig) -> Result<Class, String> {
             moved: true,
         });
     };
-    let moved = target(new.radio, &old_conf.bsss[0]) != target(new.radio, &new_conf.bsss[0]);
+    let to = target(new.radio, &new_conf.bsss[0]);
+    let moved = target(old.radio, &old_conf.bsss[0]) != to;
+    let restart = |why: &str| Class::Restart {
+        reason: format!("{name}: {why}"),
+        moved,
+    };
+    let (sets, channel) = match changes(name, &old_conf, &new_conf) {
+        Ok(c) => c,
+        Err(reason) => return Ok(Class::Restart { reason, moved }),
+    };
     let power = old.txpower_dbm != new.txpower_dbm;
-    Ok(match classify(new.radio, &old_conf, &new_conf) {
-        Change::Unchanged if power => Class::Power,
-        Change::Unchanged => Class::Unchanged,
-        Change::Restart(reason) => Class::Restart { reason, moved },
-        _ if power => Class::Restart {
-            reason: format!("{name}: the power and other settings changed"),
-            moved,
-        },
-        Change::InPlace(sets) => Class::InPlace(sets),
-        Change::Channel(_) => Class::Channel,
+    Ok(match (sets.is_empty(), channel, power) {
+        (true, false, false) => Class::Unchanged,
+        (true, false, true) => Class::Power,
+        (_, _, true) => restart("the power and other settings changed"),
+        (false, false, false) => Class::InPlace(sets),
+        (false, true, false) => restart("the channel and other settings changed"),
+        (true, true, false) if to.is_none() => restart("the new channel cannot be told"),
+        (true, true, false) => Class::Channel,
     })
+}
+
+/// The in-place settings that differ from `old` to `new`, and whether the
+/// radio's channel settings do; the error, any other setting that does.
+fn changes(radio: &str, old: &Conf, new: &Conf) -> Result<(Vec<Set>, bool), String> {
+    let names = |c: &Conf| c.bsss.iter().map(|b| b.iface.clone()).collect::<Vec<_>>();
+    if names(old) != names(new) {
+        return Err(format!("{radio}: the BSSs changed"));
+    }
+    let (mut sets, mut channel) = (Vec::new(), false);
+    for (i, (o, n)) in old.bsss.iter().zip(&new.bsss).enumerate() {
+        let (ov, nv) = (o.values(), n.values());
+        let keys = ov.keys().chain(nv.keys()).collect::<BTreeSet<_>>();
+        for &key in keys {
+            let (a, b) = (ov.get(key), nv.get(key));
+            if a == b {
+                continue;
+            }
+            match (a.map(Vec::as_slice), b.map(Vec::as_slice)) {
+                (Some([old]), Some([value])) if IN_PLACE.contains(&key) => sets.push(Set {
+                    iface: n.iface.clone(),
+                    key: key.to_owned(),
+                    value: (*value).to_owned(),
+                    old: (*old).to_owned(),
+                }),
+                _ if i == 0 && CHANNEL.contains(&key) && ht_unchanged(key, a, b) => channel = true,
+                _ => return Err(format!("{}: {key} changed", n.iface)),
+            }
+        }
+    }
+    Ok((sets, channel))
 }
 
 /// Whether an `ht_capab` change is one of the 40 MHz secondary channel
@@ -473,7 +461,7 @@ pub fn read_seq(dir: &Path) -> io::Result<u64> {
 /// The time in milliseconds since the Unix epoch, which a signed
 /// configuration's validity is judged by; `None` while the clock is not
 /// synchronized.
-pub fn now_ms() -> Option<u64> {
+pub fn synced_ms() -> Option<u64> {
     if !Path::new(SYNCHRONIZED).exists() {
         return None;
     }
@@ -540,9 +528,10 @@ pub fn stage(dir: &Path, radios: &[RadioConfig]) -> io::Result<Staged> {
 }
 
 impl Staged {
-    /// Renames each staged file over the installed one, then syncs the
-    /// directory: each file is the old one or the new one, whole, whenever
-    /// the AP stops.
+    /// Renames each staged file over the installed one: each is the old one
+    /// or the new one, whole, whenever the helper dies or u6e-wifi reads it.
+    /// (A reboot forgets them all: they live in /run, and the image's
+    /// configuration is back.)
     pub fn commit(mut self) -> io::Result<()> {
         for to in &self.files {
             fs::rename(file::temp_of(to), to)?;
@@ -754,15 +743,30 @@ pub mod tests {
         }
     }
 
-    fn classify5(new: &str) -> Change {
-        classify(Band::B5, &conf(Band::B5, WLAN5), &conf(Band::B5, new))
+    /// What it takes the radio of `band` to go from the text `old` to `new`.
+    fn verdict(band: Band, old: &str, new: &str) -> Class {
+        let config = |text: &str| RadioConfig {
+            radio: band,
+            text: text.into(),
+            txpower_dbm: 20,
+        };
+        class(&config(old), &config(new)).unwrap()
+    }
+
+    fn verdict5(new: &str) -> Class {
+        verdict(Band::B5, WLAN5, new)
+    }
+
+    fn where_to(band: Band, text: &str) -> (u16, u16, u16) {
+        let t = target(band, &conf(band, text).bsss[0]).unwrap();
+        (t.channel, t.width_mhz, t.center_channel)
     }
 
     #[test]
     fn the_same_configuration_or_a_comment_is_unchanged() {
-        assert_eq!(classify5(WLAN5), Change::Unchanged);
+        assert_eq!(verdict5(WLAN5), Class::Unchanged);
         let comment = format!("{WLAN5}# a note\n");
-        assert_eq!(classify5(&comment), Change::Unchanged);
+        assert_eq!(verdict5(&comment), Class::Unchanged);
     }
 
     /// Changes of BSS settings hostapd rereads at each use are set in place,
@@ -771,8 +775,8 @@ pub mod tests {
     fn bss_settings_hostapd_rereads_are_set_in_place() {
         let text = WLAN5.replacen("bss_load_update_period=50", "bss_load_update_period=60", 2);
         let text = edit(&text, "dtim_period=3", "dtim_period=1");
-        let Change::InPlace(sets) = classify5(&text) else {
-            panic!("{:?}", classify5(&text));
+        let Class::InPlace(sets) = verdict5(&text) else {
+            panic!("{:?}", verdict5(&text));
         };
         let got: Vec<(&str, &str, &str, &str)> = sets
             .iter()
@@ -801,12 +805,12 @@ pub mod tests {
     fn a_new_time_zone_is_set_in_place() {
         let zone = |tz: &str| {
             let line = format!("time_advertisement=2\ntime_zone={tz}");
-            conf(Band::B5, &edit(WLAN5, "time_advertisement=2", &line))
+            edit(WLAN5, "time_advertisement=2", &line)
         };
         let (cet, eet) = ("CET-1CEST,M3.5.0,M10.5.0/3", "EET-2EEST,M3.5.0/3,M10.5.0/4");
         assert_eq!(
-            classify(Band::B5, &zone(cet), &zone(eet)),
-            Change::InPlace(vec![Set {
+            verdict(Band::B5, &zone(cet), &zone(eet)),
+            Class::InPlace(vec![Set {
                 iface: "wlan5".into(),
                 key: "time_zone".into(),
                 value: eet.into(),
@@ -815,8 +819,11 @@ pub mod tests {
         );
         let off = edit(WLAN5, "time_advertisement=2", "time_advertisement=0");
         assert_eq!(
-            classify5(&off),
-            Change::Restart("wlan5: time_advertisement changed".into())
+            verdict5(&off),
+            Class::Restart {
+                reason: "wlan5: time_advertisement changed".into(),
+                moved: false
+            }
         );
     }
 
@@ -834,21 +841,13 @@ pub mod tests {
             "he_oper_centr_freq_seg0_idx=42",
         );
         assert_eq!(
-            classify5(&text),
-            Change::Channel(Target {
-                channel: 36,
-                width_mhz: 80,
-                center_channel: 42
-            })
+            (verdict5(&text), where_to(Band::B5, &text)),
+            (Class::Channel, (36, 80, 42))
         );
         let six = edit(WLAN6, "channel=", "channel=33");
         assert_eq!(
-            classify(Band::B6, &conf(Band::B6, WLAN6), &conf(Band::B6, &six)),
-            Change::Channel(Target {
-                channel: 33,
-                width_mhz: 160,
-                center_channel: 47
-            })
+            (verdict(Band::B6, WLAN6, &six), where_to(Band::B6, &six)),
+            (Class::Channel, (33, 160, 47))
         );
         let ht40 = edit(
             WLAN24,
@@ -856,19 +855,18 @@ pub mod tests {
             "ht_capab=[HT40-][LDPC][SHORT-GI-20][SHORT-GI-40][TX-STBC][RX-STBC1]",
         );
         assert_eq!(
-            classify(Band::B24, &conf(Band::B24, WLAN24), &conf(Band::B24, &ht40)),
-            Change::Channel(Target {
-                channel: 13,
-                width_mhz: 40,
-                center_channel: 11
-            })
+            (
+                verdict(Band::B24, WLAN24, &ht40),
+                where_to(Band::B24, &ht40)
+            ),
+            (Class::Channel, (13, 40, 11))
         );
     }
 
     #[test]
     fn anything_else_restarts_and_says_why() {
-        let restart = |text: &str| match classify5(text) {
-            Change::Restart(why) => why,
+        let restart = |text: &str| match verdict5(text) {
+            Class::Restart { reason, .. } => reason,
             other => panic!("{other:?}"),
         };
         assert_eq!(
@@ -979,8 +977,8 @@ pub mod tests {
         assert!(e.contains("at most 8 BSSs"), "{e}");
     }
 
-    /// The AP losing power (or the helper dying) between the write and the
-    /// rename leaves the installed configuration as it was, whole.
+    /// The helper dying between the write and the rename leaves the installed
+    /// configuration as it was, whole.
     #[test]
     fn a_stage_never_committed_leaves_the_installed_configuration() {
         let t = TestDir::new();

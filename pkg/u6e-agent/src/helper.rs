@@ -141,7 +141,7 @@ pub struct Server {
     /// The image's build time: no sequence number at or below it applies.
     pub floor: Option<u64>,
     /// The time a configuration's validity is judged by
-    /// ([`wificonf::now_ms`]).
+    /// ([`wificonf::synced_ms`]).
     pub now: fn() -> Option<u64>,
 }
 
@@ -162,7 +162,7 @@ impl Server {
             signer,
             ap,
             floor,
-            now: wificonf::now_ms,
+            now: wificonf::synced_ms,
         }
     }
 
