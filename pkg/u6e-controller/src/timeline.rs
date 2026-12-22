@@ -7,8 +7,9 @@
 //! entry is whole on its own (where, who, how long), so it reads the same
 //! once the session it belongs to is gone.
 //!
-//! Bounded: a client's entries are kept for [`KEEP`], at most [`PER_CLIENT`]
-//! of them, and [`TOTAL`] over every client, the oldest going first.
+//! Bounded: a client's entries are kept for [`KEEP_MS`], at most
+//! [`PER_CLIENT`] of them, and some [`TOTAL`] over every client, the oldest
+//! going first.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
@@ -16,13 +17,19 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 use u6e_proto::msg::{Band, Guard, StationAuth};
 
+use crate::time::DAY_MS;
+
 /// How long a client's entries are kept.
-pub const KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
+pub const KEEP_MS: u64 = 7 * DAY_MS;
 /// The most entries kept of one client: a client roaming every few minutes
 /// for a week stays within it.
 pub const PER_CLIENT: usize = 2000;
-/// The most entries kept over every client.
+/// The most entries kept over every client: two hundred each of five hundred
+/// clients, some tens of megabytes of the history file.
 pub const TOTAL: usize = 100_000;
+/// How far past it they may run between two prunes: finding the oldest of all
+/// looks at every entry, too much to do for each new one.
+const TOTAL_SLACK: usize = TOTAL / 10;
 
 /// One thing that happened to a client, in milliseconds since the epoch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,7 +239,7 @@ impl Timeline {
 
     /// Adds `entry` of `mac` in its place by time (after the entries of the
     /// same time), dropping the client's oldest past [`PER_CLIENT`], and the
-    /// oldest of all when the total runs well past [`TOTAL`].
+    /// oldest of all when the total runs [`TOTAL_SLACK`] past [`TOTAL`].
     pub fn push(&mut self, mac: [u8; 6], entry: Entry) {
         let list = self.clients.entry(mac).or_default();
         let at = list.partition_point(|e| e.at_ms <= entry.at_ms);
@@ -242,7 +249,7 @@ impl Timeline {
             list.pop_front();
             self.total -= 1;
         }
-        if self.total > TOTAL + TOTAL / 10 {
+        if self.total > TOTAL + TOTAL_SLACK {
             self.cap();
         }
     }
@@ -427,7 +434,7 @@ mod tests {
             for c in 0..120 {
                 t.push(mac(c), lease(now - 1000 + i));
             }
-            assert!(t.total() <= TOTAL + TOTAL / 10);
+            assert!(t.total() <= TOTAL + TOTAL_SLACK);
         }
         t.prune(now);
         assert_eq!(t.total(), TOTAL);

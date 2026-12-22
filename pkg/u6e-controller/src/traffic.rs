@@ -6,8 +6,8 @@
 //!
 //! A flows summary lists each client's largest connections; each one's bytes
 //! since it was last listed go to its far end (address, protocol and port),
-//! named by its reverse DNS when the controller has looked it up (the far
-//! ends a page shows are, as those of the flows a page watches). A
+//! named by its reverse DNS when the controller has looked it up (as it does
+//! those a page shows, and those of the flows a page watches). A
 //! connection first listed when it is older than the time since its AP's
 //! previous summary had bytes before it was listed that the volumes counted
 //! but no destination did: those stay "other", and only what it moves from
@@ -26,7 +26,8 @@
 //! file (`traffic_path`, as `store` keeps it: it says where people go
 //! online) whenever it changed and when the controller stops.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::IpAddr;
 use std::path::Path;
@@ -35,7 +36,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use u6e_proto::mac;
-use u6e_proto::msg::{Flows, Snapshot};
+use u6e_proto::msg::{Flows, Snapshot, Station};
 
 use crate::names::Name;
 use crate::room::make_room;
@@ -43,12 +44,19 @@ use crate::state::Shared;
 use crate::store::StateFile;
 use crate::time::{DAY_MS, HOUR_MS, now_ms, unix_ms};
 
+/// As long as the timelines beside it go back.
 pub const DAYS: usize = 7;
+/// Several times what the access points of one site serve in a day.
 pub const CLIENTS: usize = 512;
-/// The destinations kept of a client's day, and those the UI shows.
-pub const DESTS_KEPT: usize = 40;
+/// The destinations the UI shows of a client's day, and of all its days; and
+/// those kept, twice as many, as one small on every day may be among the
+/// largest over them all.
 pub const DESTS_SHOWN: usize = 20;
+pub const DESTS_KEPT: usize = 2 * DESTS_SHOWN;
+/// Room for every client kept with a few times what a summary lists of it.
 pub const CONNS: usize = 16_384;
+/// A connection unlisted for this long is over, or too small to matter; its
+/// counters would only stand for a later one on the same addresses.
 pub const CONN_IDLE_MS: u64 = 15 * 60 * 1000;
 /// What a summary's interval is allowed to run over, the link's delays.
 const SLACK_MS: u64 = 5000;
@@ -69,6 +77,17 @@ impl Bytes {
 
     fn total(self) -> u64 {
         self.up.saturating_add(self.down)
+    }
+
+    /// What a counter that stands here counted since it stood at `before`:
+    /// all of it if it went back, as only a new one does.
+    fn since(self, before: Bytes) -> Bytes {
+        let up = self.up.checked_sub(before.up);
+        let down = self.down.checked_sub(before.down);
+        match (up, down) {
+            (Some(up), Some(down)) => Bytes { up, down },
+            _ => self,
+        }
     }
 }
 
@@ -183,21 +202,14 @@ impl Traffic {
         let at_ms = unix_ms(at);
         let gap_s = at.duration_since(then).map_or(0, |d| d.as_secs());
         for st in &now.stations {
+            let counted = |st: &Station| Bytes {
+                up: st.rx_bytes,
+                down: st.tx_bytes,
+            };
             let bytes = match prev.stations.iter().find(|p| p.mac == st.mac) {
-                Some(p) if st.rx_bytes >= p.rx_bytes && st.tx_bytes >= p.tx_bytes => Bytes {
-                    up: st.rx_bytes - p.rx_bytes,
-                    down: st.tx_bytes - p.tx_bytes,
-                },
-                // Counters that went back, or a station that associated
-                // since the previous snapshot: all it counted is new.
-                Some(_) => Bytes {
-                    up: st.rx_bytes,
-                    down: st.tx_bytes,
-                },
-                None if u64::from(st.connected_s) <= gap_s + SLACK_MS / 1000 => Bytes {
-                    up: st.rx_bytes,
-                    down: st.tx_bytes,
-                },
+                Some(p) => counted(st).since(counted(p)),
+                // It associated since the previous snapshot.
+                None if u64::from(st.connected_s) <= gap_s + SLACK_MS / 1000 => counted(st),
                 None => continue,
             };
             if bytes.total() == 0 {
@@ -240,11 +252,7 @@ impl Traffic {
                     down: fl.rx_bytes,
                 };
                 let new = match self.conns.get(&key) {
-                    Some(s) if now.up >= s.bytes.up && now.down >= s.bytes.down => Bytes {
-                        up: now.up - s.bytes.up,
-                        down: now.down - s.bytes.down,
-                    },
-                    Some(_) => now,
+                    Some(s) => now.since(s.bytes),
                     None => match interval {
                         Some(i) if u64::from(fl.age_s) * 1000 <= i + SLACK_MS => now,
                         _ => Bytes::default(),
@@ -418,21 +426,12 @@ fn week(c: &Client, now_ms: u64) -> impl Iterator<Item = &Day> {
     c.days.iter().filter(move |d| d.day + DAYS as u64 > today)
 }
 
-/// The far ends the view of `mac` at `now_ms` shows: each day's largest and
-/// the largest over the days.
-pub fn shown(t: &Traffic, mac: &[u8; 6], now_ms: u64) -> Vec<IpAddr> {
-    let Some(c) = t.of(mac) else {
-        return Vec::new();
-    };
-    let mut ips: Vec<IpAddr> = Vec::new();
-    for d in week(c, now_ms) {
-        let mut dests: Vec<&Dest> = d.dests.iter().collect();
-        dests.sort_by_key(|x| std::cmp::Reverse(x.bytes.total()));
-        ips.extend(dests.iter().take(DESTS_SHOWN).map(|x| x.end.ip));
-    }
-    ips.sort_unstable();
-    ips.dedup();
-    ips
+/// The largest destinations of `d`, as many as are shown.
+fn largest(d: &Day) -> Vec<&Dest> {
+    let mut dests: Vec<&Dest> = d.dests.iter().collect();
+    dests.sort_by_key(|x| Reverse(x.bytes.total()));
+    dests.truncate(DESTS_SHOWN);
+    dests
 }
 
 /// A far end over the days: its name, its bytes and each day's.
@@ -441,6 +440,33 @@ struct Over<'a> {
     name: Option<&'a str>,
     bytes: Bytes,
     days: Vec<(u64, u64)>,
+}
+
+/// The largest destinations of `c` over the days, as many as are shown.
+fn largest_over(c: &Client, now_ms: u64) -> Vec<(End, Over<'_>)> {
+    let mut all: BTreeMap<End, Over> = BTreeMap::new();
+    for d in week(c, now_ms) {
+        for x in &d.dests {
+            let e = all.entry(x.end).or_default();
+            e.name = x.name.as_deref().or(e.name);
+            e.bytes.add(x.bytes);
+            e.days.push((d.day * DAY_MS, x.bytes.total()));
+        }
+    }
+    let mut top: Vec<_> = all.into_iter().collect();
+    top.sort_by_key(|(_, o)| Reverse(o.bytes.total()));
+    top.truncate(DESTS_SHOWN);
+    top
+}
+
+/// The addresses of the far ends the view of `mac` at `now_ms` shows.
+pub fn shown(t: &Traffic, mac: &[u8; 6], now_ms: u64) -> BTreeSet<IpAddr> {
+    let Some(c) = t.of(mac) else {
+        return BTreeSet::new();
+    };
+    let days = week(c, now_ms).flat_map(largest).map(|d| d.end.ip);
+    let top = largest_over(c, now_ms).into_iter().map(|(end, _)| end.ip);
+    days.chain(top).collect()
 }
 
 /// The view `/api/clients/{mac}/traffic` serves at `now_ms`: each day's of
@@ -453,47 +479,34 @@ pub fn view(t: &Traffic, mac: &[u8; 6], now_ms: u64, look: &dyn Look, destinatio
     let Some(c) = t.of(mac) else {
         return json!({ "days": [], "top": [], "destinations": destinations });
     };
-    let days: Vec<Value> = week(c, now_ms)
-        .map(|d| {
-            let mut dests: Vec<&Dest> = d.dests.iter().collect();
-            dests.sort_by_key(|x| std::cmp::Reverse(x.bytes.total()));
-            let hours: Vec<Value> = (d.hours.iter())
-                .map(|(h, b)| json!([d.day * DAY_MS + u64::from(*h) * HOUR_MS, b.up, b.down]))
-                .collect();
-            let (v, o) = (d.volume(), d.other());
-            json!({
-                "day": d.day * DAY_MS,
-                "up": v.up,
-                "down": v.down,
-                "other_up": o.up,
-                "other_down": o.down,
-                "hours": hours,
-                "dests": dests.iter().take(if destinations { DESTS_SHOWN } else { 0 })
-                    .map(|x| dest_json(x.end, x.name.as_deref(), x.bytes, look))
-                    .collect::<Vec<_>>(),
-            })
+    let days = week(c, now_ms).map(|d| {
+        let hours = d.hours.iter();
+        let hours = hours.map(|(h, b)| (d.day * DAY_MS + u64::from(*h) * HOUR_MS, b.up, b.down));
+        let dests = if destinations { largest(d) } else { Vec::new() };
+        let dests = dests.iter();
+        let dests = dests.map(|x| dest_json(x.end, x.name.as_deref(), x.bytes, look));
+        let (v, o) = (d.volume(), d.other());
+        json!({
+            "day": d.day * DAY_MS,
+            "up": v.up,
+            "down": v.down,
+            "other_up": o.up,
+            "other_down": o.down,
+            "hours": hours.collect::<Vec<_>>(),
+            "dests": dests.collect::<Vec<_>>(),
         })
-        .collect();
-    let mut all: BTreeMap<End, Over> = BTreeMap::new();
-    for d in week(c, now_ms) {
-        for x in &d.dests {
-            let e = all.entry(x.end).or_default();
-            e.name = x.name.as_deref().or(e.name);
-            e.bytes.add(x.bytes);
-            e.days.push((d.day * DAY_MS, x.bytes.total()));
-        }
-    }
-    let mut top: Vec<_> = all.into_iter().collect();
-    top.sort_by_key(|(_, o)| std::cmp::Reverse(o.bytes.total()));
-    let shown = if destinations { DESTS_SHOWN } else { 0 };
-    let top: Vec<Value> = (top.into_iter().take(shown))
-        .map(|(end, o)| {
-            let mut v = dest_json(end, o.name, o.bytes, look);
-            v["days"] = o.days.iter().map(|(d, b)| json!([d, b])).collect();
-            v
-        })
-        .collect();
-    json!({ "days": days, "top": top, "destinations": destinations })
+    });
+    let top = destinations.then(|| largest_over(c, now_ms));
+    let top = top.into_iter().flatten().map(|(end, o)| {
+        let mut v = dest_json(end, o.name, o.bytes, look);
+        v["days"] = json!(o.days);
+        v
+    });
+    json!({
+        "days": days.collect::<Vec<_>>(),
+        "top": top.collect::<Vec<_>>(),
+        "destinations": destinations,
+    })
 }
 
 #[cfg(test)]
@@ -502,7 +515,7 @@ mod tests {
     use std::fs;
     use std::net::Ipv4Addr;
     use std::time::{Duration, UNIX_EPOCH};
-    use u6e_proto::msg::{ClientFlows, Flow, RateMode, Station};
+    use u6e_proto::msg::{ClientFlows, Flow, RateMode};
     use u6e_proto::testing::TestDir;
 
     const MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
@@ -806,6 +819,39 @@ mod tests {
         t.dirty = false;
         t.prune(later);
         assert!(!t.dirty);
+    }
+
+    /// A far end that no day shows, among twenty larger, may be the largest
+    /// over the days: it is looked up as the days' are.
+    #[test]
+    fn every_far_end_shown_is_looked_up() {
+        let mut t = Traffic::default();
+        let end = |last| End {
+            ip: far(last),
+            proto: 6,
+            port: 443,
+        };
+        for day in 0..2u8 {
+            let now = T0 + u64::from(day) * DAY_MS;
+            let d = t.day(MAC, now);
+            for i in 0..DESTS_SHOWN as u8 {
+                add_dest(d, end(1 + day * 100 + i), None, b(100, 0));
+            }
+            add_dest(d, end(250), None, b(90, 0));
+        }
+        let now = T0 + DAY_MS;
+        let v = view(&t, &MAC, now, &Lan, true);
+        let listed = |l: &Value| -> Vec<IpAddr> {
+            let l = l.as_array().unwrap().iter();
+            l.map(|d| d["ip"].as_str().unwrap().parse().unwrap())
+                .collect()
+        };
+        let days = v["days"].as_array().unwrap();
+        let days = days.iter().flat_map(|d| listed(&d["dests"]));
+        let top = listed(&v["top"]);
+        assert_eq!(top[0], far(250));
+        let all: BTreeSet<IpAddr> = days.chain(top).collect();
+        assert_eq!(shown(&t, &MAC, now), all);
     }
 
     #[test]

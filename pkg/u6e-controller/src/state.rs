@@ -2080,7 +2080,7 @@ impl State {
 
     /// Of `shown`, the far ends a page shows, those to look up now, marked
     /// as in flight.
-    pub fn shown_due(&mut self, shown: Vec<IpAddr>, now: Instant) -> Vec<IpAddr> {
+    pub fn shown_due(&mut self, shown: BTreeSet<IpAddr>, now: Instant) -> Vec<IpAddr> {
         self.names.due(shown, now)
     }
 

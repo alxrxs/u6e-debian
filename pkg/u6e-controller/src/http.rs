@@ -334,7 +334,7 @@ async fn api_traffic(Ext(web): Ext<Web>, Path(m): Path<String>, req: HeaderMap) 
         let shown = if admin {
             traffic::shown(&s.traffic, &m, now)
         } else {
-            Vec::new()
+            Default::default()
         };
         (view, s.shown_due(shown, Instant::now()))
     };
