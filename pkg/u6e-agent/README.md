@@ -111,7 +111,7 @@ The identity is the client's own text. Keys hostapd prints before the identity k
 
 All of a command is checked before hostapd is told anything: the address must be a station's, associated with a BSS of this access point as hostapd has it at that moment, and a steer target must be a BSS of the latest 802.11k round, of the station's SSID.
 
-A client is asked to move only if it said when it associated that it supports BSS transition management; the standard forbids asking any other. An Agile Multiband client is not asked to move to a channel it reported as one it cannot operate on (preference 0 in its non-preferred channel report); one it only ranks low is allowed. A steer this rules out, forced or not, fails with the reason, and nothing is sent. The same rules hold for the clients steered before a [live configuration](#live-wi-fi-configuration) restarts the Wi-Fi, each to the best target left for it.
+A client is asked to move only if it said when it associated that it supports BSS transition management; the standard forbids asking any other. An Agile Multiband client is not asked to move to a channel it reported as one it cannot operate on (preference 0 in its non-preferred channel report); one it only ranks low is allowed. A steer this rules out, forced or not, fails with the reason, and nothing is sent. The same rules hold for the clients steered before a [live configuration](#live-wi-fi-configuration) restarts the Wi-Fi, each to the other access points' BSSs of its SSID on its band, or else on another.
 
 | Command | Behaviour |
 |---|---|

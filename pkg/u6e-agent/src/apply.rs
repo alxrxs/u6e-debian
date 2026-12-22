@@ -17,7 +17,7 @@
 //! the helper sets; anything else, and a move onto a DFS channel that needs
 //! a radar check (CAC) first, which hostapd runs as it starts, a restart of
 //! u6e-wifi by the helper, after every client that can be is asked to move to
-//! the other AP.
+//! another AP.
 //! hostapd's own reloads would not do: RELOAD re-reads no file and
 //! deauthenticates every station of the radio; RELOAD_CONFIG re-reads it but
 //! deauthenticates the stations of every BSS without an unchanged
@@ -551,9 +551,9 @@ impl Apply {
         }
     }
 
-    /// Asks every client of `last` that may be asked (`steer`) to move to the
-    /// other AP's BSS of its SSID, of its band if there is one; the number
-    /// asked.
+    /// Asks every client of `last` that may be asked (`steer`) to move to
+    /// another AP's BSS of its SSID, of its band if there is one: whichever of
+    /// them it hears, which the agent cannot tell. The number asked.
     fn steer_all(&mut self, last: Option<&Snapshot>) -> usize {
         let Some(s) = last else { return 0 };
         let targets = crate::lock(&self.targets).clone();
@@ -575,13 +575,14 @@ impl Apply {
             let Some(client) = steer::Client::read(&answer, sta.mac) else {
                 continue;
             };
-            let req = targets
+            let (near, far): (Vec<_>, Vec<_>) = targets
                 .iter()
                 .filter(|t| t.ssid == own.ssid && !ours.contains(&t.nr.bssid))
-                .filter_map(|t| Some((t.nr.op_class, client.request(&t.nr, true).ok()?)))
-                .max_by_key(|&(class, _)| Band::of_class(class) == band);
-            if let Some((_, req)) = req {
-                asked += usize::from(ask(&mut self.hostapd, &bss.ifname, &req).is_ok());
+                .map(|t| t.nr)
+                .partition(|nr| Band::of_class(nr.op_class) == band);
+            let req = client.request(&near, true);
+            if let Ok(req) = req.or_else(|_| client.request(&far, true)) {
+                asked += usize::from(self.hostapd.command(&bss.ifname, &req).is_ok());
             }
         }
         asked
@@ -1300,10 +1301,12 @@ mod tests {
     }
 
     /// Anything else restarts u6e-wifi, the clients first asked to move to
-    /// the other AP's BSS of their SSID and band.
+    /// one of the other APs' BSSs of their SSID and band.
     #[test]
     fn anything_else_restarts_after_steering_the_clients() {
         let mut r = Rig::new();
+        let third = target("73736964", "02000000003500000000809b0e");
+        r.apply.targets.lock().unwrap().push(third);
         let new = with5(&edit(WLAN5, "ssid=", "ssid=other"), 20);
         let done = r.run(signed(1, new.clone()));
         assert!(done.ok, "{}", done.detail);
@@ -1313,9 +1316,20 @@ mod tests {
             "restart (wlan5: ssid changed), 1 of 1 clients steered first: installed and restarted"
         );
         let reqs = r.requests();
-        assert!(
-            reqs[0].starts_with("wlan5 BSS_TM_REQ 02:00:00:00:00:01 neighbor=02:00:00:00:00:25,"),
-            "{reqs:?}"
+        let asked: Vec<&str> = reqs[0]
+            .split(' ')
+            .take(5)
+            .map(|w| &w[..w.len().min(26)])
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                "wlan5",
+                "BSS_TM_REQ",
+                "02:00:00:00:00:01",
+                "neighbor=02:00:00:00:00:25",
+                "neighbor=02:00:00:00:00:35"
+            ]
         );
         assert_eq!(r.helper(), "restart\n");
         assert_eq!(r.installed(), new);

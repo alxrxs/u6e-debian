@@ -198,7 +198,7 @@ impl Commands {
                     return Err("the target serves another SSID".into());
                 }
                 let client = steer::Client::read(&answer, mac).ok_or(NOT_HERE)?;
-                self.steer(&iface, mac, &client.request(&target.nr, force)?, force)
+                self.steer(&iface, mac, &client.request(&[target.nr], force)?, force)
             }
         }
     }

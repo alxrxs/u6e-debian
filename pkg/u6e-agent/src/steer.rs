@@ -18,6 +18,9 @@ const STEER_TBTT: u16 = 100;
 /// from coming back to it, from the request on: past the disassociation, with
 /// time to join the target.
 const RETRY_DELAY_S: u16 = 30;
+/// The most candidates a request names: as many channels as a client can
+/// look for before it is disassociated.
+const CANDIDATES_MAX: usize = 8;
 
 /// An associated client, and what it said about being steered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,16 +59,17 @@ impl Client {
         })
     }
 
-    /// The request to move to `to`, or why the client may not be asked.
+    /// The request to move to one of `to`, the client's choice, or why it may
+    /// not be asked.
     ///
-    /// It names `to` as the one candidate, most preferred (its BSS Transition
-    /// Candidate Preference subelement, 255), every other BSS excluded
-    /// (abridged). No disassociation is imminent, so a client that declines
+    /// It names those of `to` the client can operate on as the candidates, all
+    /// most preferred (their BSS Transition Candidate Preference subelement,
+    /// 255), every other BSS excluded (abridged). No disassociation is imminent, so a client that declines
     /// stays, unless `force`: then hostapd disassociates it after
     /// [`STEER_TBTT`]. An MBO client is owed a transition reason, and with a
     /// disassociation the time it stays away (Agile Multiband 3.5.2). The
     /// reason is 0, unspecified: the agent is not told the operator's.
-    pub fn request(&self, to: &Element, force: bool) -> Result<String, String> {
+    pub fn request(&self, to: &[Element], force: bool) -> Result<String, String> {
         // An AP shall not send one unasked to any other (IEEE Std
         // 802.11-2024, 11.21.7.3).
         if !self.btm {
@@ -73,10 +77,32 @@ impl Client {
         }
         // Nor steer an MBO client to a channel it cannot operate on (Agile
         // Multiband 3.2).
-        if self.non_operable.iter().any(|&(c, ch)| covers(c, ch, to)) {
-            return Err(format!(
-                "the client reported that it cannot operate on channel {} (operating class {})",
-                to.channel, to.op_class
+        let can = |to: &&Element| !self.non_operable.iter().any(|&(c, ch)| covers(c, ch, to));
+        let candidates: String = to
+            .iter()
+            .filter(can)
+            .take(CANDIDATES_MAX)
+            .map(|to| {
+                format!(
+                    " neighbor={},0x{:08x},{},{},{},0301ff",
+                    mac::format(to.bssid),
+                    to.bssid_info,
+                    to.op_class,
+                    to.channel,
+                    to.phy_type,
+                )
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Err(to.first().map_or_else(
+                || "there is no other BSS to move to".into(),
+                |to| {
+                    format!(
+                        "the client reported that it cannot operate on channel {} \
+                         (operating class {})",
+                        to.channel, to.op_class
+                    )
+                },
             ));
         }
         let mut more = String::new();
@@ -87,14 +113,8 @@ impl Client {
             more += &format!(" mbo=0:{}", if force { RETRY_DELAY_S } else { 0 });
         }
         Ok(format!(
-            "BSS_TM_REQ {} neighbor={},0x{:08x},{},{},{},0301ff pref=1 abridged=1 \
-             valid_int={STEER_TBTT}{more}",
+            "BSS_TM_REQ {}{candidates} pref=1 abridged=1 valid_int={STEER_TBTT}{more}",
             mac::format(self.mac),
-            mac::format(to.bssid),
-            to.bssid_info,
-            to.op_class,
-            to.channel,
-            to.phy_type,
         ))
     }
 }
@@ -164,12 +184,12 @@ mod tests {
             ("", false),
         ] {
             for force in [false, true] {
-                let got = client(lines).request(&target(), force);
+                let got = client(lines).request(&[target()], force);
                 assert_eq!(got.is_ok(), asked, "{lines:?}: {got:?}");
             }
         }
         assert_eq!(
-            client("").request(&target(), false).unwrap_err(),
+            client("").request(&[target()], false).unwrap_err(),
             "the client does not support BSS transition management"
         );
         assert_eq!(Client::read("FAIL\n", STA), None);
@@ -180,7 +200,7 @@ mod tests {
     #[test]
     fn an_mbo_client_gets_the_attributes_it_is_owed() {
         let mbo = |lines: &str, force| {
-            let req = client(lines).request(&target(), force).unwrap();
+            let req = client(lines).request(&[target()], force).unwrap();
             let attrs = req.split(' ').find_map(|w| w.strip_prefix("mbo="))?;
             let (reason, delay) = attrs.split_once(':')?;
             Some((reason.to_owned(), delay.parse::<u32>().unwrap()))
@@ -199,6 +219,31 @@ mod tests {
         }
     }
 
+    /// Of several targets the client may take any it can operate on.
+    #[test]
+    fn a_request_names_every_target_the_client_can_take() {
+        let on = |last, channel| Element {
+            bssid: [2, 0, 0, 0, 0, last],
+            channel,
+            ..target()
+        };
+        let c = client("ext_capab=000008\nnon_pref_chan[0]=125:0:0:149\n");
+        let named = |to: &[Element]| -> Vec<String> {
+            let req = c.request(to, true).unwrap();
+            let words = req.split(' ').filter_map(|w| w.strip_prefix("neighbor="));
+            words.map(|w| w[..17].to_owned()).collect()
+        };
+        assert_eq!(
+            named(&[on(1, 36), on(2, 149), on(3, 157)]),
+            ["02:00:00:00:00:01", "02:00:00:00:00:03"]
+        );
+        assert_eq!(named(&vec![on(1, 36); 30]).len(), CANDIDATES_MAX);
+        assert_eq!(
+            c.request(&[], true).unwrap_err(),
+            "there is no other BSS to move to"
+        );
+    }
+
     /// A target on a channel the client reported with preference 0 is
     /// refused, forced or not; one it only ranked low, or did not list, is
     /// not.
@@ -215,7 +260,8 @@ mod tests {
                 lines += &format!("non_pref_chan[{i}]={r}\n");
             }
             let c = client(&(lines + "ext_capab=000008\n"));
-            let got = [false, true].map(|force| c.request(to, force).is_err());
+            let got =
+                [false, true].map(|force| c.request(std::slice::from_ref(to), force).is_err());
             assert_eq!(got[0], got[1], "{reports:?}");
             got[0]
         };
@@ -258,7 +304,7 @@ mod tests {
         assert!(refused(&["81:1:0:1", "125:0:0:149"], &target()));
         let c = client("ext_capab=000008\nnon_pref_chan[0]=125:0:0:149\n");
         assert_eq!(
-            c.request(&target(), false).unwrap_err(),
+            c.request(&[target()], false).unwrap_err(),
             "the client reported that it cannot operate on channel 149 (operating class 128)"
         );
     }
