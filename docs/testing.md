@@ -10,7 +10,7 @@ The tools in `test/` drive a separate Linux machine with a Wi-Fi card (the test 
 
 | Tool | What it does |
 |---|---|
-| `test/join.sh "<SSID>" [<BSSID>]` | Joins a network as its kind requires, gets an address, pings the gateway 20 times, and reports the association, connects, disconnects and unprotected beacons. `KEYS=1` also prints the beacon protection key. |
+| `test/join.sh "<SSID>" [<BSSID>]` | Joins a network as its kind requires, gets an address, pings the gateway 20 times, and reports the association, connects, disconnects and unprotected beacons; it fails when the gateway never answered. `KEYS=1` also prints the beacon protection key. |
 | `test/sniff.sh <MHz> <width> [<center MHz>] <seconds> <out.pcap>` | Captures on the test client's card in monitor mode for that long, then returns it to managed mode. The arguments are `iw`'s `set freq` ones, for example `5745 80 5775`. |
 | `test/bip-verify.py <pcap> <BSSID> <key>` | Checks the beacon protection signature (BIP-CMAC-128, IEEE 802.11-2024 §12.5.3) of every beacon of a BSS in a capture. |
 | `U6E_AP=<ap> test/oce-retry.sh <interface> [<count>]` | Counts how many times a radio sends an unacknowledged probe response and action frame (OCE allows at most 3 retries of a probe response). |

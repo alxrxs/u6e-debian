@@ -2,8 +2,9 @@
 # Join one of the site's SSIDs from the test client as its kind requires (sae:
 # FT-SAE/SAE, with SAE-PK required for an sae-pk SSID; ent: FT-EAP/EAP-SHA256
 # with wifi_test_eap's account; psk-mab: WPA2-PSK; owe: OWE), get an address,
-# ping the gateway 20 times, and report what the supplicant saw. PMF kinds enforce beacon protection, so a beacon that fails
-# its MIC shows as a disconnect.
+# ping the gateway 20 times, and report what the supplicant saw; exits 1 when
+# the gateway never answered. PMF kinds enforce beacon protection, so a beacon
+# that fails its MIC shows as a disconnect.
 #   test/join.sh "<SSID>" [<BSSID>]
 # KEYS=1 also prints the BIGTK (key ID and key), for test/bip-verify.py.
 set -uo pipefail
@@ -32,21 +33,25 @@ done
 	echo '}'
 } | client 'sudo sh -c "umask 077; cat > /run/u6e-test.conf"'
 [ "$kind" != ent ] || wifi_eap_ca | client 'sudo sh -c "umask 077; cat > /run/u6e-test-ca.pem"'
-# The log holds the keys (-K) while the test runs; it is deleted at the end.
+# The log holds the keys (-K) while the test runs, so it is root's alone, and
+# goes with the rest however the test ends. A join has 30 seconds.
 client "N='sudo ip netns exec $TEST_NETNS'; I=$TEST_IFACE
-sudo rm -f /run/u6e-test.log
-\$N $TEST_SUPPLICANT -B -dd -K -i \$I -c /run/u6e-test.conf -P /run/u6e-test.pid -t -f /run/u6e-test.log || {
-	echo 'wpa_supplicant did not start'; sudo rm -f /run/u6e-test.conf /run/u6e-test-ca.pem /run/u6e-test.log; exit 1; }
-sleep 15
+trap 'sudo pkill -F /run/u6e-test.pid 2>/dev/null; \$N ip addr flush dev \$I
+	sudo rm -f /run/u6e-test.conf /run/u6e-test-ca.pem /run/u6e-test.log' EXIT
+trap 'exit 1' HUP INT PIPE TERM
+wpa_status() { \$N wpa_cli -p /run/wpa_supplicant -i \$I status; }
+sudo install -m 600 /dev/null /run/u6e-test.log
+\$N $TEST_SUPPLICANT -B -dd -K -i \$I -c /run/u6e-test.conf -P /run/u6e-test.pid -t -f /run/u6e-test.log ||
+	{ echo 'wpa_supplicant did not start'; exit 1; }
+for _ in \$(seq 30); do wpa_status | grep -qx wpa_state=COMPLETED && break; sleep 1; done
 \$N ip addr flush dev \$I
 \$N timeout 15 dhcpcd -4 -1 -w \$I >/dev/null 2>&1
 echo \"address: \$(\$N ip -4 -br addr show \$I | awk '{print \$3}')\"
 gw=\$(\$N ip route | awk '/default/ {print \$3; exit}')
-[ -z \"\$gw\" ] || \$N ping -c 20 -W 2 \$gw | grep 'packet loss'
-\$N wpa_cli -p /run/wpa_supplicant -i \$I status | grep -E '^(wpa_state|bssid|freq|key_mgmt|pairwise_cipher)=' | tr '\n' ' '; echo
+rc=1
+[ -z \"\$gw\" ] || { \$N ping -q -c 20 -W 2 \$gw && rc=0; }
+wpa_status | grep -E '^(wpa_state|bssid|freq|key_mgmt|pairwise_cipher)=' | tr '\n' ' '; echo
 echo \"connects \$(sudo grep -c CTRL-EVENT-CONNECTED /run/u6e-test.log) disconnects \$(sudo grep -c CTRL-EVENT-DISCONNECTED /run/u6e-test.log) unprotected beacons \$(sudo grep -c UNPROT-BEACON /run/u6e-test.log)\"
 [ '${KEYS:-0}' = 0 ] || sudo sed -n 's/.*BIGTK in EAPOL-Key - hexdump(len=[0-9]*): //p' /run/u6e-test.log | tail -1 |
-	awk '{k=\"\"; for (i = 15; i <= NF; i++) k = k \$i; print \"BIGTK key ID\", strtonum(\"0x\" \$7), \"key\", k}'
-sudo kill \$(cat /run/u6e-test.pid)
-\$N ip addr flush dev \$I
-sudo rm -f /run/u6e-test.conf /run/u6e-test-ca.pem /run/u6e-test.log"
+	awk '{k=\"\"; for (i = 15; i <= NF; i++) k = k \$i; print \"BIGTK key ID\", \$7 + 0, \"key\", k}'
+exit \$rc"
