@@ -7,10 +7,11 @@
 # reads. One fw_setenv batch (a single write of the 64 KiB SPI-NOR env) then
 # arms a bootcmd_real that disarms itself (U-Boot's only saveenv), reads the
 # payloads, CRC-gates them and bootz's the first one.
-# Usage: go8.sh <zImage> <dtb-with-initrd-props> <initrd> [<arm64 Image>]
-#   armv7: the zImage is the kernel. arm64: the zImage is shim/shim.bin, which
-#   has the TZ monitor enter the Image (loaded at KERNEL64_ADDR) in AArch64.
+# Usage: go8.sh <shim.bin> <dtb-with-initrd-props> <initrd> <arm64 Image>
+#   U-Boot boots shim/shim.bin as a zImage; it has the TZ monitor enter the
+#   Image (loaded at KERNEL64_ADDR) in AArch64.
 set -euo pipefail
+: "${4:?go8.sh <shim.bin> <dtb> <initrd> <Image>}"
 . "$(dirname "$0")/lib.sh"
 ZIMG_ADDR=0x44000000   # 128M window 0x40000000: AUTO_ZRELADDR -> kernel at 0x40008000
 DTB_ADDR=0x47f00000
@@ -50,13 +51,12 @@ for o in range(0, len(d), c): print(hashlib.sha256(d[o:o + c]).hexdigest())' "$w
 	mapfile -t have < <(staged_hashes "$n" "$chunks")
 	[ "${want[*]}" = "${have[*]}" ] || { echo "$n: verify failed"; exit 1; }
 	ino=$(ap -n "ls -i $STAGE/$n" | awk '{print $1}')
-	T=300 python3 -I "$here/ext4map.py" "$ino" "${STOCK_SSH[@]}" -n "$U6E_STOCK" > "$work/map_$n"
+	timeout 300 python3 -I "$here/ext4map.py" "$ino" "${STOCK_SSH[@]}" -n "$U6E_STOCK" > "$work/map_$n"
 	echo "$n: $((written * CHUNK / 1024)) of $((chunks * CHUNK / 1024)) KiB written, $(grep -c ^EXT "$work/map_$n") extent(s)"
 }
-stage u6e.zimg "$1"; stage u6e.dtb "$2"; stage u6e.initrd "$3"
-[ -n "${4:-}" ] && stage u6e.k64 "$4"
+stage u6e.zimg "$1"; stage u6e.dtb "$2"; stage u6e.initrd "$3"; stage u6e.k64 "$4"
 
-python3 -I - "$work" "$1" "$2" "$3" "${4:-}" "$ZIMG_ADDR" "$DTB_ADDR" "$INITRD_ADDR" "$KERNEL64_ADDR" "$CRC_SCRATCH" <<'PY'
+python3 -I - "$work" "$@" "$ZIMG_ADDR" "$DTB_ADDR" "$INITRD_ADDR" "$KERNEL64_ADDR" "$CRC_SCRATCH" <<'PY'
 import os, sys, zlib
 work, zimg, dtb, initrd, k64 = sys.argv[1:6]
 za, da, ia, ka, scratch = (int(x, 16) for x in sys.argv[6:11])
@@ -75,9 +75,7 @@ def load(name, path, base, slot):
     want = int.from_bytes(crc.to_bytes(4, 'big'), 'little')
     return ' '.join(cmds) + f' crc32 {base:#x} {size:#x} {slot:#x}', f'itest *{slot:#x} == {want:#x}'
 parts = [load('u6e.zimg', zimg, za, scratch), load('u6e.dtb', dtb, da, scratch + 0x10),
-         load('u6e.initrd', initrd, ia, scratch + 0x20)]
-if k64:
-    parts.append(load('u6e.k64', k64, ka, scratch + 0x30))
+         load('u6e.initrd', initrd, ia, scratch + 0x20), load('u6e.k64', k64, ka, scratch + 0x30)]
 env = {f'u8{i}': cmd for i, (cmd, _) in enumerate(parts)}
 gates = [g for _, g in parts]
 env['u8b'] = ''.join(f'if {g}; then ' for g in gates) + f'bootz {za:#x} - {da:#x}; ' + 'fi; ' * len(gates) + 'bootubnt'
