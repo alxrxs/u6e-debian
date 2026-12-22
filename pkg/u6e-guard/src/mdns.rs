@@ -18,7 +18,10 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use u6e_proto::packet::{ETH_IPV4, ETH_IPV6, UDP};
 use u6e_proto::text;
+
+use crate::frame::{u16_at, v4_at, v6_at};
 
 pub const PORT: u16 = 5353;
 /// The most questions and records read of one message.
@@ -80,10 +83,6 @@ impl Name {
     /// The service type of an instance, as `text` reads it.
     pub fn service_text(&self, msg: &[u8]) -> Option<String> {
         self.service.map(|_| text_of(msg, self.at, 1))
-    }
-
-    pub fn service_key(&self) -> Option<u64> {
-        self.service
     }
 }
 
@@ -156,35 +155,29 @@ pub struct Udp<'a> {
 /// right after its header.
 pub fn payload(frame: &[u8]) -> Option<Udp<'_>> {
     let ip = frame.get(14..)?;
-    let (src, dst, l4) = match u16::from_be_bytes([*frame.get(12)?, *frame.get(13)?]) {
-        0x0800 => {
+    let (src, dst, l4): (IpAddr, IpAddr, _) = match u16_at(frame, 12)? {
+        ETH_IPV4 => {
             let ihl = usize::from(*ip.first()? & 0x0f) * 4;
-            let offset = u16::from_be_bytes([*ip.get(6)?, *ip.get(7)?]) & 0x1fff;
-            if ihl < 20 || *ip.get(9)? != 17 || offset != 0 {
+            let offset = u16_at(ip, 6)? & 0x1fff;
+            if ihl < 20 || *ip.get(9)? != UDP || offset != 0 {
                 return None;
             }
-            let src: [u8; 4] = ip.get(12..16)?.try_into().ok()?;
-            let dst: [u8; 4] = ip.get(16..20)?.try_into().ok()?;
-            let dst = IpAddr::from(dst);
-            (IpAddr::from(src), dst, ip.get(ihl..)?)
+            (v4_at(ip, 12)?.into(), v4_at(ip, 16)?.into(), ip.get(ihl..)?)
         }
-        0x86dd => {
-            if *ip.get(6)? != 17 {
+        ETH_IPV6 => {
+            if *ip.get(6)? != UDP {
                 return None;
             }
-            let src: [u8; 16] = ip.get(8..24)?.try_into().ok()?;
-            let dst: [u8; 16] = ip.get(24..40)?.try_into().ok()?;
-            (IpAddr::from(src), IpAddr::from(dst), ip.get(40..)?)
+            (v6_at(ip, 8)?.into(), v6_at(ip, 24)?.into(), ip.get(40..)?)
         }
         _ => return None,
     };
-    let sport = u16::from_be_bytes([*l4.first()?, *l4.get(1)?]);
-    let dport = u16::from_be_bytes([*l4.get(2)?, *l4.get(3)?]);
+    let (sport, dport) = (u16_at(l4, 0)?, u16_at(l4, 2)?);
     if sport != PORT && dport != PORT {
         return None;
     }
     // A first fragment holds less than its length says.
-    let len = usize::from(u16::from_be_bytes([*l4.get(4)?, *l4.get(5)?]));
+    let len = usize::from(u16_at(l4, 4)?);
     let end = if (8..=l4.len()).contains(&len) {
         len
     } else {
@@ -195,10 +188,6 @@ pub fn payload(frame: &[u8]) -> Option<Udp<'_>> {
         direct: sport != PORT || !dst.is_multicast(),
         payload: l4.get(8..end)?,
     })
-}
-
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?))
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
@@ -425,16 +414,13 @@ fn record(msg: &[u8], at: usize, section: Section, steps: &mut usize) -> Option<
     let mut name_in = |at| name(msg, at, steps).filter(|(_, after)| *after <= end);
     let data = match (rtype, len) {
         (PTR, _) => name_in(start).map_or(Data::Other, |(n, _)| Data::Ptr(n)),
-        (SRV, 7..) => name_in(start + 6).map_or(Data::Other, |(target, _)| Data::Srv {
-            port: u16_at(rdata, 4).unwrap_or_default(),
-            target,
-        }),
-        (TXT, _) => Data::Txt(txt(rdata)),
-        (A, 4) => Data::A(Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3])),
-        (AAAA, 16) => {
-            let o: [u8; 16] = rdata.try_into().ok()?;
-            Data::Aaaa(o.into())
+        (SRV, 7..) => {
+            let port = u16_at(rdata, 4)?;
+            name_in(start + 6).map_or(Data::Other, |(target, _)| Data::Srv { port, target })
         }
+        (TXT, _) => Data::Txt(txt(rdata)),
+        (A, 4) => Data::A(v4_at(rdata, 0)?),
+        (AAAA, 16) => Data::Aaaa(v6_at(rdata, 0)?),
         _ => Data::Other,
     };
     let r = Record {
@@ -656,7 +642,7 @@ pub mod tests {
             instance.service_text(&msg).as_deref(),
             Some("_airplay._tcp.local")
         );
-        assert_eq!(instance.service_key(), Some(ptr.name.key));
+        assert_eq!(instance.service, Some(ptr.name.key));
         let Data::Srv { port, target } = &m.records[1].data else {
             panic!()
         };

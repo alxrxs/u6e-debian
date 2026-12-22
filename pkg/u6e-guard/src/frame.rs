@@ -1,7 +1,7 @@
 //! The frames the guards look at, read from their Ethernet bytes as the
 //! kernel's flow dissector reads them for tc's flower, so that what the
-//! rules name is what the filters can drop: ARP, DHCP and DHCPv6 messages
-//! from the server ports, router advertisements (behind IPv6 extension
+//! rules name is what the filters can drop: ARP, DHCP messages from the
+//! server's port and from a client's, DHCPv6 ones from the servers', router advertisements (behind IPv6 extension
 //! headers too), ICMPv6 whose type flower cannot read, a client's IPv4 TCP
 //! SYN or UDP datagram, and VLAN-tagged frames, whatever they carry.
 //! Everything else reads as nothing.
@@ -87,19 +87,19 @@ pub enum Hidden {
 pub struct Ra {
     /// As a default router, in seconds (0: not one).
     pub lifetime: u16,
-    /// Prefix information: each prefix, its length and its L and A flags.
-    pub prefixes: Vec<(Ipv6Addr, u8, u8)>,
+    /// Prefix information: each prefix and its length.
+    pub prefixes: Vec<(Ipv6Addr, u8)>,
     /// Route information: each route's prefix and length.
     pub routes: Vec<(Ipv6Addr, u8)>,
     /// Whether it names DNS servers or search domains (RDNSS, DNSSL).
     pub dns: bool,
-    /// The extension headers before it: each one's type and length field.
-    pub ext: Vec<(u8, u8)>,
+    /// The extension headers before it.
+    pub ext: usize,
     /// Whether it is cut short or an option's length is wrong.
     pub malformed: bool,
 }
 
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+pub fn u16_at(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?))
 }
 
@@ -107,12 +107,12 @@ pub fn mac_at(b: &[u8], at: usize) -> Option<[u8; 6]> {
     b.get(at..at + 6)?.try_into().ok()
 }
 
-fn v4_at(b: &[u8], at: usize) -> Option<Ipv4Addr> {
+pub fn v4_at(b: &[u8], at: usize) -> Option<Ipv4Addr> {
     let o: [u8; 4] = b.get(at..at + 4)?.try_into().ok()?;
     Some(o.into())
 }
 
-fn v6_at(b: &[u8], at: usize) -> Option<Ipv6Addr> {
+pub fn v6_at(b: &[u8], at: usize) -> Option<Ipv6Addr> {
     let o: [u8; 16] = b.get(at..at + 16)?.try_into().ok()?;
     Some(o.into())
 }
@@ -207,9 +207,9 @@ fn ipv4(b: &[u8]) -> Option<What> {
 
 fn ipv6(b: &[u8]) -> Option<What> {
     let src = v6_at(b, 8)?;
-    let (mut nh, mut at, mut ext) = (*b.get(6)?, 40, Vec::new());
+    let (mut nh, mut at, mut ext) = (*b.get(6)?, 40, 0);
     while is_ext(nh) {
-        if ext.len() > EXT_MAX {
+        if ext > EXT_MAX {
             return Some(What::Hidden(Hidden::Deep));
         }
         if nh == FRAGMENT {
@@ -220,17 +220,16 @@ fn ipv6(b: &[u8]) -> Option<What> {
             if u16::from_be_bytes([h[2], h[3]]) & 0xfff8 != 0 {
                 return None;
             }
-            ext.push((FRAGMENT, 0));
-            return first_fragment(h[0], b.get(at + 8..).unwrap_or_default(), ext);
+            return first_fragment(h[0], b.get(at + 8..).unwrap_or_default(), ext + 1);
         }
         let (Some(&next), Some(&len)) = (b.get(at), b.get(at + 1)) else {
             return Some(What::Hidden(Hidden::Cut));
         };
-        ext.push((nh, len));
+        ext += 1;
         at += 8 * (usize::from(len) + 1);
         nh = next;
     }
-    let deep = ext.len() > EXT_MAX;
+    let deep = ext > EXT_MAX;
     let l4 = b.get(at..).unwrap_or_default();
     match nh {
         // flower reads the type from a whole 8-byte header.
@@ -247,8 +246,9 @@ fn ipv6(b: &[u8]) -> Option<What> {
     }
 }
 
-/// A first fragment whose fragment header names `next`, `rest` after it.
-fn first_fragment(next: u8, rest: &[u8], ext: Vec<(u8, u8)>) -> Option<What> {
+/// A first fragment whose fragment header, the `ext`th extension header,
+/// names `next`, `rest` after it.
+fn first_fragment(next: u8, rest: &[u8], ext: usize) -> Option<What> {
     let ra = next == ICMPV6 && rest.len() >= 8 && rest[0] == ROUTER_ADVERTISEMENT;
     if ra {
         return Some(What::Ra(Ra {
@@ -276,10 +276,11 @@ fn ra(b: &[u8]) -> Ra {
         }
         let opt = &opts[..len];
         match opt[0] {
-            3 if len == 32 => {
-                let prefix = v6_at(opt, 16).unwrap_or(Ipv6Addr::UNSPECIFIED);
-                ra.prefixes.push((prefix, opt[2], opt[3] & 0xc0));
-            }
+            // A host reads one longer than its 32 bytes as well.
+            3 => match v6_at(opt, 16) {
+                Some(prefix) => ra.prefixes.push((prefix, opt[2])),
+                None => ra.malformed = true,
+            },
             24 => {
                 // The prefix is cut to the option's length; the rest is zero.
                 let mut p = [0u8; 16];
@@ -450,7 +451,7 @@ pub mod tests {
 
     #[test]
     fn dhcp_is_told_from_its_ports() {
-        let ack = dhcp::tests::message(2, 5, [192, 0, 2, 10], Some(3600));
+        let ack = dhcp::tests::message(2, dhcp::ACK, [192, 0, 2, 10], Some(3600));
         let f = parse(&ipv4_frame(CLIENT, [192, 0, 2, 1], UDP, &udp(67, 68, &ack))).unwrap();
         let What::Dhcp {
             server,
@@ -465,7 +466,7 @@ pub mod tests {
             (msg.kind, msg.yiaddr),
             (Some(5), Ipv4Addr::new(192, 0, 2, 10))
         );
-        let req = dhcp::tests::message(1, 3, [0; 4], None);
+        let req = dhcp::tests::message(1, dhcp::REQUEST, [0; 4], None);
         let f = parse(&ipv4_frame(CLIENT, [0; 4], UDP, &udp(68, 67, &req))).unwrap();
         assert!(matches!(
             f.what,
@@ -529,10 +530,10 @@ pub mod tests {
             f.what,
             What::Ra(Ra {
                 lifetime: 1800,
-                prefixes: vec![("2001:db8:1::".parse().unwrap(), 64, 0xc0)],
+                prefixes: vec![("2001:db8:1::".parse().unwrap(), 64)],
                 routes: vec![("fd00:1:2:3::".parse().unwrap(), 64)],
                 dns: true,
-                ext: vec![],
+                ext: 0,
                 malformed: false,
             })
         );
@@ -546,6 +547,17 @@ pub mod tests {
         };
         assert_eq!((ra(&bad).lifetime, ra(&bad).malformed), (1800, true));
         assert!(ra(&ra_body(0, &[])[..8]).malformed);
+        // A prefix option longer than its 32 bytes is read as a host reads it;
+        // one too short for its prefix is malformed.
+        let mut long = pio("2001:db8:1::", 64, 0xc0);
+        long[1] = 5;
+        long.extend([0; 8]);
+        let long = ra(&ra_body(0, &[long]));
+        assert_eq!((long.prefixes.len(), long.malformed), (1, false));
+        let mut short = pio("2001:db8:1::", 64, 0xc0);
+        short[1] = 3;
+        let short = ra(&ra_body(0, &[short[..24].to_vec()]));
+        assert_eq!((short.prefixes.len(), short.malformed), (0, true));
         // Other ICMPv6 messages are not read; one flower cannot read the
         // type of is hidden.
         let ns = [135, 0, 0, 0, 0, 0, 0, 0];
@@ -588,7 +600,7 @@ pub mod tests {
             let What::Ra(ra) = f.what else {
                 panic!("{f:?}")
             };
-            assert_eq!(ra.ext.len(), ext.len(), "{ext:?}");
+            assert_eq!(ra.ext, ext.len(), "{ext:?}");
         }
         // A later fragment carries no header to read.
         let (nh, mut payload) = behind(&[(FRAGMENT, 0)], ICMPV6, &body);

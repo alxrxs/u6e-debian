@@ -4,6 +4,8 @@
 
 use std::net::Ipv4Addr;
 
+use crate::frame::{mac_at, v4_at};
+
 /// The fixed fields before the options, and the magic cookie.
 const OPTIONS: usize = 240;
 const COOKIE: [u8; 4] = [99, 130, 83, 99];
@@ -14,15 +16,18 @@ pub const CLIENT: u16 = 68;
 pub const SERVER6: u16 = 547;
 pub const CLIENT6: u16 = 546;
 
-pub const ACK: u8 = 5;
+// Message types (RFC 2132 9.6).
+pub const OFFER: u8 = 2;
+#[cfg(test)]
+pub const REQUEST: u8 = 3;
 pub const DECLINE: u8 = 4;
+pub const ACK: u8 = 5;
+pub const NAK: u8 = 6;
 pub const RELEASE: u8 = 7;
 
 /// A DHCP message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
-    /// 1 from a client, 2 from a server.
-    pub op: u8,
     pub chaddr: [u8; 6],
     pub ciaddr: Ipv4Addr,
     pub yiaddr: Ipv4Addr,
@@ -41,15 +46,10 @@ pub fn parse(b: &[u8]) -> Option<Message> {
     if b.get(1..3)? != [1, 6] || b.get(236..OPTIONS)? != COOKIE {
         return None;
     }
-    let addr = |at: usize| -> Option<Ipv4Addr> {
-        let o: [u8; 4] = b.get(at..at + 4)?.try_into().ok()?;
-        Some(o.into())
-    };
     let mut msg = Message {
-        op: b[0],
-        chaddr: b.get(28..34)?.try_into().ok()?,
-        ciaddr: addr(12)?,
-        yiaddr: addr(16)?,
+        chaddr: mac_at(b, 28)?,
+        ciaddr: v4_at(b, 12)?,
+        yiaddr: v4_at(b, 16)?,
         kind: None,
         lease_s: None,
         server_id: None,
@@ -83,7 +83,7 @@ pub fn parse(b: &[u8]) -> Option<Message> {
 pub mod tests {
     use super::*;
 
-    /// A message of `op` and `kind` assigning `yiaddr` to 02:00:00:00:00:01.
+    /// A message of `op` (1 from a client, 2 from a server) and `kind` assigning `yiaddr` to 02:00:00:00:00:01.
     pub fn message(op: u8, kind: u8, yiaddr: [u8; 4], lease_s: Option<u32>) -> Vec<u8> {
         let mut m = vec![0u8; OPTIONS];
         m[0] = op;
@@ -124,7 +124,6 @@ pub mod tests {
         assert_eq!(
             m,
             Message {
-                op: 2,
                 chaddr: [2, 0, 0, 0, 0, 1],
                 ciaddr: Ipv4Addr::UNSPECIFIED,
                 yiaddr: Ipv4Addr::new(192, 0, 2, 10),

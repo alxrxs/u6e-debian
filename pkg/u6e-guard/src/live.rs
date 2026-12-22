@@ -7,22 +7,22 @@
 //! the bridge, their drops counted, while a client the guards know nothing
 //! of passes, as does what a client sends from another's address without
 //! opening a connection (ICMP, a SYN-ACK, a DHCP renewal). Tagged frames are
-//! the reviewer's VID-0 probe; fragments and extension headers his RA-shape
-//! probe's, at the depths flower stops reading at. It needs CAP_SYS_ADMIN
+//! tagged for VLAN 0, which a kernel takes as untagged; fragments and
+//! extension headers hide advertisements at the depths flower stops reading
+//! at. It needs CAP_SYS_ADMIN
 //! and CAP_NET_ADMIN; without them it says so and passes.
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::process::Command;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use u6e_proto::cmd;
+use u6e_proto::local::readable;
 use u6e_proto::msg::{Binding, EventKind, Guard, Violation};
 use u6e_proto::testing::{ifindex, in_netns, ip, raw, send};
 
 use crate::bindings::Clock;
-
 use crate::capture;
 use crate::dhcp;
 use crate::enforce::{self, Enforcer};
@@ -41,12 +41,15 @@ fn same(sent: &[u8], got: &[u8]) -> bool {
     sent == got || (matches!(sent[12..14], [0x81, 0] | [0x88, 0xa8]) && untagged() == got)
 }
 
-/// Which of `sent` reached `fd` within a moment.
+/// How long nothing must come for what was sent to have come: the frames
+/// cross two veth pairs and a bridge of one kernel.
+const QUIET: Duration = Duration::from_millis(300);
+
+/// Which of `sent` reached `fd`.
 fn received(fd: &OwnedFd, sent: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    thread::sleep(Duration::from_millis(200));
     let mut out = Vec::new();
     let mut buf = [0u8; 2048];
-    loop {
+    while readable(fd, QUIET) {
         let mut from: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
         let mut len = std::mem::size_of::<libc::sockaddr_ll>() as u32;
         // SAFETY: `buf` and `from` are valid for the sizes passed.
@@ -60,15 +63,14 @@ fn received(fd: &OwnedFd, sent: &[Vec<u8>]) -> Vec<Vec<u8>> {
                 &mut len,
             )
         };
-        if n < 0 {
-            return out;
-        }
+        assert!(n >= 0, "{}", std::io::Error::last_os_error());
         let f = &buf[..n as usize];
         let ours = sent.iter().find(|s| same(s, f));
         if let (true, Some(s)) = (from.sll_pkttype != libc::PACKET_OUTGOING, ours) {
             out.push(s.clone());
         }
     }
+    out
 }
 
 fn violations(g: &Guards) -> Vec<Violation> {
@@ -79,7 +81,7 @@ fn violations(g: &Guards) -> Vec<Violation> {
     all.collect()
 }
 
-/// `frame` tagged for VLAN 0, as the reviewer's probe sends it.
+/// `frame` tagged for VLAN 0.
 fn vid0(frame: Vec<u8>) -> Vec<u8> {
     let mut f = frame;
     f.splice(12..12, [0x81, 0, 0, 0]);
@@ -128,17 +130,13 @@ fn the_guards_read_and_drop_on_a_real_kernel() {
         socket.filter(&capture::program(&ports)).unwrap();
         let (client, out) = (raw("c0"), raw("o1"));
         let read = |g: &mut Guards, at: Clock| {
-            let deadline = Instant::now() + Duration::from_millis(300);
             let mut buf = [0u8; 2048];
-            while Instant::now() < deadline {
-                match socket.recv(&mut buf).unwrap() {
-                    Some(r) if r.ifindex == port.ifindex => {
-                        if let Some(f) = frame::read(&buf[..r.len], r.tag) {
-                            g.take(&port, &f, at);
-                        }
-                    }
-                    Some(_) => {}
-                    None => thread::sleep(Duration::from_millis(10)),
+            while readable(&socket.fd(), QUIET) {
+                let r = socket.recv(&mut buf).unwrap().unwrap();
+                if r.ifindex == port.ifindex
+                    && let Some(f) = frame::read(&buf[..r.len], r.tag)
+                {
+                    g.take(&port, &f, at);
                 }
             }
         };
@@ -152,8 +150,8 @@ fn the_guards_read_and_drop_on_a_real_kernel() {
             }],
             now(0),
         );
-        let offer = dhcp::tests::message(2, 2, [192, 0, 2, 50], Some(60));
-        let renew = dhcp::tests::message(1, 3, [0; 4], None);
+        let offer = dhcp::tests::message(2, dhcp::OFFER, [192, 0, 2, 50], Some(60));
+        let renew = dhcp::tests::message(1, dhcp::REQUEST, [0; 4], None);
         let rdnss = vec![
             25, 3, 0, 0, 0, 0, 0, 1, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53,
         ];
@@ -179,7 +177,7 @@ fn the_guards_read_and_drop_on_a_real_kernel() {
             ipv4_frame(STRANGER, [192, 0, 2, 77], 6, &tcp(0x02)),
             ipv4_frame(STRANGER, [192, 0, 2, 77], 17, &udp(68, 67, &renew)),
             // A Thread border router.
-            ipv6_frame(CLIENT, 58, &ra_body(0, &[rio("fdba:97ab:f6e9:1::", 64)])),
+            ipv6_frame(CLIENT, 58, &ra_body(0, &[rio("fd00:1:2:3::", 64)])),
             // From another's address, opening no connection.
             ipv4_frame(ROGUE, bound, 1, &[8, 0, 0, 0, 0, 1, 0, 1]),
             ipv4_frame(ROGUE, bound, 6, &tcp(0x12)),
@@ -223,8 +221,10 @@ fn the_guards_read_and_drop_on_a_real_kernel() {
             v6(0x61, &deep(16), 17, &udp(547, 546, &[7, 0, 0, 1])),
             // ARP the filters cannot read, from a MAC that holds an address.
             arp_frame(CLIENT, CLIENT, bound, 3),
-            // A later fragment of a datagram from another's address.
+            // From another's address, a later fragment of a datagram, and one
+            // cut before its ports.
             later_udp,
+            ipv4_frame(mac(0x62), bound, 17, &[0xc3]),
         ];
         let all: Vec<Vec<u8>> = good.iter().chain(&bad).cloned().collect();
         let reported = |g: &Guards| {
@@ -254,6 +254,7 @@ fn the_guards_read_and_drop_on_a_real_kernel() {
             (Guard::Dhcp, mac(0x61), false),
             (Guard::Arp, CLIENT, false),
             (Guard::Source, mac(0x57), false),
+            (Guard::Source, mac(0x62), false),
         ];
         want.sort();
 
@@ -303,7 +304,7 @@ fn the_guards_read_and_drop_on_a_real_kernel() {
                 Guard::Tag
             ]
             .map(count),
-            [2, 4, 8, 2, 2]
+            [2, 4, 8, 3, 2]
         );
 
         // A rogue advertisement shaped like a border router's passes once,
@@ -318,7 +319,7 @@ fn the_guards_read_and_drop_on_a_real_kernel() {
         read(&mut g, now(62_000));
         // Within the hour, even its border-router-shaped one is dropped,
         // and reported so.
-        let shaped = ipv6_frame(mac(0x56), 58, &ra_body(0, &[rio("fdba:97ab:f6e9:1::", 64)]));
+        let shaped = ipv6_frame(mac(0x56), 58, &ra_body(0, &[rio("fd00:1:2:3::", 64)]));
         g.record.clear();
         send(&client, &shaped);
         read(&mut g, now(130_000));

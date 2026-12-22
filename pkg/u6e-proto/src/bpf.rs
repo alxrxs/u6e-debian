@@ -20,11 +20,14 @@ pub const ABS: u16 = 0x20;
 pub const IND: u16 = 0x40;
 pub const LEN: u16 = 0x80;
 pub const MSH: u16 = 0xa0;
+pub const SUB: u16 = 0x10;
 pub const AND: u16 = 0x50;
 pub const JEQ: u16 = 0x10;
 pub const JGT: u16 = 0x20;
 pub const JGE: u16 = 0x30;
 pub const JSET: u16 = 0x40;
+/// A jump compares the accumulator with the index register, not a constant.
+pub const X: u16 = 0x08;
 
 /// What an absolute load at these offsets reads instead of the packet
 /// (SKF_AD_OFF + SKF_AD_*): the interface it came in on, whether the kernel
@@ -85,7 +88,8 @@ pub struct Meta {
 }
 
 /// Runs `prog` on `pkt` as the kernel does: what it keeps of the packet (0:
-/// drops it). A load past the packet's end drops it.
+/// drops it). A load past the packet's end drops it. An instruction that is
+/// none of those the helpers' programs use is refused, not guessed at.
 pub fn run(prog: &[libc::sock_filter], pkt: &[u8], meta: Meta) -> u32 {
     let (mut a, mut x, mut pc) = (0u32, 0u32, 0usize);
     let load = |at: usize, n: usize| -> Option<u32> {
@@ -99,41 +103,48 @@ pub fn run(prog: &[libc::sock_filter], pkt: &[u8], meta: Meta) -> u32 {
         let i = prog[pc];
         pc += 1;
         let size = match i.code & 0x18 {
+            W => 4,
             H => 2,
             B => 1,
-            _ => 4,
+            _ => 0,
         };
-        match i.code & 0x07 {
-            LD if i.k == IFINDEX => a = meta.ifindex,
-            LD if i.k == PKTTYPE => a = meta.pkttype,
-            LD if i.k == VLAN_TAG_PRESENT => a = u32::from(meta.tagged),
-            LD if i.code & 0xe0 == LEN => a = pkt.len() as u32,
-            LD => {
-                let at = if i.code & 0xe0 == IND { x + i.k } else { i.k };
+        // The class with the mode of a load, or the operation.
+        const LD_ABS: u16 = LD | ABS;
+        const LD_IND: u16 = LD | IND;
+        const LD_LEN: u16 = LD | LEN;
+        match i.code & !0x18 {
+            LD_ABS if i.k == IFINDEX && size == 4 => a = meta.ifindex,
+            LD_ABS if i.k == PKTTYPE && size == 4 => a = meta.pkttype,
+            LD_ABS if i.k == VLAN_TAG_PRESENT && size == 4 => a = meta.tagged.into(),
+            LD_ABS | LD_IND if size > 0 => {
+                let at = if i.code & IND != 0 { x + i.k } else { i.k };
                 let Some(v) = load(at as usize, size) else {
                     return 0;
                 };
                 a = v;
             }
-            LDX => {
+            LD_LEN if size == 4 => a = pkt.len() as u32,
+            _ if i.code == LDX | B | MSH => {
                 let Some(v) = load(i.k as usize, 1) else {
                     return 0;
                 };
                 x = (v & 0x0f) * 4;
             }
-            ALU => a &= i.k,
-            JMP => {
-                let hit = match i.code & 0xf0 {
-                    JEQ => a == i.k,
-                    JGT => a > i.k,
-                    JGE => a >= i.k,
-                    JSET => a & i.k != 0,
+            _ if i.code == ALU | AND => a &= i.k,
+            _ if i.code == ALU | SUB => a = a.wrapping_sub(i.k),
+            _ if i.code & 0x07 == JMP => {
+                let with = if i.code & X != 0 { x } else { i.k };
+                let hit = match i.code & !X {
+                    c if c == JMP | JEQ => a == with,
+                    c if c == JMP | JGT => a > with,
+                    c if c == JMP | JGE => a >= with,
+                    c if c == JMP | JSET => a & with != 0,
                     c => panic!("jump {c:#x}"),
                 };
                 pc += usize::from(if hit { i.jt } else { i.jf });
             }
-            RET => return i.k,
-            c => panic!("class {c:#x}"),
+            _ if i.code == RET => return i.k,
+            _ => panic!("instruction {:#x}", i.code),
         }
     }
 }
@@ -180,6 +191,36 @@ mod tests {
         };
         assert_eq!(run(&prog, &[], out), 99);
         assert_eq!(run(&prog, &[], Meta::default()), 0);
+    }
+
+    #[test]
+    fn a_jump_compares_with_a_header_length() {
+        // The index register: 4 times the low half of the first byte.
+        let prog = assemble(&[
+            Op(LDX | B | MSH, 0),
+            Op(LD | LEN, 0),
+            Op(ALU | SUB, 2),
+            Jump(JMP | JGE | X, 0, "holds"),
+            Op(RET, 0),
+            Label("holds"),
+            Op(RET, 1),
+        ]);
+        assert_eq!(run(&prog, &[0x41, 0, 0, 0, 0], Meta::default()), 0);
+        assert_eq!(run(&prog, &[0x41, 0, 0, 0, 0, 0], Meta::default()), 1);
+    }
+
+    #[test]
+    fn what_is_not_modelled_is_refused() {
+        for code in [LD, LD | 0x60, LDX | B | ABS, ALU, ALU | AND | X, RET | 0x10] {
+            let i = libc::sock_filter {
+                code,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            };
+            let ran = std::panic::catch_unwind(|| run(&[i], &[0; 8], Meta::default()));
+            assert!(ran.is_err(), "{code:#x}");
+        }
     }
 
     #[test]

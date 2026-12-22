@@ -22,8 +22,8 @@
 use std::io;
 
 use u6e_proto::bpf::{
-    ABS, ALU, AND, B, H, IFINDEX, IND, Ins, JEQ, JGE, JMP, JSET, LD, LDX, LEN, MSH, RET,
-    VLAN_TAG_PRESENT, assemble,
+    ABS, ALU, AND, B, H, IFINDEX, IND, Ins, JEQ, JGE, JMP, JSET, LD, LDX, LEN, MSH, RET, SUB,
+    VLAN_TAG_PRESENT, X, assemble,
 };
 use u6e_proto::packet::{
     ETH_8021AD, ETH_8021Q, ETH_ARP, ETH_IPV4, ETH_IPV6, ICMPV6, PacketSocket, TCP, UDP,
@@ -83,6 +83,12 @@ pub fn program(ports: &[Port]) -> Vec<libc::sock_filter> {
         Label("udp"),
         Op(LD | H | ABS, 20),
         Jump(JMP | JSET, 0x1fff, "short"),
+        // Cut before its ports, its headers: `tc` knows it is UDP.
+        Op(LD | LEN, 0),
+        Op(ALU | SUB, 14 + 4),
+        Jump(JMP | JGE | X, 0, "udp_ports"),
+        Op(RET, SHORT),
+        Label("udp_ports"),
         Op(LD | H | IND, 14),
         Jump(JMP | JEQ, mdns::PORT.into(), "whole"),
         Op(LD | H | IND, 16),
@@ -201,7 +207,7 @@ mod tests {
     #[test]
     fn the_program_keeps_the_frames_of_interest() {
         let prog = program(&ports());
-        let dhcp = dhcp::tests::message(2, 5, [192, 0, 2, 10], Some(60));
+        let dhcp = dhcp::tests::message(2, dhcp::ACK, [192, 0, 2, 10], Some(60));
         let ack = ipv4_frame(CLIENT, [192, 0, 2, 1], 17, &udp(67, 68, &dhcp));
         let ra = ipv6_frame(CLIENT, 58, &ra_body(0, &[]));
         let ns = ipv6_frame(CLIENT, 58, &[135, 0, 0, 0, 0, 0, 0, 0]);
@@ -269,6 +275,9 @@ mod tests {
         assert_eq!(run(&prog, &fragment, 10), SHORT);
         fragment[20] = 0x20;
         assert_eq!(run(&prog, &fragment, 10), SHORT);
+        // A datagram cut before its ports.
+        let cut = ipv4_frame(CLIENT, [192, 0, 2, 10], 17, &[0xc3]);
+        assert_eq!(run(&prog, &cut, 10), SHORT);
         // mDNS whole from its first fragment, then only headers.
         let mut mdns_first = ipv4_frame(CLIENT, [192, 0, 2, 10], 17, &udp(5353, 5353, &mdns));
         mdns_first[20] = 0x20;

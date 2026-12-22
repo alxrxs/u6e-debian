@@ -221,7 +221,7 @@ impl Guards {
                     }
                 }
                 self.ra_offenders.insert(src, now.boot_ms + RA_OFFENDER_MS);
-                let drops = offender || ra.lifetime != 0 || !ra.ext.is_empty();
+                let drops = offender || ra.lifetime != 0 || ra.ext > 0;
                 let detail = format!("advertises itself as a router: {why}");
                 Some(found(Guard::Ra, None, detail, drops))
             }
@@ -301,7 +301,7 @@ fn rogue(ra: &Ra) -> Option<String> {
     if ra.lifetime > 0 {
         why.push(format!("a default route for {} s", ra.lifetime));
     }
-    if !ra.ext.is_empty() {
+    if ra.ext > 0 {
         why.push("behind an extension header".into());
     }
     if ra.dns {
@@ -310,7 +310,7 @@ fn rogue(ra: &Ra) -> Option<String> {
     if ra.malformed {
         why.push("malformed".into());
     }
-    for (prefix, len, _) in ra.prefixes.iter().filter(|(p, ..)| !ula(p)) {
+    for (prefix, len) in ra.prefixes.iter().filter(|(p, _)| !ula(p)) {
         why.push(format!("the prefix {prefix}/{len}"));
     }
     for (prefix, len) in &ra.routes {
@@ -323,9 +323,9 @@ fn rogue(ra: &Ra) -> Option<String> {
 
 fn dhcp_name(kind: u8) -> String {
     match kind {
-        2 => "OFFER".into(),
+        dhcp::OFFER => "OFFER".into(),
         dhcp::ACK => "ACK".into(),
-        6 => "NAK".into(),
+        dhcp::NAK => "NAK".into(),
         k => format!("type {k}"),
     }
 }
@@ -367,11 +367,10 @@ pub mod tests {
         }
     }
 
-    /// Takes the frame in `bytes`, if it is one the guards look at.
+    /// Takes the frame in `bytes`, one the parser reads.
     fn take(g: &mut Guards, wifi: bool, bytes: Vec<u8>, ms: u64) {
-        if let Some(f) = frame::parse(&bytes) {
-            g.take(&port(wifi, 42), &f, now(ms));
-        }
+        let f = frame::parse(&bytes).expect("a frame the guards look at");
+        g.take(&port(wifi, 42), &f, now(ms));
     }
 
     fn violations(g: &Guards) -> Vec<Violation> {
@@ -564,7 +563,7 @@ pub mod tests {
     #[test]
     fn a_client_never_answers_as_a_dhcp_server() {
         let mut g = guards(&[42]);
-        let offer = crate::dhcp::tests::message(2, 2, [192, 0, 2, 50], Some(60));
+        let offer = crate::dhcp::tests::message(2, dhcp::OFFER, [192, 0, 2, 50], Some(60));
         take(
             &mut g,
             true,
@@ -702,7 +701,7 @@ pub mod tests {
             ra(
                 CLIENT,
                 0,
-                &[rio("fdba:97ab:f6e9:1::", 64), pio("fd12:3456::", 64, 0xc0)],
+                &[rio("fd00:1:2:3::", 64), pio("fd12:3456::", 64, 0xc0)],
             ),
             0,
         );
@@ -758,7 +757,7 @@ pub mod tests {
         take(
             &mut e,
             true,
-            ra(OTHER, 0, &[rio("fdba:97ab:f6e9:1::", 64)]),
+            ra(OTHER, 0, &[rio("fd00:1:2:3::", 64)]),
             70_000,
         );
         // The fourth, the offender's border-router-shaped one, is not rogue
@@ -787,7 +786,7 @@ pub mod tests {
         take(
             &mut e,
             true,
-            ra(OTHER, 0, &[rio("fdba:97ab:f6e9:1::", 64)]),
+            ra(OTHER, 0, &[rio("fd00:1:2:3::", 64)]),
             RA_OFFENDER_MS + 70_000,
         );
         assert_eq!(violations(&e).len(), 4);
@@ -845,15 +844,17 @@ pub mod tests {
             ipv4_frame(CLIENT, [169, 254, 1, 1], 17, &udp(5353, 5353, &[])),
             // Unbound (a static address, a lease the seed has not brought).
             ipv4_frame(OTHER, [192, 0, 2, 77], 6, &tcp(0x02)),
-            // From the bound address, but no connection opened: ICMP, a
-            // SYN-ACK, a DHCP renewal (the server answers it, not the guard).
-            ipv4_frame(OTHER, [192, 0, 2, 10], 1, &[8, 0, 0, 0, 0, 1, 0, 1]),
-            ipv4_frame(OTHER, [192, 0, 2, 10], 6, &tcp(0x12)),
+            // From the bound address, but a DHCP renewal: the server answers
+            // it, not the guard.
             ipv4_frame(
                 OTHER,
                 [192, 0, 2, 10],
                 17,
-                &udp(68, 67, &crate::dhcp::tests::message(1, 3, [0; 4], None)),
+                &udp(
+                    68,
+                    67,
+                    &crate::dhcp::tests::message(1, dhcp::REQUEST, [0; 4], None),
+                ),
             ),
         ] {
             take(&mut g, true, ok, 1);

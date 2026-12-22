@@ -310,7 +310,7 @@ impl Table {
         msg: &[u8],
         now: u64,
     ) -> Option<&mut Offer> {
-        let service = name.service_key()?;
+        let service = name.service?;
         let key = (src, name.key);
         if !self.offers.contains_key(&key) {
             self.room_for_offer(src);
@@ -346,8 +346,7 @@ impl Table {
         for r in &m.records {
             match &r.data {
                 Data::Ptr(instance)
-                    if r.name.kind == Kind::Service
-                        && instance.service_key() == Some(r.name.key) =>
+                    if r.name.kind == Kind::Service && instance.service == Some(r.name.key) =>
                 {
                     if let Some(o) = self.offer(src, instance, msg, now) {
                         announce(&mut o.wire, r.ttl, now);
@@ -393,7 +392,7 @@ impl Table {
                     if let Data::Ptr(instance) = &r.data {
                         kept &= push_unique(&mut w.answered, instance.key, WINDOW_KEYS);
                     }
-                } else if r.name.service_key() == Some(w.name) {
+                } else if r.name.service == Some(w.name) {
                     kept &= push_unique(&mut w.answered, r.name.key, WINDOW_KEYS);
                 }
                 w.overflowed |= !kept;
