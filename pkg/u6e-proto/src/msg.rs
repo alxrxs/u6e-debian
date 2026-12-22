@@ -1,6 +1,9 @@
-//! The messages of the agent-to-controller link, and the state they carry. postcard encodes them
-//! without a schema, so every change to their layout (a field, a variant, an
-//! order) bumps [`crate::PROTOCOL`].
+//! The messages of the agent-to-controller link, and the state they carry.
+//! postcard encodes them without a schema, so every change to the layout of
+//! a type here that is serialized (a field, a variant, an order) bumps
+//! [`crate::PROTOCOL`]. Two ends of different protocols never read each
+//! other's messages, so every enum here is exhaustive: a new variant is a
+//! compile error wherever it must be handled.
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::ops::RangeInclusive;
@@ -8,10 +11,7 @@ use std::ops::RangeInclusive;
 use serde::{Deserialize, Serialize};
 
 /// Everything the agent sends.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum AgentMsg {
     /// First message of a connection.
     Hello(Hello),
@@ -72,10 +72,7 @@ pub enum AgentMsg {
 }
 
 /// Everything the controller sends.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum CtlMsg {
     /// Seconds between snapshots.
     SetTick {
@@ -134,8 +131,6 @@ pub enum CtlMsg {
 /// What the AP is running, sent once per connection. `manifest` is the
 /// image's `/etc/u6e-image`: `key: value` lines, among them `image:` and
 /// `built_ms:`.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Hello {
     pub ap: String,
@@ -171,8 +166,6 @@ pub fn manifest_line<'a>(manifest: &'a str, key: &str) -> &'a str {
 ///
 /// `stations` is sorted by MAC, each MAC once, as [`crate::delta::valid`]
 /// requires; a snapshot that is not goes out as a key frame.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub seq: u64,
@@ -213,8 +206,6 @@ pub const IDENTITY_MAX: usize = 253;
 /// How a client authenticated, as hostapd holds it for its association:
 /// what it associated with, and, over 802.1X, the identity it gave and the
 /// EAP method it used. The VLAN RADIUS gave it is its [`Station::vlan`].
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StationAuth {
     /// The AKM suite it associated with, as its selector (OUI and type:
@@ -284,8 +275,6 @@ impl StationAuth {
 /// BSS: its newest PHY mode, the most spatial streams it receives at that
 /// BSS's width and the highest MCS it receives with that many (what the AP may
 /// send it), and its widest channel.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StationCaps {
     pub mode: RateMode,
@@ -297,8 +286,6 @@ pub struct StationCaps {
 /// The most a radio transmits with `first..=last` of `band` as its primary
 /// channel: that channel's limit, the one the driver holds a fixed power to
 /// whatever the width.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PowerLimit {
     pub band: Band,
@@ -307,14 +294,12 @@ pub struct PowerLimit {
     pub dbm: i8,
 }
 
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Temp {
     pub zone: String,
     pub milli_c: i32,
 }
 
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Band {
     B24,
@@ -322,7 +307,6 @@ pub enum Band {
     B6,
 }
 
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Radio {
     pub phy: String,
@@ -343,7 +327,6 @@ pub struct Radio {
     pub max_txpower_dbm: i8,
 }
 
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bss {
     pub ifname: String,
@@ -353,7 +336,6 @@ pub struct Bss {
     pub vlan: u16,
 }
 
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Station {
     pub mac: [u8; 6],
@@ -386,8 +368,6 @@ pub struct Station {
 }
 
 /// The PHY mode a rate was sent in, which says what its MCS index means.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RateMode {
     /// 802.11a/b/g: no MCS.
@@ -404,8 +384,6 @@ pub enum RateMode {
 /// radio's phy) left out; `vals` holds the differences of the set bits, lowest
 /// bit first. The scalar bits are the four numbers of [`Snapshot`], then one per
 /// temperature.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotDelta {
     pub seq: u64,
@@ -426,8 +404,6 @@ pub struct SnapshotDelta {
 }
 
 /// Changed fields of a record that has no index.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldDelta {
     pub mask: u32,
@@ -435,8 +411,6 @@ pub struct FieldDelta {
 }
 
 /// Changed fields of the record at `idx` of the base snapshot's list.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecDelta {
     pub idx: u16,
@@ -445,17 +419,13 @@ pub struct RecDelta {
 }
 
 /// Something that happened between two ticks.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub at_ms: u64,
     pub kind: EventKind,
 }
 
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub enum EventKind {
     Assoc {
         mac: [u8; 6],
@@ -526,8 +496,6 @@ pub enum EventKind {
 
 /// An address the client guards admit for a MAC: one its DHCP server
 /// acknowledged, one the controller seeded from the leases, or a static one.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Binding {
     pub mac: [u8; 6],
@@ -537,8 +505,6 @@ pub struct Binding {
 }
 
 /// The client guards.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Guard {
     /// ARP inspection: no client's ARP claims an address bound to another
@@ -560,8 +526,6 @@ pub enum Guard {
 
 /// A client breaking a guard's rule, at most once a minute per client and
 /// guard, the repeats in between counted.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Violation {
     pub guard: Guard,
@@ -589,8 +553,6 @@ pub const VLAN_IDS: RangeInclusive<u16> = 1..=4094;
 pub const BINDINGS_MAX: usize = 16_384;
 
 /// How the client guards run.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardConfig {
     /// The VLANs whose offending frames are dropped; on the others the
@@ -630,8 +592,6 @@ pub fn check_bindings(bindings: &[Binding]) -> Result<(), String> {
 
 /// The connections the AP forwards, per client, as the NSS connection
 /// manager tracks them.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Flows {
     pub seq: u64,
@@ -644,8 +604,6 @@ pub struct Flows {
 ///
 /// Bytes and packets are counted from the client's point of view: `tx` is
 /// what it sent, `rx` what it received.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientFlows {
     pub mac: [u8; 6],
@@ -662,8 +620,6 @@ pub struct ClientFlows {
 }
 
 /// One connection of a client; `src` is the end that opened it.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Flow {
     /// The IP protocol number (6 TCP, 17 UDP, ...).
@@ -685,8 +641,6 @@ pub struct Flow {
 }
 
 /// An operator action for the agent to carry out.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Command {
     /// Chosen by the controller; echoed in the [`CommandResult`].
@@ -694,14 +648,10 @@ pub struct Command {
     pub kind: CommandKind,
 }
 
-/// The closed set of actions. None carries free-form text, and the set is
-/// exhaustive, so a new action is a compile error at every end that must
-/// carry it out. None changes the radios' installed configuration: only a
+/// The closed set of actions. None carries free-form text, and none changes the radios' installed configuration: only a
 /// signed [`CtlMsg::ApplyConfig`] does, so its hash always says what was
 /// installed; a channel switch or a power set moves the radio as it runs, and
 /// the snapshot says where it is.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommandKind {
     /// Deauthenticate the client from the BSS it is on.
@@ -773,8 +723,6 @@ pub enum CommandKind {
 }
 
 /// What a [`CommandKind::Measure`] asks of a client.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Measure {
     /// A Beacon Request: every BSS the client hears, on every channel of
@@ -798,8 +746,6 @@ impl Measure {
 }
 
 /// How a client measures the BSSs it hears (IEEE 802.11-2020, 9.4.2.20.7).
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BeaconMode {
     /// It listens for beacons on each channel.
@@ -814,8 +760,6 @@ pub enum BeaconMode {
 pub const HEARD_MAX: usize = 64;
 
 /// A client's answer to a [`CommandKind::Measure`].
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Measurement {
     /// The command that asked for it.
@@ -825,7 +769,6 @@ pub struct Measurement {
     pub report: MeasureReport,
 }
 
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MeasureReport {
     Beacon(BeaconReport),
@@ -836,8 +779,6 @@ pub enum MeasureReport {
 
 /// What a client reported of a Beacon Request: one Measurement Report
 /// element per BSS it heard, which may come in several frames.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeaconReport {
     pub mode: BeaconMode,
@@ -855,8 +796,6 @@ pub struct BeaconReport {
 }
 
 /// One BSS a client heard (IEEE 802.11-2020, 9.4.2.21.7).
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeardBss {
     pub bssid: [u8; 6],
@@ -872,8 +811,6 @@ pub struct HeardBss {
 
 /// What a client reported of a Link Measurement Request (IEEE
 /// 802.11-2020, 9.6.6.5).
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkReport {
     /// The power it sent the report with, and its link margin, from its TPC
@@ -898,8 +835,6 @@ pub fn rsni_db(rsni: u8) -> Option<f32> {
 }
 
 /// What the agent measured of a speed test.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpeedTestReport {
     pub id: u64,
@@ -913,8 +848,6 @@ pub struct SpeedTestReport {
 }
 
 /// The AP's CPU over one direction of a speed test, in thousandths.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpuUse {
     /// Of all its cores' time, the busy part (neither idle nor waiting for
@@ -925,8 +858,6 @@ pub struct CpuUse {
 }
 
 /// What came of a [`Command`].
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandResult {
     pub id: u64,
@@ -946,8 +877,6 @@ pub const SSID_MAX: usize = 32;
 
 /// What a limit applies to: one client, or the clients of an SSID together
 /// (on each radio of it apart: the AP shapes each radio's netdev on its own).
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum LimitTarget {
     Client([u8; 6]),
@@ -956,8 +885,6 @@ pub enum LimitTarget {
 
 /// The most a target may receive (`down`) and send (`up`), in kbit/s; a
 /// direction without one is not limited.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Rate {
     pub down_kbit: Option<u32>,
@@ -975,7 +902,6 @@ impl Rate {
     }
 }
 
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limit {
     pub target: LimitTarget,
@@ -1020,8 +946,6 @@ pub fn check_limits(limits: &[Limit]) -> Result<(), String> {
 }
 
 /// How a limit stands on an AP.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LimitStatus {
     /// Its NSS shaper classes are in place.
@@ -1039,8 +963,6 @@ pub enum LimitStatus {
 
 /// A limit's state on an AP, with the bytes its NSS classes passed since
 /// they were made, summed per direction.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LimitState {
     pub target: LimitTarget,
@@ -1061,8 +983,6 @@ pub const SNAPLEN_MIN: u16 = 64;
 pub const CHUNK_MAX: usize = 80 << 10;
 
 /// A protocol a capture's filter keeps; ICMP is ICMP and ICMPv6.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FilterProto {
     Tcp,
@@ -1074,8 +994,6 @@ pub enum FilterProto {
 /// What of a client's traffic a capture keeps: every field set must match.
 /// A port is either end's (of TCP or UDP, either without a protocol); a
 /// host is either end's address (with ARP, the sender's or the target's).
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CaptureFilter {
     pub proto: Option<FilterProto>,
@@ -1085,8 +1003,6 @@ pub struct CaptureFilter {
 
 /// A capture of the client `mac`'s traffic: at most `secs` seconds and
 /// `max_bytes` of pcapng, each packet cut at `snaplen` bytes.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureRequest {
     /// Chosen by the controller; every chunk and state of it carries it.
@@ -1130,8 +1046,6 @@ impl CaptureRequest {
 }
 
 /// A part of a capture's file; `seq` counts from 0.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureChunk {
     pub id: u64,
@@ -1140,8 +1054,6 @@ pub struct CaptureChunk {
 }
 
 /// How a capture sees a client's flows.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureMechanism {
     /// They stay offloaded, and the NSS copies each of their packets to the
@@ -1155,8 +1067,6 @@ pub enum CaptureMechanism {
 
 /// A capture's state: `bytes` of pcapng written, `packets` in them,
 /// `dropped` packets the AP could not keep up with.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureState {
     pub id: u64,
@@ -1187,8 +1097,6 @@ pub const MDNS_ADDRS: usize = 16;
 /// otherwise these are the entries that changed, and those `gone`, since the
 /// last. Times are milliseconds of the AP's boot clock and `now_ms` is the
 /// read's, so the controller times them on its own clock.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Services {
     pub full: bool,
@@ -1207,8 +1115,6 @@ pub struct Services {
 }
 
 /// A device heard sending mDNS, by its source MAC.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MdnsDevice {
     pub mac: [u8; 6],
@@ -1232,8 +1138,6 @@ pub struct MdnsDevice {
 /// An address record (A or AAAA) a device sent, announcing or answering:
 /// the address it gives, its TTL (0, a goodbye) and when it last came. A
 /// sleep proxy sends those of the devices it answers for.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MdnsAddr {
     pub ip: IpAddr,
@@ -1242,8 +1146,6 @@ pub struct MdnsAddr {
 }
 
 /// A service instance a device advertises.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MdnsOffer {
     pub mac: [u8; 6],
@@ -1291,8 +1193,6 @@ impl MdnsOffer {
 }
 
 /// The queries one device sends for one name and type.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MdnsQuery {
     pub mac: [u8; 6],
@@ -1315,8 +1215,6 @@ pub struct MdnsQuery {
 }
 
 /// How an offer was withdrawn.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Withdrawn {
     /// A record of it with TTL 0 (RFC 6762 10.1).
@@ -1326,8 +1224,6 @@ pub enum Withdrawn {
 }
 
 /// What names an entry of [`Services`].
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum MdnsKey {
     Device([u8; 6]),
@@ -1346,8 +1242,6 @@ pub fn radio(name: &str) -> Option<&'static str> {
 
 /// One spectrum of a radio's own channel: the power in each FFT bin, the
 /// highest over the samples since the frame before.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpectrumFrame {
     pub radio: String,
@@ -1371,8 +1265,6 @@ pub struct SpectrumFrame {
 /// hostapd interface from, and the transmit power it sets. Opaque to the
 /// controller, which never stores or shows it: the text holds passphrases
 /// and keys, so it is not in this type's `Debug` either.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RadioConfig {
     pub radio: Band,
@@ -1403,8 +1295,6 @@ impl Drop for RadioConfig {
 /// and `sha256`), by the configuration key the AP's image pins. `seq` grows
 /// with every configuration signed for the AP and `not_after` ends its
 /// validity soon after, so an old one cannot be replayed.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedConfig {
     /// The AP it is for, by its host name.
@@ -1422,8 +1312,6 @@ pub struct SignedConfig {
 }
 
 /// What came of a [`CtlMsg::ApplyConfig`].
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigApplied {
     pub sha256: [u8; 32],
@@ -1435,7 +1323,6 @@ pub struct ConfigApplied {
     pub detail: String,
 }
 
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RadioApplied {
     pub radio: Band,
@@ -1443,8 +1330,6 @@ pub struct RadioApplied {
 }
 
 /// How a radio took a new configuration, least disruptive first.
-///
-/// On the wire: a change to it bumps [`crate::PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mechanism {
     /// Nothing changed on the radio: its configuration is the same but for

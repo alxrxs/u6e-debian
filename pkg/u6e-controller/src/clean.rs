@@ -1,10 +1,12 @@
 //! What an agent sends that a person reads (its image's manifest, SSIDs,
 //! interface and radio names, identities, guards' details, hostapd's
-//! answers, the names mDNS carries), cleaned of control and Unicode format characters
-//! (`u6e_proto::text`) before it reaches the state, so no AP, and no client
-//! through one, can reorder or hide text in the UI.
+//! answers, the names mDNS carries), cleaned of control and Unicode format
+//! characters (`u6e_proto::text`) before it reaches the state, so no AP, and
+//! no client through one, can reorder or hide text in the UI.
 
-use u6e_proto::msg::{AgentMsg, Bss, EventKind, Hello, MdnsKey, Services, Snapshot, StationAuth};
+use u6e_proto::msg::{
+    AgentMsg, Bss, EventKind, Hello, MdnsKey, MeasureReport, Services, Snapshot, StationAuth,
+};
 use u6e_proto::text::{clean_in_place as clean, clean_lines};
 
 /// Cleans every string of `msg` a person reads.
@@ -24,7 +26,20 @@ pub fn agent_msg(msg: &mut AgentMsg) {
                 clean(&mut v.ifname);
                 clean(&mut v.detail);
             }
-            _ => {}
+            EventKind::Measured(m) => {
+                if let MeasureReport::Beacon(b) = &mut m.report {
+                    b.heard.iter_mut().flat_map(|h| &mut h.ssid).for_each(clean);
+                }
+            }
+            EventKind::Assoc { .. }
+            | EventKind::Disassoc { .. }
+            | EventKind::EapStart { .. }
+            | EventKind::EapOk { .. }
+            | EventKind::EapFail { .. }
+            | EventKind::EapTimeout { .. }
+            | EventKind::PskMismatch { .. }
+            | EventKind::BtmQuery { .. }
+            | EventKind::BtmResponse { .. } => {}
         },
         AgentMsg::Result(r) => clean(&mut r.detail),
         AgentMsg::Spectrum(f) => clean(&mut f.radio),
@@ -34,7 +49,16 @@ pub fn agent_msg(msg: &mut AgentMsg) {
         }
         AgentMsg::ConfigApplied(c) => clean(&mut c.detail),
         AgentMsg::Services(s) => services(s),
-        _ => {}
+        // An SSID there is the controller's own, given back to be found by.
+        AgentMsg::Limits(l) => l.iter_mut().for_each(|s| clean(&mut s.detail)),
+        AgentMsg::Capture(c) => clean(&mut c.reason),
+        AgentMsg::Pong(_)
+        | AgentMsg::Flows(_)
+        | AgentMsg::Bindings(_)
+        | AgentMsg::GuardDrops(_)
+        | AgentMsg::CaptureChunk(_)
+        | AgentMsg::SpeedTestOpen { .. }
+        | AgentMsg::SpeedTestReport(_) => {}
     }
 }
 
@@ -91,6 +115,62 @@ fn auth(a: &mut StationAuth) {
 mod tests {
     use super::*;
     use u6e_proto::msg::{Event, Guard, Violation};
+
+    #[test]
+    fn what_limits_captures_and_reports_say_is_cleaned() {
+        use u6e_proto::msg::{
+            BeaconMode, BeaconReport, CaptureState, HeardBss, LimitState, LimitStatus, LimitTarget,
+            Measurement,
+        };
+        let mac = [2, 0, 0, 0, 0, 1];
+        let dirty = || "a\u{202e}b\u{7}".to_owned();
+        let mut msgs = [
+            AgentMsg::Limits(vec![LimitState {
+                target: LimitTarget::Client(mac),
+                status: LimitStatus::Refused,
+                detail: dirty(),
+                down_bytes: 0,
+                up_bytes: 0,
+            }]),
+            AgentMsg::Capture(CaptureState {
+                id: 1,
+                running: false,
+                mechanism: None,
+                bytes: 0,
+                packets: 0,
+                dropped: 0,
+                reason: dirty(),
+            }),
+            AgentMsg::Event(Event {
+                at_ms: 0,
+                kind: EventKind::Measured(Measurement {
+                    id: 1,
+                    mac,
+                    bss: 0,
+                    report: MeasureReport::Beacon(BeaconReport {
+                        mode: BeaconMode::Table,
+                        heard: vec![HeardBss {
+                            bssid: mac,
+                            op_class: 81,
+                            channel: 1,
+                            rcpi: 0,
+                            rsni: 0,
+                            ssid: Some(dirty()),
+                        }],
+                        more: 0,
+                        unreadable: 0,
+                        declined: 0,
+                        last: true,
+                    }),
+                }),
+            }),
+        ];
+        for m in &mut msgs {
+            agent_msg(m);
+            let shown = format!("{m:?}");
+            assert!(shown.contains("\"ab\""), "{shown}");
+        }
+    }
 
     #[test]
     fn the_names_mdns_carries_are_cleaned() {

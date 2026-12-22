@@ -811,8 +811,6 @@ impl Session {
             }
             CtlMsg::CaptureStop { id } => self.captures.stop(id),
             CtlMsg::CaptureAck { id, seq } => self.captures.ack(id, seq),
-            // A newer controller's messages mean nothing to this agent.
-            _ => {}
         }
         Ok(())
     }

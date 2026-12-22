@@ -1249,8 +1249,12 @@ impl State {
                 self.service_events(changed);
                 None
             }
-            // A Pong only proves the agent is alive.
-            _ => None,
+            // A Pong only proves the agent is alive; the rest go to those
+            // who asked for them (`agents`).
+            AgentMsg::Pong(_)
+            | AgentMsg::CaptureChunk(_)
+            | AgentMsg::SpeedTestOpen { .. }
+            | AgentMsg::SpeedTestReport(_) => None,
         };
         if let Some(Change::Snapshot(_)) = &change
             && let Some(a) = self.aps.get(ap)
