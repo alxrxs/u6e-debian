@@ -1,34 +1,22 @@
-//! The agent's telemetry link: it dials the controller over the pinned-key TLS
-//! of `u6e_proto::tls`, and each end states its protocol in the version frame;
-//! a controller of another protocol is not spoken to. The agent then says who
-//! it is, sends a snapshot every tick (a delta against the previous one, a
-//! full key frame now and then), the events as they happen, and its clients'
-//! connections every minute, or at the cadence the controller sets, stretched
-//! for a large connection table. The
-//! controller sets the tick and that cadence, asks for key frames and flows,
-//! pings, and sends commands, each carried out with the snapshot sent last at
-//! hand and answered in turn, starts and stops radios' spectrum scans, whose
-//! frames leave as they come (see `spectrum`), and sends configurations,
-//! applied away from the link and answered once applied, in this session or
-//! the next (see `apply`), the client guards' mode and the leases they are
-//! seeded with, whose bindings, violations and mDNS table leave each tick
-//! (see `guards`), the rate limits, kept across sessions and synced with the AP
-//! each tick (see `limits`), a client's capture, whose chunks leave as
-//! the controller acknowledges them (see `capture`), and a speed test, which
-//! runs over a connection of its own (see `speedtest`); a silent or broken
-//! connection is dropped, its scans and its capture with it, and dialed
-//! again. The wait before a redial
-//! doubles from 1 s to 30 s until a session is useful (the controller said
-//! something in it), so a controller that takes each session and drops it is
-//! not redialed at once.
+//! The agent's telemetry link. It dials the controller (`dial`), and each end
+//! states its protocol in the version frame; a controller of another protocol
+//! is not spoken to. The agent says who it is, then sends a snapshot every
+//! tick (a delta against the one before, a full key frame now and then), the
+//! events as they happen and its clients' connections at a cadence of their
+//! own. The controller sets the tick and that cadence, and asks for the rest:
+//! see `command`, `apply`, `spectrum`, `capture`, `guards`, `limits` and
+//! `speedtest`.
+//!
+//! A silent or broken connection is dropped, its scans and its capture with
+//! it, and dialed again. The wait before that doubles until a session is
+//! useful (the controller said something in it), so that one that takes each
+//! session and drops it is not redialed at once.
 //!
 //! One thread owns the connection and waits with `poll` for the socket, an
-//! event, a spectrum frame or the next tick, so an event or a frame leaves at
-//! once without a polling loop; one due within 50 ms of the tick rides in its
-//! record.
-//! Received bytes are decrypted into a buffer and cut into frames only when
-//! whole, so no read can stop mid-frame. A second thread moves events into a
-//! ring of the newest [`EVENTS_MAX`] whether or not the link is up.
+//! event, a helper's frame or the next tick, so what comes leaves at once
+//! without a polling loop. Received bytes are decrypted into a buffer and cut
+//! into frames only when whole, so no read can stop mid-frame. A second thread
+//! keeps the newest [`EVENTS_MAX`] events whether or not the link is up.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -67,9 +55,16 @@ use crate::speedtest::{self, SpeedTests};
 /// one buffer may take, the whole of it rather than each system call
 /// (`deadline`), so a controller that trickles cannot hold the link.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// The first wait before a redial: a controller that restarts is back in
+/// about that.
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
-/// The tick until the controller sets one: the estate's scrape interval.
-const TICK_DEFAULT: Duration = Duration::from_secs(15);
+/// The tick until the controller sets one: what its metrics are read at.
+pub const TICK_DEFAULT: Duration = Duration::from_secs(15);
+/// What a controller may set it to: a snapshot costs too much to take more
+/// often, and [`KEY_EVERY`] would not hold with a longer one.
+const TICKS: RangeInclusive<u16> = 1..=60;
+/// How often a key frame is sent though a delta would do, which bounds how
+/// long the two ends could differ.
 const KEY_EVERY: Duration = Duration::from_secs(60);
 /// The flows' cadence until the controller sets one; what it may set is
 /// held between [`FLOWS_MIN`] and this.
@@ -143,25 +138,33 @@ impl Config {
     }
 }
 
-/// What the agent holds across sessions: the client guards' place, the
-/// rate limits the controller gave and the speed test that may run.
-pub struct Held {
-    pub guards: Guards,
-    pub limits: Limits,
-    pub speedtests: SpeedTests,
+/// What the link calls on, only while connected but for `snapshot` (see
+/// there).
+pub struct Duties {
+    /// Takes the snapshot of a sequence number; of 0 between dials, for the
+    /// rate limits kept to stay in step with the AP.
+    pub snapshot: Box<dyn FnMut(u64) -> Snapshot>,
+    /// Reads the flows: called with the seq of the message, the stations of
+    /// the last snapshot and whether every connection is wanted; the flows
+    /// and the connections read for them, `None` when there are none to send.
+    pub flows: Box<FlowSource>,
+    /// Carries out a command, with the snapshot sent last.
+    pub command: Box<CommandRunner>,
+    pub applier: Box<dyn ConfigApplier>,
 }
 
-/// What reads the flows: called with the seq of the message, the stations
-/// of the last snapshot and whether every connection is wanted; the flows
-/// and the connections read for them, `None` when there are none to send.
-pub trait FlowSource: FnMut(u64, &[[u8; 6]], bool) -> Option<(Flows, usize)> {}
+pub type FlowSource = dyn FnMut(u64, &[[u8; 6]], bool) -> Option<(Flows, usize)>;
+pub type CommandRunner = dyn FnMut(&Command, Option<&Snapshot>) -> CommandResult;
 
-impl<F: FnMut(u64, &[[u8; 6]], bool) -> Option<(Flows, usize)>> FlowSource for F {}
-
-/// What carries out a command: called with it and the snapshot sent last.
-pub trait CommandRunner: FnMut(&Command, Option<&Snapshot>) -> CommandResult {}
-
-impl<F: FnMut(&Command, Option<&Snapshot>) -> CommandResult> CommandRunner for F {}
+/// What the agent holds across sessions: its duties, the client guards'
+/// place, the rate limits the controller gave and the speed test that may
+/// run.
+struct Held {
+    duties: Duties,
+    guards: Guards,
+    limits: Limits,
+    speedtests: SpeedTests,
+}
 
 /// What applies the configurations the controller sends, away from the link:
 /// one can take the better part of a minute (a Wi-Fi restart).
@@ -175,38 +178,19 @@ pub trait ConfigApplier {
     fn take(&mut self) -> Vec<ConfigApplied>;
 }
 
-/// Runs the link for the life of the process. `snapshot` is called with the
-/// sequence number of each snapshot, `flows` for each flows message,
-/// `command` for each command and `applier` for each configuration; all only
-/// while connected, but for `snapshot` with 0 between dials while rate
-/// limits are kept, which it keeps in step with the AP.
-pub fn run(
-    cfg: Config,
-    snapshot: impl FnMut(u64) -> Snapshot,
-    flows: impl FlowSource,
-    command: impl CommandRunner,
-    applier: impl ConfigApplier,
-    events: Receiver<Happened>,
-) -> ! {
+/// Runs the link for the life of the process.
+pub fn run(cfg: Config, duties: Duties, events: Receiver<Happened>) -> ! {
     let events = Arc::new(Mutex::new(Some(events)));
-    run_with(cfg, snapshot, flows, command, applier, || {
-        Ring::relay(&events)
-    })
+    run_with(cfg, duties, || Ring::relay(&events))
 }
 
 /// The link. `relay` starts the ring the events go through; it is tried again
 /// before each connection until it works, and meanwhile the link carries the
 /// snapshots alone. Nothing here may stop the agent: it has other duties.
-fn run_with(
-    cfg: Config,
-    mut snapshot: impl FnMut(u64) -> Snapshot,
-    mut flows: impl FlowSource,
-    mut command: impl CommandRunner,
-    mut applier: impl ConfigApplier,
-    mut relay: impl FnMut() -> io::Result<Arc<Ring>>,
-) -> ! {
+fn run_with(cfg: Config, duties: Duties, mut relay: impl FnMut() -> io::Result<Arc<Ring>>) -> ! {
     let client = tls::client_config(&cfg.identity, cfg.controller_key);
     let mut held = Held {
+        duties,
         guards: Guards::new(cfg.guards.clone(), cfg.guards_cursor.clone()),
         limits: Limits::new(cfg.shaper.clone(), cfg.net.clone()),
         speedtests: SpeedTests::new(
@@ -229,15 +213,7 @@ fn run_with(
         // A session the controller said nothing in counts as a failed dial.
         let failure = match connect(&cfg, &client) {
             Ok(mut s) => {
-                let Err(e) = s.serve(
-                    &cfg,
-                    ring.as_deref(),
-                    &mut snapshot,
-                    &mut flows,
-                    &mut command,
-                    &mut applier,
-                    &mut held,
-                );
+                let Err(e) = s.serve(&cfg, ring.as_deref(), &mut held);
                 if s.heard {
                     eprintln!("u6e-agent: link to {} down: {e}", cfg.controller);
                     backoff = *cfg.backoff.start();
@@ -251,21 +227,22 @@ fn run_with(
             Err(e) => Some(e.to_string()),
         };
         failed.note(failure);
-        wait_away(backoff, &mut snapshot, &mut held);
+        wait_away(backoff, &mut held);
         backoff = (backoff * 2).min(*cfg.backoff.end());
     }
 }
 
-/// How often the rate limits kept are looked at while the controller is away.
+/// How often the rate limits kept are looked at while the controller is away:
+/// how late one may follow a client that roams.
 const AWAY_TICK: Duration = Duration::from_secs(10);
 
 /// Waits `backoff` before the next dial, the rate limits the controller gave
 /// kept in step with the AP meanwhile (a client roams, a BSS is made again).
-fn wait_away(backoff: Duration, snapshot: &mut impl FnMut(u64) -> Snapshot, held: &mut Held) {
+fn wait_away(backoff: Duration, held: &mut Held) {
     let until = Instant::now() + backoff;
     loop {
         if held.limits.kept() {
-            held.limits.tick_away(&snapshot(0));
+            held.limits.tick_away(&(held.duties.snapshot)(0));
         }
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -354,9 +331,9 @@ fn connect(cfg: &Config, client: &Arc<ClientConfig>) -> io::Result<Session> {
     Ok(s)
 }
 
-/// The tick the controller asked for, kept within 1 to 60 s.
+/// The tick the controller asked for, kept within [`TICKS`].
 fn clamp_tick(secs: u16) -> Duration {
-    Duration::from_secs(u64::from(secs.clamp(1, 60)))
+    Duration::from_secs(u64::from(secs.clamp(*TICKS.start(), *TICKS.end())))
 }
 
 /// The flows' cadence the controller asked for, kept within [`FLOWS_MIN`]
@@ -487,15 +464,10 @@ impl Session {
 
     /// Serves the connection until it fails; without a ring, the snapshots
     /// and flows alone.
-    #[allow(clippy::too_many_arguments)]
     fn serve(
         &mut self,
         cfg: &Config,
         ring: Option<&Ring>,
-        snapshot: &mut impl FnMut(u64) -> Snapshot,
-        flows: &mut impl FlowSource,
-        command: &mut impl CommandRunner,
-        applier: &mut impl ConfigApplier,
         held: &mut Held,
     ) -> io::Result<Infallible> {
         let mut out = Vec::new();
@@ -510,7 +482,7 @@ impl Session {
             let now = Instant::now();
             let ticked = now >= self.due;
             if ticked {
-                self.snapshot_into(&mut out, now, snapshot)?;
+                self.snapshot_into(&mut out, now, &mut held.duties)?;
                 held.guards.read_into(&mut out)?;
                 if let Some(last) = &self.prev {
                     held.limits.tick(last);
@@ -520,9 +492,9 @@ impl Session {
                 write_frame(&mut out, &m)?;
             }
             if now >= self.flows_due {
-                self.flows_into(&mut out, now, flows)?;
+                self.flows_into(&mut out, now, &mut held.duties)?;
             }
-            for a in applier.take() {
+            for a in held.duties.applier.take() {
                 write_frame(&mut out, &AgentMsg::ConfigApplied(a))?;
             }
             self.spectrum.read(&mut self.spectrum_out);
@@ -540,9 +512,9 @@ impl Session {
                 out.clear();
             }
             // On the first pass, what came with the version frame.
-            self.process(command, applier, held)?;
-            if self.wait(ring, applier.fd(), cfg.silence, &held.limits) {
-                self.receive(command, applier, held)?;
+            self.process(held)?;
+            if self.wait(ring, held.duties.applier.fd(), cfg.silence, &held.limits) {
+                self.receive(held)?;
             }
             held.limits.confirm(limits::unacked(self.sock.as_raw_fd()));
             if self.heard && !up {
@@ -560,10 +532,10 @@ impl Session {
         &mut self,
         out: &mut Vec<u8>,
         now: Instant,
-        snapshot: &mut impl FnMut(u64) -> Snapshot,
+        duties: &mut Duties,
     ) -> io::Result<()> {
         self.seq += 1;
-        let next = snapshot(self.seq);
+        let next = (duties.snapshot)(self.seq);
         let delta = self
             .prev
             .take()
@@ -617,7 +589,7 @@ impl Session {
         &mut self,
         out: &mut Vec<u8>,
         now: Instant,
-        flows: &mut impl FlowSource,
+        duties: &mut Duties,
     ) -> io::Result<()> {
         let stations: Vec<[u8; 6]> = self
             .prev
@@ -625,7 +597,8 @@ impl Session {
             .flat_map(|s| s.stations.iter().map(|st| st.mac))
             .collect();
         self.flow_conns = 0;
-        if let Some((f, conns)) = flows(self.flow_seq + 1, &stations, self.want_full) {
+        let read = (duties.flows)(self.flow_seq + 1, &stations, self.want_full);
+        if let Some((f, conns)) = read {
             write_frame(out, &AgentMsg::Flows(f))?;
             self.flow_seq += 1;
             self.flow_conns = conns;
@@ -698,15 +671,10 @@ impl Session {
 
     /// Takes in what the readable socket holds and acts on every whole frame
     /// received so far, those that came with the controller's close too.
-    fn receive(
-        &mut self,
-        command: &mut impl CommandRunner,
-        applier: &mut impl ConfigApplier,
-        held: &mut Held,
-    ) -> io::Result<()> {
+    fn receive(&mut self, held: &mut Held) -> io::Result<()> {
         self.read_records(Instant::now() + self.io)?;
         let closed = self.take_plaintext()?;
-        self.process(command, applier, held)?;
+        self.process(held)?;
         if closed {
             return Err(ErrorKind::UnexpectedEof.into());
         }
@@ -734,30 +702,19 @@ impl Session {
     }
 
     /// Acts on every whole frame in `inbuf`.
-    fn process(
-        &mut self,
-        command: &mut impl CommandRunner,
-        applier: &mut impl ConfigApplier,
-        held: &mut Held,
-    ) -> io::Result<()> {
+    fn process(&mut self, held: &mut Held) -> io::Result<()> {
         let mut used = 0;
         while let Some((msg, n)) = decode_frame::<CtlMsg>(&self.inbuf[used..])? {
             used += n;
             self.last_rx = Instant::now();
             self.heard = true;
-            self.handle(msg, command, applier, held)?;
+            self.handle(msg, held)?;
         }
         consume(&mut self.inbuf, used);
         Ok(())
     }
 
-    fn handle(
-        &mut self,
-        msg: CtlMsg,
-        command: &mut impl CommandRunner,
-        applier: &mut impl ConfigApplier,
-        held: &mut Held,
-    ) -> io::Result<()> {
+    fn handle(&mut self, msg: CtlMsg, held: &mut Held) -> io::Result<()> {
         match msg {
             CtlMsg::SetTick { secs } => {
                 self.tick = clamp_tick(secs);
@@ -787,7 +744,7 @@ impl Session {
                 self.send_msg(&AgentMsg::Result(result))?;
             }
             CtlMsg::Command(c) => {
-                let result = command(&c, self.prev.as_ref());
+                let result = (held.duties.command)(&c, self.prev.as_ref());
                 self.send_msg(&AgentMsg::Result(result))?;
             }
             CtlMsg::WantFlows { full } => {
@@ -808,7 +765,7 @@ impl Session {
                 self.send_msg(&answer)?;
             }
             CtlMsg::ApplyConfig(config) => {
-                if let Some(answer) = applier.submit(config, self.prev.as_ref()) {
+                if let Some(answer) = held.duties.applier.submit(config, self.prev.as_ref()) {
                     self.send_msg(&AgentMsg::ConfigApplied(answer))?;
                 }
             }
@@ -1150,6 +1107,9 @@ mod tests {
         }
     }
 
+    /// A [`FlowSource`] a test's link takes to its thread.
+    type SendFlows = Box<dyn FnMut(u64, &[[u8; 6]], bool) -> Option<(Flows, usize)> + Send>;
+
     /// A link running in its own thread (it lives until the test process ends).
     struct Agent {
         events: SyncSender<Happened>,
@@ -1172,14 +1132,15 @@ mod tests {
             tweak: impl FnOnce(&mut Config),
             snapshot: impl FnMut(u64) -> Snapshot + Send + 'static,
         ) -> Self {
-            Self::start(fake, relay_failures, tweak, snapshot, |_, _, _| None)
+            let none = Box::new(|_, _: &[[u8; 6]], _| None);
+            Self::start(fake, relay_failures, tweak, snapshot, none)
         }
 
         /// An agent whose flows come from `flows`.
         fn spawn_flows(
             fake: &Fake,
             snapshot: impl FnMut(u64) -> Snapshot + Send + 'static,
-            flows: impl FlowSource + Send + 'static,
+            flows: SendFlows,
         ) -> Self {
             Self::start(fake, 0, |_| {}, snapshot, flows)
         }
@@ -1189,7 +1150,7 @@ mod tests {
             relay_failures: u32,
             tweak: impl FnOnce(&mut Config),
             snapshot: impl FnMut(u64) -> Snapshot + Send + 'static,
-            flows: impl FlowSource + Send + 'static,
+            flows: SendFlows,
         ) -> Self {
             let (events, rx) = sync_channel(EVENTS_MAX);
             let (tick_tx, ticks) = mpsc::channel();
@@ -1223,7 +1184,13 @@ mod tests {
                     snapshot(seq)
                 };
                 let applier = Worker::new(applied).unwrap();
-                run_with(cfg, snap, flows, answer, applier, relay)
+                let duties = Duties {
+                    snapshot: Box::new(snap),
+                    flows,
+                    command: Box::new(answer),
+                    applier: Box::new(applier),
+                };
+                run_with(cfg, duties, relay)
             });
             Agent {
                 events,
@@ -1691,12 +1658,12 @@ mod tests {
     }
 
     impl FlowCalls {
-        fn source() -> (Self, impl FlowSource + Send + 'static) {
+        fn source() -> (Self, SendFlows) {
             Self::of_table(0)
         }
 
         /// Flows read from a table of `conns` connections.
-        fn of_table(conns: usize) -> (Self, impl FlowSource + Send + 'static) {
+        fn of_table(conns: usize) -> (Self, SendFlows) {
             let (tx, rx) = mpsc::channel();
             let flows = move |seq, stations: &[[u8; 6]], full| {
                 let _ = tx.send((seq, stations.to_vec(), full, Instant::now()));
@@ -1709,7 +1676,7 @@ mod tests {
                     conns,
                 ))
             };
-            (FlowCalls { rx }, flows)
+            (FlowCalls { rx }, Box::new(flows))
         }
 
         fn next(&self) -> (u64, Vec<[u8; 6]>, bool, Instant) {
@@ -2202,7 +2169,7 @@ mod tests {
         assert!(scan.closed_within(WAIT));
     }
 
-    /// Review focus 2: the controller goes mid-scan, by closing the session
+    /// The controller goes mid-scan, by closing the session
     /// or by falling silent, and the agent stops the scan itself.
     #[test]
     fn link_loss_stops_scan() {

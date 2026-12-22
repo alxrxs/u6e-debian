@@ -188,14 +188,13 @@ fn start_link(
     let cfg = link::Config::new(l.controller, identity, l.controller_key, hello);
     let (collector, flows) = (Arc::clone(collector), Arc::clone(collector));
     spawn_or_log("link", move || {
-        link::run(
-            cfg,
-            move |seq| lock(&collector).snapshot(seq),
-            move |seq, stations, full| lock(&flows).flows(seq, stations, full),
-            move |c, last| commands.run(c, last),
-            worker,
-            rx,
-        )
+        let duties = link::Duties {
+            snapshot: Box::new(move |seq| lock(&collector).snapshot(seq)),
+            flows: Box::new(move |seq, stations, full| lock(&flows).flows(seq, stations, full)),
+            command: Box::new(move |c, last| commands.run(c, last)),
+            applier: Box::new(worker),
+        };
+        link::run(cfg, duties, rx)
     });
 }
 
