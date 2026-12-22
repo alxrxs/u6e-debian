@@ -1161,11 +1161,11 @@ if [ "$up" -lt 600 ]; then
 	logger -t u6e-coredump -p daemon.err "not rebooting: up only ${up}s, so $dev runs on as the driver recovered it"
 	exit 0
 fi
-if [ "$size" -le 33553920 ]; then
-	dd if="$f" of=/dev/mmcblk0 bs=512 seek=5010001 conv=fsync,sync 2>/dev/null
-	printf 'U6EDUMP %s %s\n' "${f##*/}" "$size" | dd of=/dev/mmcblk0 bs=512 seek=5010000 conv=fsync,sync 2>/dev/null
-else
+if [ "$size" -gt $(((32 << 20) - 512)) ]; then
 	logger -t u6e-coredump -p daemon.err "crash dump of $dev too large to keep across the reboot ($size bytes)"
+elif ! { dd if="$f" of=/dev/mmcblk0 bs=512 seek=5010001 conv=fsync,sync 2>/dev/null &&
+	printf 'U6EDUMP %s %s\n' "${f##*/}" "$size" | dd of=/dev/mmcblk0 bs=512 seek=5010000 conv=fsync,sync 2>/dev/null; }; then
+	logger -t u6e-coredump -p daemon.err "crash dump of $dev not kept across the reboot: eMMC write failed"
 fi
 logger -t u6e-coredump -p daemon.warning "rebooting: $dev crashed and a recovered radio is not trusted"
 systemctl --no-block reboot
@@ -1185,10 +1185,15 @@ EOF
 [ "$magic" = U6EDUMP ] || exit 0
 case $name in *[!0-9A-Za-z.:_-]* | '' | .*) exit 1 ;; esac
 case $size in *[!0-9]* | '') exit 1 ;; esac
-[ "$size" -le 33553920 ]
+[ "$size" -le $(((32 << 20) - 512)) ]
 dir=/var/lib/u6e-coredump
 mkdir -p $dir
 dd if=/dev/mmcblk0 bs=512 skip=5010001 count=$(((size + 511) / 512)) 2>/dev/null | head -c "$size" > "$dir/$name"
+# Read short: the raw copy stays, for another try at the next boot.
+[ "$(stat -c %s "$dir/$name")" = "$size" ] || {
+	logger -t u6e-coredump -p daemon.err "firmware crash dump $dir/$name is cut short: eMMC read failed"
+	exit 1
+}
 dd if=/dev/zero of=/dev/mmcblk0 bs=512 seek=5010000 count=$(((size + 511) / 512 + 1)) conv=fsync 2>/dev/null
 logger -t u6e-coredump -p daemon.warning "firmware crash dump from before the reboot restored: $dir/$name ($size bytes)"
 RESTORE
