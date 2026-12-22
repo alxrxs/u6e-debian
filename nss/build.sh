@@ -45,6 +45,8 @@ prepare() { # <package>: pinned source + its patches
 			tar -x -C "$s" --strip-components="$(awk -F/ '{print NF}' <<< "$sub")"
 	else
 		[ -d "$s/.git" ] || git clone -q "$url" "$s"
+		# A pin newer than the clone.
+		git -C "$s" cat-file -e "$rev^{commit}" 2>/dev/null || git -C "$s" fetch -q origin
 		git -C "$s" -c advice.detachedHead=false checkout -qf "$rev"
 		git -C "$s" clean -qfdx
 	fi
@@ -150,7 +152,11 @@ build() {
 		# NSS core firmware: Qualcomm's QSDK 12.2 IPQ5018 build (May 2025, the newest
 		# for this SoC; 12.5 ignores the host's TX checksum flags), as republished by
 		# qosmio/qca-sdk-nss-fw (Qualcomm's own repo stops at 12.0).
-		[ -f "$N/dl/$NSSFW.tar.zst" ] || { mkdir -p "$N/dl"; curl -fsSL -o "$N/dl/$NSSFW.tar.zst" "$NSSFW_URL"; }
+		if [ ! -f "$N/dl/$NSSFW.tar.zst" ]; then
+			mkdir -p "$N/dl"
+			curl -fsSL --connect-timeout 30 --speed-time 60 -o "$N/dl/$NSSFW.part" "$NSSFW_URL"
+			mv "$N/dl/$NSSFW.part" "$N/dl/$NSSFW.tar.zst"
+		fi
 		echo "$NSSFW_SHA256  $N/dl/$NSSFW.tar.zst" | sha256sum -c --quiet
 		rm -rf "$s"; mkdir -p "$s" "$OUT/firmware"
 		zstd -dc "$N/dl/$NSSFW.tar.zst" | tar -x -C "$s" --strip-components=1 "$NSSFW/$NSSFW_IPQ5018"

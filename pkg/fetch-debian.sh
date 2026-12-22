@@ -9,6 +9,6 @@ dir=$1 at=$2 pool=$3
 shift 3
 for f in "$@"; do
 	sum=${f%%=*} name=${f#*=}
-	curl -fsSL -o "$dir/$name" "https://snapshot.debian.org/archive/debian/$at/pool/$pool/$name"
+	curl -fsSL --connect-timeout 30 --speed-time 60 -o "$dir/$name" "https://snapshot.debian.org/archive/debian/$at/pool/$pool/$name"
 	echo "$sum  $dir/$name" | sha256sum -c --quiet
 done
