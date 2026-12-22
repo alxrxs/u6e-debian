@@ -1236,7 +1236,7 @@ index 7a2fd83..fd390d4 100644
  	/* protected by ab->data_lock */
  	struct ieee80211_key_conf *keys[WMI_MAX_KEY_INDEX + 1];
 diff --git a/local-symbols b/local-symbols
-index 2c88ee3..ef10bb9 100644
+index f49c95a..df1cc20 100644
 --- a/local-symbols
 +++ b/local-symbols
 @@ -159,6 +159,7 @@ WCN36XX_DEBUGFS=

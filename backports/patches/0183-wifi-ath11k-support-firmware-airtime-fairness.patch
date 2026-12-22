@@ -15,7 +15,7 @@ The firmware schedules a station only within the share of its ATF group,
 so group 0, which every station belongs to, first gets the whole radio
 (WMI_ATF_SSID_GROUPING_REQUEST_CMDID, fair policy). Without it the
 firmware gives each station a share of an empty group and passes no data
-to it at all; that was the failure of the first version of this commit.
+to it at all.
 
 On the U6 Enterprise's QCN9074 (WLAN.HK.2.9.0.1), a station capped at
 100/1000 under strict scheduling falls from 885 to 122 Mbit/s downlink

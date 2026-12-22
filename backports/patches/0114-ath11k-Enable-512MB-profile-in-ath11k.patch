@@ -428,7 +428,7 @@ index f5442a0..062b60b 100644
  enum ath11k_qmi_file_type {
  	ATH11K_QMI_FILE_TYPE_BDF_GOLDEN,
 diff --git a/local-symbols b/local-symbols
-index ef10bb9..95bcdf7 100644
+index df1cc20..66f01ca 100644
 --- a/local-symbols
 +++ b/local-symbols
 @@ -160,6 +160,8 @@ ATH11K=

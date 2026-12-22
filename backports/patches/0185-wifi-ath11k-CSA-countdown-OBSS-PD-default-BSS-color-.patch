@@ -4,7 +4,6 @@ Date: Sat, 3 Oct 2026 22:35:15 +0300
 Subject: [PATCH] wifi: ath11k: CSA countdown, OBSS PD default, BSS color while
  disabled
 
-Same code as the upstream candidates on linux-next ath11k-he-fixes:
 - count down channel switch announcements in mac80211 (an event per
   count, as ath12k does), so probe responses carry the live count;
 - leave OBSS PD off when spatial reuse is not configured, instead of

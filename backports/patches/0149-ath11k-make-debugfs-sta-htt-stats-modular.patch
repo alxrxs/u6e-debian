@@ -218,7 +218,7 @@ index e1910ca..da255ef 100644
  	.sta_add_debugfs		= ath11k_debugfs_sta_op_add,
  #endif
 diff --git a/local-symbols b/local-symbols
-index 95bcdf7..f9b3696 100644
+index 66f01ca..a2bafde 100644
 --- a/local-symbols
 +++ b/local-symbols
 @@ -164,6 +164,8 @@ ATH11K_MEM_PROFILE_256M=

@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrei-Alexandru Bleortu <me@andrei-z.com>
 Date: Sat, 3 Oct 2026 22:32:09 +0300
-Subject: [PATCH] wifi: ath11k: beacon protection and ATF fixes from review
- (v3)
+Subject: [PATCH] wifi: ath11k: beacon protection for APs only, ATF not
+ required
 
 Beacon protection: only an AP's BIGTK goes to the firmware (a station
 verifies beacons in software), and installing a BIGTK no longer
@@ -10,8 +10,7 @@ overwrites the peer's group key index and cipher, which the data path
 uses to decrypt group addressed frames; the feature is advertised only
 with hardware crypto. ATF: the command ID and TLV tags sit in their
 enums (the TLV enum has a gap there, so no other value moves), and a
-radio whose firmware refuses ATF keeps working. Same code as the
-upstream v3 series.
+radio on which ATF cannot be enabled keeps working.
 ---
  drivers/net/wireless/ath/ath11k/mac.c | 23 +++++++++++++----------
  drivers/net/wireless/ath/ath11k/wmi.h |  8 +++-----
