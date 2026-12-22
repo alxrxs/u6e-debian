@@ -250,7 +250,9 @@ pub enum AuthKind {
     Sae,
     /// Enhanced Open (OWE): no authentication, but a key of its own.
     Owe,
-    /// Anything else: an open network, FILS.
+    /// An open network: no AKM suite.
+    Open,
+    /// Anything else: FILS, a vendor's suite.
     Other,
 }
 
@@ -259,6 +261,9 @@ const IEEE80211: u32 = 0x000f_ac00;
 
 impl StationAuth {
     pub fn kind(&self) -> AuthKind {
+        if self.akm == 0 {
+            return AuthKind::Open;
+        }
         if self.akm & !0xff != IEEE80211 {
             return AuthKind::Other;
         }
@@ -1559,7 +1564,7 @@ mod tests {
             (0x000f_ac12, AuthKind::Owe),
             (0x000f_ac0e, AuthKind::Other),
             (0x0050_f201, AuthKind::Other),
-            (0, AuthKind::Other),
+            (0, AuthKind::Open),
         ] {
             assert_eq!(kind(akm), want, "{akm:08x}");
         }

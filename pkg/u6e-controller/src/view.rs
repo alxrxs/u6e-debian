@@ -824,7 +824,8 @@ pub fn method(a: &StationAuth) -> String {
         AuthKind::MacAuth => "MAC authentication".into(),
         AuthKind::Sae => "WPA3-Personal".into(),
         AuthKind::Owe => "Enhanced Open".into(),
-        AuthKind::Other => "Open or other".into(),
+        AuthKind::Open => "Open".into(),
+        AuthKind::Other => "Other".into(),
     }
 }
 

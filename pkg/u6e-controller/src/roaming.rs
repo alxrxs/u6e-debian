@@ -28,47 +28,64 @@ use u6e_proto::msg::{AuthKind, Band, Event, EventKind, Snapshot, StationAuth};
 use crate::sessions::{self, Roamed, Session, Sessions};
 use crate::state::{Action, Naming};
 use crate::time::{DAY_MS, HOUR_MS, unix_ms};
-use crate::timeline::{End, Place};
+use crate::timeline::{self, End, Place};
 
-/// How long roams and steering records are kept, and how many at most.
-pub const KEEP_MS: u64 = 7 * DAY_MS;
+/// How long roams and steering records are kept: as long as the timelines
+/// they are read beside.
+pub const KEEP_MS: u64 = timeline::KEEP_MS;
+/// The roams kept at most: near 300 a day for the week, a few hundred bytes
+/// each; and the steering records, fewer as not every roam is steered.
 pub const ROAMS_MAX: usize = 2000;
 pub const STEERS_MAX: usize = 1000;
 /// The steering records kept of one client: one sending query after query
 /// cannot push the others' out.
 pub const STEERS_PER_CLIENT: usize = 50;
-/// The clients whose readings are kept, the least recently heard dropped.
+/// The clients whose readings are kept, the least recently heard dropped:
+/// several times what the access points of one site serve in a day.
 pub const CLIENTS_MAX: usize = 512;
-/// The sticky threshold unless the configuration sets another.
+/// The sticky threshold unless the configuration sets another: about where
+/// phones and laptops start to look for another AP themselves (-70 to -75).
 pub const STICKY_DBM: i8 = -72;
-/// How much stronger another AP's view must be for a client to be sticky.
+/// How much stronger another AP's view must be for a client to be sticky: the
+/// gain a phone asks for before it moves while it carries data.
 pub const BETTER_DB: i16 = 8;
-/// The oldest reading that stands for another AP's view, and how far the
-/// client's signal may drift on its current AP before the view is dropped.
+/// The oldest reading that stands for another AP's view: what a client's day
+/// at the site showed.
 pub const VIEW_MS: u64 = DAY_MS;
+/// How far the client's signal may drift on its current AP before the view is
+/// dropped: twice the distance in the open, more than a turned phone.
 pub const MOVED_DB: i16 = 6;
-/// The longest step between two readings counted as sticky.
+/// The longest step between two readings counted as sticky: past it, the AP
+/// was not heard, and what the client did meanwhile is not known.
 pub const STEP_MS: u64 = 30_000;
-/// A roam whose session ends this soon failed.
+/// The oldest last reading that still says how a client stands: one such step
+/// may be missed.
+const FRESH_MS: u64 = 2 * STEP_MS;
+/// A roam whose session ends this soon failed: a client that stays has its
+/// address and its first traffic well before.
 pub const FAILED_MS: u64 = 30_000;
-/// A client that roams this soon after a steer followed it, and how much
-/// earlier it may have, as two APs' clocks and reports have it.
+/// A client that roams this soon after a steer followed it (it scans for some
+/// seconds first), and how much earlier it may have, as two APs' clocks and
+/// reports have it.
 pub const MOVE_MS: u64 = 10_000;
 const SLACK_MS: u64 = 1000;
 /// How soon a client's answer follows a query's request, and an admin's
-/// steer the answer to it (the admin's result comes after the answer).
+/// steer the answer to it (the admin's result comes after the answer): the
+/// agent waits 3 s for one, and the rest is the way to the controller.
 const ANSWER_MS: u64 = 5_000;
 const ADMIN_MS: u64 = 10_000;
-/// The admins' steers remembered for their answers, at most.
+/// The admins' steers remembered for their answers, at most: more than anyone
+/// asks for within [`ADMIN_MS`].
 const ADMIN_STEERS: usize = 64;
 /// An EAP start is a roam's when it came after the old AP last heard the
 /// client, or this soon before the new AP authorized it, and no later than
 /// this after (a session learnt from a snapshot begins at its association,
 /// which EAP follows).
 const EAP_SLACK_MS: u64 = 5000;
-/// The same power, within a dB (mBm).
+/// The same power, within the dB the radios report it to (mBm).
 const SAME_POWER_MBM: i32 = 100;
-/// The roams and steering records `/api/roaming` shows of the site.
+/// The roams and steering records `/api/roaming` shows of the site: a few
+/// screens of each.
 pub const ROAMS_SHOWN: usize = 200;
 pub const STEERS_SHOWN: usize = 100;
 /// Sticky time is kept in 5-minute buckets over the last day.
@@ -88,16 +105,19 @@ pub enum Kind {
     Sae,
     /// No authentication: an open network or Enhanced Open (OWE).
     Open,
+    /// A way this does not know (FILS, a vendor's own).
+    Other,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [
+    pub const ALL: [Kind; 7] = [
         Kind::Ft,
         Kind::Eap,
         Kind::Cached,
         Kind::Psk,
         Kind::Sae,
         Kind::Open,
+        Kind::Other,
     ];
 
     pub fn name(self) -> &'static str {
@@ -108,6 +128,7 @@ impl Kind {
             Kind::Psk => "psk",
             Kind::Sae => "sae",
             Kind::Open => "open",
+            Kind::Other => "other",
         }
     }
 
@@ -120,7 +141,8 @@ impl Kind {
             AuthKind::Eap => Kind::Cached,
             AuthKind::MacAuth => Kind::Psk,
             AuthKind::Sae => Kind::Sae,
-            AuthKind::Owe | AuthKind::Other => Kind::Open,
+            AuthKind::Open | AuthKind::Owe => Kind::Open,
+            AuthKind::Other => Kind::Other,
         }
     }
 }
@@ -299,11 +321,11 @@ struct Client {
     readings: Vec<Reading>,
     /// The session its last reading belongs to, the session that one
     /// replaced (whose readings alone are other APs' views of it), its first
-    /// signal in it, and its last reading's AP, band, signal and time.
+    /// signal in it, and its last reading.
     session: u64,
     replaced: Option<u64>,
     arrived: i8,
-    at: Option<(String, Band, i8, u64)>,
+    last: Option<Reading>,
     sticky_since: Option<u64>,
     view: Option<View>,
     /// Sticky milliseconds by 5-minute bucket, oldest first.
@@ -319,7 +341,7 @@ impl Client {
         let readings = self.readings.iter().map(|r| r.at_ms);
         let rest = [
             self.eap_start.as_ref().map(|e| e.1),
-            self.at.as_ref().map(|a| a.3),
+            self.last.as_ref().map(|r| r.at_ms),
         ];
         readings
             .chain(rest.into_iter().flatten())
@@ -348,7 +370,7 @@ impl Client {
             self.session = now.session;
             self.replaced = replaced;
             self.arrived = now.signal;
-            self.at = None;
+            self.last = None;
             self.sticky_since = None;
         }
         let still = (i16::from(now.signal) - i16::from(self.arrived)).abs() <= MOVED_DB;
@@ -372,10 +394,10 @@ impl Client {
         // time before the first is not known to have been sticky.
         let was = self.sticky_since.is_some();
         let step = self
-            .at
+            .last
             .as_ref()
             .filter(|_| sticky && was)
-            .map(|a| now.at_ms.saturating_sub(a.3).min(STEP_MS));
+            .map(|r| now.at_ms.saturating_sub(r.at_ms).min(STEP_MS));
         if let Some(ms) = step.filter(|&ms| ms > 0) {
             let bucket = now.at_ms / BUCKET_MS;
             match self.buckets.back_mut() {
@@ -384,7 +406,7 @@ impl Client {
             }
         }
         self.sticky_since = sticky.then(|| self.sticky_since.unwrap_or(now.at_ms));
-        self.at = Some((now.ap.clone(), now.band, now.signal, now.at_ms));
+        self.last = Some(now.clone());
         match self
             .readings
             .iter_mut()
@@ -398,18 +420,17 @@ impl Client {
 
     /// Whether its last reading is recent enough for its state to stand.
     fn fresh(&self, now_ms: u64) -> bool {
-        self.at
-            .as_ref()
-            .is_some_and(|a| a.3 + 2 * STEP_MS >= now_ms)
+        let last = self.last.as_ref();
+        last.is_some_and(|r| r.at_ms + FRESH_MS >= now_ms)
     }
 
     /// Where it is sticky now, while its last reading is fresh.
     fn sticky_now(&self, now_ms: u64) -> Option<StickyNow> {
-        let (ap, band, signal, _) = self.at.as_ref().filter(|_| self.fresh(now_ms))?;
+        let last = self.last.as_ref().filter(|_| self.fresh(now_ms))?;
         Some(StickyNow {
-            ap: ap.clone(),
-            band: *band,
-            signal: *signal,
+            ap: last.ap.clone(),
+            band: last.band,
+            signal: last.signal,
             since_ms: self.sticky_since?,
             view: self.view.clone()?,
         })
@@ -446,6 +467,15 @@ pub struct Counts {
     pub moved: BTreeMap<String, u64>,
 }
 
+/// An admin's steer of a client off `ap`, `by` whom.
+#[derive(Debug)]
+struct AdminSteer {
+    mac: [u8; 6],
+    ap: String,
+    by: Option<String>,
+    at_ms: u64,
+}
+
 #[derive(Debug)]
 pub struct Roaming {
     sticky_dbm: i8,
@@ -455,8 +485,8 @@ pub struct Roaming {
     roams: VecDeque<Roam>,
     steers: VecDeque<Steer>,
     next_steer: u64,
-    /// The admins' latest steers, worked or not: client, AP, who and when.
-    admin_steers: VecDeque<([u8; 6], String, Option<String>, u64)>,
+    /// The admins' latest steers, worked or not.
+    admin_steers: VecDeque<AdminSteer>,
     pub counts: Counts,
 }
 
@@ -484,10 +514,6 @@ impl Roaming {
         }
     }
 
-    pub fn sticky_dbm(&self) -> i8 {
-        self.sticky_dbm
-    }
-
     /// The roams kept, oldest first.
     pub fn roams(&self) -> impl DoubleEndedIterator<Item = &Roam> {
         self.roams.iter()
@@ -506,7 +532,7 @@ impl Roaming {
     /// heard client dropped past [`CLIENTS_MAX`].
     fn client(&mut self, mac: [u8; 6]) -> &mut Client {
         if !self.clients.contains_key(&mac) && self.clients.len() >= CLIENTS_MAX {
-            let oldest = self.clients.iter().min_by_key(|(_, c)| c.newest());
+            let oldest = self.clients.iter().min_by_key(|(m, c)| (c.newest(), **m));
             if let Some(m) = oldest.map(|(m, _)| *m) {
                 self.clients.remove(&m);
             }
@@ -521,19 +547,31 @@ impl Roaming {
         }
     }
 
-    fn push_steer(&mut self, mut s: Steer) {
-        let mine = self.steers.iter().filter(|x| x.mac == s.mac).count();
+    /// A new steering record of `mac` on `ap`, unanswered yet.
+    fn push_steer(&mut self, at_ms: u64, ap: &str, mac: [u8; 6], origin: Origin) -> &mut Steer {
+        let mine = self.steers.iter().filter(|x| x.mac == mac).count();
         if mine >= STEERS_PER_CLIENT
-            && let Some(i) = self.steers.iter().position(|x| x.mac == s.mac)
+            && let Some(i) = self.steers.iter().position(|x| x.mac == mac)
         {
             self.steers.remove(i);
         }
-        self.next_steer += 1;
-        s.id = self.next_steer;
-        self.steers.push_back(s);
-        if self.steers.len() > STEERS_MAX {
+        if self.steers.len() == STEERS_MAX {
             self.steers.pop_front();
         }
+        self.next_steer += 1;
+        self.steers.push_back(Steer {
+            id: self.next_steer,
+            at_ms,
+            ap: ap.to_owned(),
+            mac,
+            origin,
+            reason: None,
+            status: None,
+            target: None,
+            answered_ms: None,
+            outcome: None,
+        });
+        self.steers.back_mut().expect("just pushed")
     }
 
     /// Takes a roam the sessions decided.
@@ -620,18 +658,7 @@ impl Roaming {
                 None
             }
             EventKind::BtmQuery { mac, reason, .. } => {
-                self.push_steer(Steer {
-                    id: 0,
-                    at_ms: at,
-                    ap: ap.to_owned(),
-                    mac: *mac,
-                    origin: Origin::Query,
-                    reason: Some(*reason),
-                    status: None,
-                    target: None,
-                    answered_ms: None,
-                    outcome: None,
-                });
+                self.push_steer(at, ap, *mac, Origin::Query).reason = Some(*reason);
                 None
             }
             EventKind::BtmResponse {
@@ -666,33 +693,20 @@ impl Roaming {
                     Origin::Ap => false,
                 }
         });
-        match open {
-            Some(s) => {
-                s.status = Some(status);
-                s.target = target;
-                s.answered_ms = Some(at);
-            }
+        let s = match open {
+            Some(s) => s,
             None => {
-                let admin = self
-                    .admin_steers
-                    .iter()
-                    .rev()
-                    .find(|(m, a, _, t)| *m == mac && a == ap && t.abs_diff(at) <= ADMIN_MS);
-                let origin = admin.map_or(Origin::Ap, |(.., by, _)| Origin::Admin(by.clone()));
-                self.push_steer(Steer {
-                    id: 0,
-                    at_ms: at,
-                    ap: ap.to_owned(),
-                    mac,
-                    origin,
-                    reason: None,
-                    status: Some(status),
-                    target,
-                    answered_ms: Some(at),
-                    outcome: None,
-                });
+                let near = |a: &&AdminSteer| {
+                    a.mac == mac && a.ap == ap && a.at_ms.abs_diff(at) <= ADMIN_MS
+                };
+                let admin = self.admin_steers.iter().rev().find(near);
+                let origin = admin.map_or(Origin::Ap, |a| Origin::Admin(a.by.clone()));
+                self.push_steer(at, ap, mac, origin)
             }
-        }
+        };
+        s.status = Some(status);
+        s.target = target;
+        s.answered_ms = Some(at);
     }
 
     /// An admin's steer, remembered for an answer to come: the answer it
@@ -709,8 +723,12 @@ impl Roaming {
         if self.admin_steers.len() == ADMIN_STEERS {
             self.admin_steers.pop_front();
         }
-        self.admin_steers
-            .push_back((mac, ap.to_owned(), a.user.clone(), at));
+        self.admin_steers.push_back(AdminSteer {
+            mac,
+            ap: ap.to_owned(),
+            by: a.user.clone(),
+            at_ms: at,
+        });
         let by = Origin::Admin(a.user.clone());
         let answer = self.steers.iter_mut().rev().find(|s| {
             s.mac == mac && s.ap == ap && s.origin == Origin::Ap && s.at_ms.abs_diff(at) <= ADMIN_MS
@@ -718,18 +736,7 @@ impl Roaming {
         if let Some(s) = answer {
             s.origin = by;
         } else if a.ok {
-            self.push_steer(Steer {
-                id: 0,
-                at_ms: at,
-                ap: ap.to_owned(),
-                mac,
-                origin: by,
-                reason: None,
-                status: None,
-                target: None,
-                answered_ms: None,
-                outcome: None,
-            });
+            self.push_steer(at, ap, mac, by);
         }
     }
 
@@ -1195,17 +1202,16 @@ fn view_json(v: &View) -> Value {
 }
 
 fn sticky_json(s: &StickyNow) -> Map<String, Value> {
-    let v = json!({
-        "ap": s.ap,
-        "band": crate::view::band(s.band),
-        "signal": s.signal,
-        "since": s.since_ms,
-        "view": view_json(&s.view),
-    });
-    match v {
-        Value::Object(o) => o,
-        _ => Map::new(),
-    }
+    [
+        ("ap", s.ap.as_str().into()),
+        ("band", crate::view::band(s.band).into()),
+        ("signal", s.signal.into()),
+        ("since", s.since_ms.into()),
+        ("view", view_json(&s.view)),
+    ]
+    .map(|(k, v): (&str, Value)| (k.to_owned(), v))
+    .into_iter()
+    .collect()
 }
 
 fn steer_json(s: &Steer) -> Map<String, Value> {
@@ -1292,6 +1298,8 @@ mod tests {
     const FT: (u32, u16) = (0x000f_ac03, 2);
     const EAP: (u32, u16) = (0x000f_ac03, 0);
     const PSK: (u32, u16) = (0x000f_ac02, 0);
+    const NONE: (u32, u16) = (0, 0);
+    const FILS: (u32, u16) = (0x000f_ac0e, 4);
 
     /// A station a snapshot lists: the last byte of its MAC, its BSS, its
     /// signal, its connected seconds and how it authenticated.
@@ -1471,6 +1479,8 @@ mod tests {
             (1, true, EAP, Kind::Eap),
             (2, false, EAP, Kind::Cached),
             (3, false, PSK, Kind::Psk),
+            (4, false, NONE, Kind::Open),
+            (5, false, FILS, Kind::Other),
         ] {
             on_ap1(&mut site, last, -71);
             site.event("ap1", T0 + 2500, disassoc(last, 0));
@@ -2021,5 +2031,12 @@ mod tests {
         assert!(!r.clients.contains_key(&[2, 0, 0, 0, 0, 0]));
         r.settle(T0 + KEEP_MS, &Sessions::default());
         assert!(r.clients.is_empty());
+        // Of clients heard at one time, the lowest MAC goes, whatever order
+        // the map has them in.
+        for i in (0..=CLIENTS_MAX as u64).rev() {
+            let m = [2, 0, 0, 0, (i >> 8) as u8, i as u8];
+            r.client(m).eap_start = Some(("ap1".into(), T0));
+        }
+        assert!(!r.clients.contains_key(&mac(1)) && r.clients.contains_key(&mac(0)));
     }
 }

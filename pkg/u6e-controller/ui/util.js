@@ -349,6 +349,7 @@ export const ROAM_KINDS = {
   psk: 'Passphrase',
   sae: 'SAE',
   open: 'Open',
+  other: 'Other',
   unknown: 'Never authorized',
 };
 
