@@ -42,13 +42,13 @@ use u6e_proto::msg::CommandKind;
 
 use crate::agents::Timing;
 use crate::config::Config;
-use crate::http::{error, json_response};
+use crate::http::{error, json_response, unsent_status};
 use crate::images::image_name;
 use crate::names::Lookups;
 use crate::policy::{Policy, Store};
 use crate::rf::{self, Planner};
 use crate::rollout::Engine;
-use crate::state::{Action, Shared, State, Waiter, action_name};
+use crate::state::{Action, Shared, State, Unsent, Waiter, action_name};
 use crate::theme;
 
 /// The user the sign-in proxy names.
@@ -319,8 +319,8 @@ enum Outcome {
     },
     /// No result in time.
     Timeout,
-    /// The AP was not connected, or went away before it answered.
-    Gone,
+    /// It was not sent, or the AP went away before it answered.
+    Unsent(Unsent),
 }
 
 impl Outcome {
@@ -332,7 +332,7 @@ impl Outcome {
         match self {
             Outcome::Done { detail, .. } => detail.clone(),
             Outcome::Timeout => format!("no answer from the AP in {timeout:?}"),
-            Outcome::Gone => "the AP is not connected".into(),
+            Outcome::Unsent(e) => e.why().into(),
         }
     }
 
@@ -340,7 +340,7 @@ impl Outcome {
         match self {
             Outcome::Done { .. } => StatusCode::OK,
             Outcome::Timeout => StatusCode::GATEWAY_TIMEOUT,
-            Outcome::Gone => StatusCode::BAD_GATEWAY,
+            Outcome::Unsent(e) => unsent_status(*e),
         }
     }
 }
@@ -348,8 +348,10 @@ impl Outcome {
 /// Sends `kind` to `ap` and waits for its result.
 async fn send(state: &Shared, ap: &str, kind: CommandKind, timeout: Duration) -> Outcome {
     let (tx, rx) = oneshot::channel();
-    let Some(id) = state.write().command(ap, kind, Waiter::Reply(tx)) else {
-        return Outcome::Gone;
+    let queued = state.write().command(ap, kind, Waiter::Reply(tx));
+    let id = match queued {
+        Ok(id) => id,
+        Err(e) => return Outcome::Unsent(e),
     };
     match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(r)) => Outcome::Done {
@@ -357,7 +359,7 @@ async fn send(state: &Shared, ap: &str, kind: CommandKind, timeout: Duration) ->
             detail: r.detail,
         },
         // The session ended, and its commands with it.
-        Ok(Err(_)) => Outcome::Gone,
+        Ok(Err(_)) => Outcome::Unsent(Unsent::NotConnected),
         Err(_) => {
             state.write().forget(id);
             Outcome::Timeout
@@ -401,21 +403,13 @@ impl Ctx<'_> {
     }
 
     fn count(&self, result: &'static str) {
-        let mut state = self.state.write();
-        *state
-            .action_counts
-            .entry((self.action, result))
-            .or_default() += 1;
+        self.state.write().count_action(self.action, result);
     }
 
     /// A kick or a steer, on the AP the client is on.
     pub(crate) async fn where_it_is(&self, access: &Access, kind: CommandKind) -> Response {
-        let clients = self.state.read().clients();
-        let Some(ap) = clients
-            .into_iter()
-            .find(|c| Some(c.station.mac) == self.mac)
-            .map(|c| c.ap)
-        else {
+        let on = self.mac.and_then(|m| self.state.read().client(&m));
+        let Some(ap) = on.map(|c| c.ap) else {
             self.record(None, false, "not associated".into());
             self.count("failed");
             return error(StatusCode::NOT_FOUND, "not associated");
@@ -471,7 +465,7 @@ impl Ctx<'_> {
         self.count(result(&all));
         let status = all.iter().map(|o| o.status()).max_by_key(|s| match *s {
             StatusCode::GATEWAY_TIMEOUT => 2,
-            StatusCode::BAD_GATEWAY => 1,
+            StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE => 1,
             _ => 0,
         });
         let ok = all.iter().all(|o| o.ok());

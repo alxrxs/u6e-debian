@@ -28,7 +28,7 @@ use axum::body::Bytes;
 use tokio::sync::broadcast;
 use u6e_proto::msg::{self, CtlMsg, SpectrumFrame};
 
-use crate::state::{Change, Shared, State};
+use crate::state::{Change, Shared, State, Unsent};
 
 /// The version of the binary layout above.
 pub const LAYOUT: u8 = 1;
@@ -205,14 +205,18 @@ impl State {
             return Err("not a radio that scans");
         }
         let entry = self.aps.get_mut(ap).ok_or("not a configured AP")?;
-        let live = entry.session.as_ref().ok_or("the AP is not connected")?;
-        let scan = entry.scans.entry(radio.to_owned()).or_default();
-        let start = scan.asked.is_none();
+        if !entry.is_up() {
+            return Err(Unsent::NotConnected.why());
+        }
+        let start = entry.scans.get(radio).is_none_or(|s| s.asked.is_none());
         if start {
             let radio = radio.to_owned();
-            live.outbox
-                .try_send(CtlMsg::SpectrumStart { radio })
-                .map_err(|_| "the AP is not keeping up")?;
+            entry
+                .send(CtlMsg::SpectrumStart { radio })
+                .map_err(Unsent::why)?;
+        }
+        let scan = entry.scans.entry(radio.to_owned()).or_default();
+        if start {
             scan.asked = Some((now, SystemTime::now()));
             scan.stopped = None;
         }
@@ -255,7 +259,7 @@ impl State {
                         // soon, and the agent stops its scans with the link.
                         if let Some(live) = &ap.session {
                             let radio = radio.clone();
-                            let _ = live.outbox.try_send(CtlMsg::SpectrumStop { radio });
+                            let _ = live.send(CtlMsg::SpectrumStop { radio });
                         }
                         scan.end(why);
                         stopped.push(Change::Spectrum(name.clone(), radio.clone()));

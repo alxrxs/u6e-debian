@@ -37,7 +37,7 @@ use u6e_proto::msg::{
 use u6e_proto::{mac, text};
 
 use crate::actions::{Via, Web, is_admin, refusal, user};
-use crate::http::{error, json_response};
+use crate::http::{error, json_response, unsent};
 use crate::sessions::unix_ms;
 use crate::state::{Action, Shared, State};
 
@@ -410,34 +410,25 @@ pub async fn start(
     };
     let who = user(&req);
     let mut state = web.state.write();
-    let Some(ap) = state
-        .clients()
-        .into_iter()
-        .find(|c| c.station.mac == m)
-        .map(|c| c.ap)
-    else {
+    let Some(ap) = state.client(&m).map(|c| c.ap) else {
+        state.count_action("capture", "failed");
         return error(StatusCode::NOT_FOUND, "not associated");
     };
-    let started = state.captures.start(&ap, who, r);
-    let count = |state: &mut State, result| {
-        *state.action_counts.entry(("capture", result)).or_default() += 1;
-    };
-    let r = match started {
+    let r = match state.captures.start(&ap, who, r) {
         Ok(r) => r,
         Err(why) => {
-            count(&mut state, "failed");
+            state.count_action("capture", "failed");
             return error(StatusCode::CONFLICT, &why);
         }
     };
-    if !state.tell(&ap, CtlMsg::CaptureStart(r.clone())) {
-        let gone = state.captures.end(&ap, r.id, "the AP is not connected");
-        if let Some(c) = gone {
+    if let Err(e) = state.tell(&ap, CtlMsg::CaptureStart(r.clone())) {
+        if let Some(c) = state.captures.end(&ap, r.id, e.why()) {
             record(&mut state, &c, false);
         }
-        count(&mut state, "failed");
-        return error(StatusCode::BAD_GATEWAY, "the AP is not connected");
+        state.count_action("capture", "failed");
+        return unsent(e);
     }
-    count(&mut state, "ok");
+    state.count_action("capture", "ok");
     if let Some(c) = state.captures.get(r.id).cloned() {
         record(&mut state, &c, true);
     }
@@ -470,15 +461,14 @@ pub async fn stop(Ext(web): Ext<Web>, UrlPath(id): UrlPath<String>, req: HeaderM
         action: "capture",
         mac: Some(c.request.mac),
         ap: Some(c.ap.clone()),
-        ok: told,
-        detail: if told {
-            "stop asked".into()
-        } else {
-            "stop asked: the AP is not connected".into()
+        ok: told.is_ok(),
+        detail: match told {
+            Ok(()) => "stop asked".into(),
+            Err(e) => format!("stop asked: {}", e.why()),
         },
     });
-    if !told {
-        return error(StatusCode::BAD_GATEWAY, "the AP is not connected");
+    if let Err(e) = told {
+        return unsent(e);
     }
     (StatusCode::ACCEPTED, json_response(&json!({ "ok": true }))).into_response()
 }
@@ -562,7 +552,8 @@ pub fn supervise(state: &Shared, now: SystemTime) {
                 .end(&ap, id, "lost: the AP did not end it in its time")
             {
                 record(&mut s, &c, false);
-                s.tell(&ap, CtlMsg::CaptureStop { id });
+                // One that cannot be told is stopped by its own bounds.
+                let _ = s.tell(&ap, CtlMsg::CaptureStop { id });
             }
         }
         let gone = s.captures.expired(now);

@@ -30,7 +30,7 @@
 //! presence (`presence`) and RADIUS's MAC authentication mapping
 //! (`macauth`), and the connections over mutual TLS that failed (`mtls`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque, btree_map};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -151,6 +151,22 @@ pub struct Action {
     pub ok: bool,
     pub detail: String,
 }
+
+/// The operators' requests that are counted, for the metrics.
+pub const ACTIONS: [&str; 9] = [
+    "kick",
+    "block",
+    "unblock",
+    "steer",
+    "limit",
+    "unlimit",
+    "ssid-limit",
+    "capture",
+    "measure",
+];
+/// What a request, or a configuration sent to an AP, is counted to have
+/// ended in.
+pub const RESULTS: [&str; 3] = ["ok", "failed", "timeout"];
 
 /// What came of the last configuration sent to an AP.
 #[derive(Debug, Clone, PartialEq)]
@@ -419,7 +435,13 @@ pub struct Ap {
 pub(crate) struct Live {
     id: u64,
     _stop: oneshot::Sender<()>,
-    pub(crate) outbox: mpsc::Sender<CtlMsg>,
+    outbox: mpsc::Sender<CtlMsg>,
+}
+
+impl Live {
+    pub(crate) fn send(&self, msg: CtlMsg) -> Result<(), Unsent> {
+        self.outbox.try_send(msg).map_err(|_| Unsent::Behind)
+    }
 }
 
 impl Ap {
@@ -501,6 +523,11 @@ impl Ap {
         self.events.push_back(ev);
     }
 
+    /// Hands `msg` to the session serving it.
+    pub(crate) fn send(&self, msg: CtlMsg) -> Result<(), Unsent> {
+        self.session.as_ref().ok_or(Unsent::NotConnected)?.send(msg)
+    }
+
     /// Makes `next` the current snapshot, the current one its predecessor.
     fn advance(&mut self, next: Snapshot, now: SystemTime) {
         let naming = Naming::of(&next);
@@ -555,11 +582,28 @@ impl Ap {
     }
 }
 
+/// Why an AP was not sent a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unsent {
+    /// No session serves it.
+    NotConnected,
+    /// Its session has as many messages waiting as it may.
+    Behind,
+}
+
+impl Unsent {
+    pub fn why(self) -> &'static str {
+        match self {
+            Unsent::NotConnected => "the AP is not connected",
+            Unsent::Behind => "the AP is not keeping up",
+        }
+    }
+}
+
 /// Why a request for the whole flow table is not made.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Full {
-    /// No session serves the AP (or it is too far behind to take one).
-    NotConnected,
+    Unsent(Unsent),
     /// The AP was asked less than [`FULL_INTERVAL`] ago: this much is left.
     TooSoon(Duration),
 }
@@ -582,6 +626,26 @@ pub struct ClientView {
     pub station: Station,
     /// When the AP last heard from the client.
     pub last_seen: SystemTime,
+}
+
+/// A station of an AP's snapshot, and when the AP last heard from it.
+struct Heard<'a> {
+    ap: &'a str,
+    bss: &'a Bss,
+    station: &'a Station,
+    at: SystemTime,
+}
+
+impl From<Heard<'_>> for ClientView {
+    fn from(h: Heard) -> Self {
+        ClientView {
+            ap: h.ap.to_owned(),
+            bss: h.bss.ifname.clone(),
+            ssid: h.bss.ssid.clone(),
+            station: h.station.clone(),
+            last_seen: h.at,
+        }
+    }
 }
 
 /// What a session gets when it takes over an AP.
@@ -726,11 +790,16 @@ impl State {
         State { captures, ..self }
     }
 
-    /// Hands `msg` to the session serving `ap`; whether there is one that
-    /// took it.
-    pub fn tell(&self, ap: &str, msg: CtlMsg) -> bool {
-        let live = self.aps.get(ap).and_then(|a| a.session.as_ref());
-        live.is_some_and(|l| l.outbox.try_send(msg).is_ok())
+    /// Hands `msg` to the session serving `ap`.
+    pub fn tell(&self, ap: &str, msg: CtlMsg) -> Result<(), Unsent> {
+        self.aps.get(ap).ok_or(Unsent::NotConnected)?.send(msg)
+    }
+
+    /// Counts an operator's request of `action`, one of [`ACTIONS`], that
+    /// ended in `result`, one of [`RESULTS`].
+    pub fn count_action(&mut self, action: &'static str, result: &'static str) {
+        debug_assert!(ACTIONS.contains(&action) && RESULTS.contains(&result));
+        *self.action_counts.entry((action, result)).or_default() += 1;
     }
 
     /// Tells the UI the captures changed.
@@ -1360,21 +1429,18 @@ impl State {
     }
 
     /// Queues `kind` for the session serving `ap`, its result for `waiter`;
-    /// the command's id, or `None` when no session serves the AP or it is
-    /// too far behind to take one.
-    pub fn command(&mut self, ap: &str, kind: CommandKind, waiter: Waiter) -> Option<u64> {
+    /// the command's id.
+    pub fn command(&mut self, ap: &str, kind: CommandKind, waiter: Waiter) -> Result<u64, Unsent> {
         let radio = matches!(
             kind,
             CommandKind::ChannelSwitch { .. } | CommandKind::TxPower { .. }
         );
-        let live = self.aps.get(ap)?.session.as_ref()?;
         let id = self.next_command + 1;
-        let msg = CtlMsg::Command(Command { id, kind });
-        live.outbox.try_send(msg).ok()?;
+        self.tell(ap, CtlMsg::Command(Command { id, kind }))?;
         self.next_command = id;
         let ap = ap.to_owned();
         self.pending.insert(id, Pending { ap, waiter, radio });
-        Some(id)
+        Ok(id)
     }
 
     /// Forgets command `id`, whose waiter gave up on it.
@@ -1482,8 +1548,9 @@ impl State {
     /// waits for the same answer; otherwise the agent is asked, at most once
     /// per [`FULL_INTERVAL`].
     pub fn want_full(&mut self, ap: &str, now: Instant) -> Result<oneshot::Receiver<Flows>, Full> {
-        let entry = self.aps.get_mut(ap).ok_or(Full::NotConnected)?;
-        let live = entry.session.as_ref().ok_or(Full::NotConnected)?;
+        let not_connected = Full::Unsent(Unsent::NotConnected);
+        let entry = self.aps.get_mut(ap).filter(|a| a.is_up());
+        let entry = entry.ok_or(not_connected)?;
         entry.full.retain(|w| !w.is_closed());
         if entry.full.is_empty() {
             let since = entry.full_asked.map(|t| now.saturating_duration_since(t));
@@ -1492,7 +1559,7 @@ impl State {
                 return Err(Full::TooSoon(left));
             }
             let ask = CtlMsg::WantFlows { full: true };
-            live.outbox.try_send(ask).map_err(|_| Full::NotConnected)?;
+            entry.send(ask).map_err(Full::Unsent)?;
             entry.full_asked = Some(now);
         }
         let (tx, rx) = oneshot::channel();
@@ -2124,9 +2191,9 @@ impl State {
         }
         self.sessions.leases(&self.leases, sessions::unix_ms(now));
         let Some(seed) = self.seed() else { return };
-        for live in self.aps.values().filter_map(|a| a.session.as_ref()) {
+        for ap in self.aps.values() {
             // A session that far behind is stalled; its next one is seeded.
-            let _ = live.outbox.try_send(CtlMsg::SeedBindings(seed.clone()));
+            let _ = ap.send(CtlMsg::SeedBindings(seed.clone()));
         }
         self.notify(Change::Names);
     }
@@ -2216,32 +2283,46 @@ impl State {
     /// the old AP has not reported yet) is listed once, where it was heard
     /// last: the snapshot's time less the station's inactive time.
     pub fn clients(&self) -> Vec<ClientView> {
-        let mut by_mac: BTreeMap<[u8; 6], ClientView> = BTreeMap::new();
-        for (name, ap) in &self.aps {
-            let (Some(snap), Some(at)) = (&ap.snapshot, ap.snapshot_at) else {
-                continue;
-            };
-            for st in &snap.stations {
-                let idle = Duration::from_millis(u64::from(st.inactive_ms));
-                let seen = at.checked_sub(idle).unwrap_or(SystemTime::UNIX_EPOCH);
-                if by_mac.get(&st.mac).is_some_and(|c| c.last_seen >= seen) {
-                    continue;
+        let mut by_mac: BTreeMap<[u8; 6], Heard> = BTreeMap::new();
+        for h in self.heard() {
+            match by_mac.entry(h.station.mac) {
+                btree_map::Entry::Vacant(e) => {
+                    e.insert(h);
                 }
-                // A valid snapshot has every station on a BSS of its list.
-                let Some(bss) = snap.bsss.get(usize::from(st.bss)) else {
-                    continue;
-                };
-                let view = ClientView {
-                    ap: name.clone(),
-                    bss: bss.ifname.clone(),
-                    ssid: bss.ssid.clone(),
-                    station: st.clone(),
-                    last_seen: seen,
-                };
-                by_mac.insert(st.mac, view);
+                btree_map::Entry::Occupied(mut e) if h.at > e.get().at => {
+                    e.insert(h);
+                }
+                btree_map::Entry::Occupied(_) => {}
             }
         }
-        by_mac.into_values().collect()
+        by_mac.into_values().map(ClientView::from).collect()
+    }
+
+    /// The associated client `mac`, as [`State::clients`] has it.
+    pub fn client(&self, mac: &[u8; 6]) -> Option<ClientView> {
+        let heard = self.heard().filter(|h| h.station.mac == *mac);
+        let last = heard.reduce(|a, b| if b.at > a.at { b } else { a });
+        last.map(ClientView::from)
+    }
+
+    /// Every station on every AP that has it.
+    fn heard(&self) -> impl Iterator<Item = Heard<'_>> {
+        let snaps = self
+            .aps
+            .iter()
+            .filter_map(|(ap, a)| Some((ap, a.snapshot.as_ref()?, a.snapshot_at?)));
+        snaps.flat_map(|(ap, snap, at)| {
+            snap.stations.iter().filter_map(move |station| {
+                let idle = Duration::from_millis(u64::from(station.inactive_ms));
+                Some(Heard {
+                    ap,
+                    // A valid snapshot has every station on a BSS of its list.
+                    bss: snap.bsss.get(usize::from(station.bss))?,
+                    station,
+                    at: at.checked_sub(idle).unwrap_or(SystemTime::UNIX_EPOCH),
+                })
+            })
+        })
     }
 }
 
@@ -2518,6 +2599,10 @@ mod tests {
             .collect();
         assert_eq!(seen, [(1, "ap1"), (2, "ap2")]);
         assert_eq!((c[0].bss.as_str(), c[0].ssid.as_str()), ("wlan0", "Guest"));
+        for c in c {
+            assert_eq!(s.client(&c.station.mac), Some(c));
+        }
+        assert_eq!(s.client(&[2, 0, 0, 0, 0, 9]), None);
     }
 
     #[test]
@@ -2657,11 +2742,17 @@ mod tests {
             rx.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         ));
-        let (tx, _rx) = oneshot::channel();
-        assert_eq!(
-            s.command("ap1", CommandKind::Kick { mac }, Waiter::Reply(tx)),
-            None
-        );
+        // Why one is not sent: nobody is there, or nobody reads.
+        let kick = |s: &mut State| {
+            let (tx, _) = oneshot::channel();
+            s.command("ap1", CommandKind::Kick { mac }, Waiter::Reply(tx))
+        };
+        assert_eq!(kick(&mut s), Err(Unsent::NotConnected));
+        let _reg = s.connect("ap1", hello("ap1")).unwrap();
+        for _ in 0..OUTBOX_CAP {
+            kick(&mut s).unwrap();
+        }
+        assert_eq!(kick(&mut s), Err(Unsent::Behind));
     }
 
     #[test]
@@ -2761,7 +2852,10 @@ mod tests {
             reg.outbox.try_recv().unwrap(),
             CtlMsg::WantFlows { full: true }
         );
-        assert_eq!(s.want_full("ap9", at(60)).err(), Some(Full::NotConnected));
+        assert_eq!(
+            s.want_full("ap9", at(60)).err(),
+            Some(Full::Unsent(Unsent::NotConnected))
+        );
     }
 
     #[test]

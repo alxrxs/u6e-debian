@@ -144,7 +144,7 @@ pub async fn converge(
             entry.tried = Some(Instant::now());
             for kind in kinds {
                 let (tx, rx) = oneshot::channel();
-                if let Some(id) = s.command(&p.ap, kind, Waiter::Reply(tx)) {
+                if let Ok(id) = s.command(&p.ap, kind, Waiter::Reply(tx)) {
                     asked.push((p.ap.clone(), key.clone(), id, rx));
                 }
             }

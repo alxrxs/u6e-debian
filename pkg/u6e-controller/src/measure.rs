@@ -9,7 +9,7 @@
 //! goes to the AP the client is on as a `Measure` command and is answered
 //! 202 with the measurement's id once the AP sent it to the client; 404
 //! when the client is on no AP, 409 when the AP or hostapd refused it (the
-//! client does not advertise that measurement), 429 past a bound, 502 and
+//! client does not advertise that measurement), 429 past a bound, 502, 503 and
 //! 504 as for any command. The client's report comes as the AP's `Measured`
 //! event; one that has not come a minute after the request (the AP waits
 //! 15 s at most) is ended as lost, and one whose AP's link goes ends with
@@ -17,8 +17,8 @@
 //!
 //! Bounded: a client is asked one measurement at a time and at most once
 //! every [`INTERVAL`], an AP carries at most [`PER_AP`] at once (the agent
-//! runs at most 4), and the newest [`RECORDS_MAX`] are kept, in RAM. They
-//! are shown to admins in the live view as `measurements`, newest first,
+//! runs at most 4), and the newest [`RECORDS_MAX`] are kept, in RAM, and any
+//! more only while they are open. They are shown to admins in the live view as `measurements`, newest first,
 //! each BSS heard with its band and power, and named by AP, BSS and SSID
 //! when it is one of the site's.
 
@@ -40,7 +40,7 @@ use u6e_proto::msg::{
 };
 
 use crate::actions::{Via, Web, refusal, user};
-use crate::http::{error, json_response};
+use crate::http::{error, json_response, unsent};
 use crate::sessions::unix_ms;
 use crate::state::{Action, Change, State, Waiter};
 
@@ -124,7 +124,7 @@ impl Measurements {
     }
 
     /// Records command `id`, `m` of `mac` on `ap`, as asked at `now`; the
-    /// oldest ended record goes past [`RECORDS_MAX`].
+    /// oldest ended records go past [`RECORDS_MAX`].
     pub fn begin(
         &mut self,
         id: u64,
@@ -135,7 +135,7 @@ impl Measurements {
         now: Instant,
     ) {
         self.asked.insert(mac, now);
-        if self.list.len() >= RECORDS_MAX
+        while self.list.len() >= RECORDS_MAX
             && let Some(i) = self.list.iter().position(|r| !r.open())
         {
             self.list.remove(i);
@@ -161,11 +161,12 @@ impl Measurements {
         r.filter(|r| r.open())
     }
 
-    /// Takes in the AP's answer to command `id`; whether it was awaited.
-    pub fn answered(&mut self, ap: &str, id: u64, ok: bool, detail: String) -> bool {
-        let Some(r) = self.open_mut(ap, id).filter(|r| r.status == Status::Asked) else {
-            return false;
-        };
+    /// Takes in the AP's answer to command `id`; the measurement, if it was
+    /// awaited.
+    pub fn answered(&mut self, ap: &str, id: u64, ok: bool, detail: String) -> Option<Record> {
+        let r = self
+            .open_mut(ap, id)
+            .filter(|r| r.status == Status::Asked)?;
         r.detail = detail;
         if ok {
             r.status = Status::Sent;
@@ -173,7 +174,7 @@ impl Measurements {
             r.status = Status::Failed;
             r.ended = Some(SystemTime::now());
         }
-        true
+        Some(r.clone())
     }
 
     /// Takes in `ap`'s report `m`, on its BSS `bss`; the measurement it
@@ -214,6 +215,8 @@ impl Measurements {
         open.map(|r| (r.ap.clone(), r.id)).collect()
     }
 }
+
+const MODES: [BeaconMode; 3] = [BeaconMode::Passive, BeaconMode::Active, BeaconMode::Table];
 
 fn mode_name(m: BeaconMode) -> &'static str {
     match m {
@@ -413,10 +416,11 @@ struct Body {
 /// The measurement a body asks for.
 fn measure_of(b: &Body) -> Result<Measure, &'static str> {
     match (b.kind.as_str(), b.mode.as_deref()) {
-        ("beacon", Some("passive")) => Ok(Measure::Beacon(BeaconMode::Passive)),
-        ("beacon", Some("active")) => Ok(Measure::Beacon(BeaconMode::Active)),
-        ("beacon", Some("table")) => Ok(Measure::Beacon(BeaconMode::Table)),
-        ("beacon", _) => Err("a beacon measurement's mode is passive, active or table"),
+        ("beacon", mode) => MODES
+            .into_iter()
+            .find(|m| Some(mode_name(*m)) == mode)
+            .map(Measure::Beacon)
+            .ok_or("a beacon measurement's mode is passive, active or table"),
         ("link", None) => Ok(Measure::Link),
         ("link", Some(_)) => Err("a link measurement has no mode"),
         _ => Err("the kind is beacon or link"),
@@ -447,26 +451,21 @@ pub async fn start(
     let (tx, rx) = oneshot::channel();
     let (ap, id) = {
         let mut state = web.state.write();
-        let count = |state: &mut State, result| {
-            *state.action_counts.entry(("measure", result)).or_default() += 1;
-        };
-        let clients = state.clients();
-        let Some(ap) = clients
-            .into_iter()
-            .find(|c| c.station.mac == m)
-            .map(|c| c.ap)
-        else {
-            count(&mut state, "failed");
+        let Some(ap) = state.client(&m).map(|c| c.ap) else {
+            state.count_action("measure", "failed");
             return error(StatusCode::NOT_FOUND, "not associated");
         };
         if let Some((status, why)) = state.measurements.why_not(&ap, m, Instant::now()) {
-            count(&mut state, "failed");
+            state.count_action("measure", "failed");
             return error(status, &why);
         }
         let kind = CommandKind::Measure { mac: m, measure };
-        let Some(id) = state.command(&ap, kind, Waiter::Reply(tx)) else {
-            count(&mut state, "failed");
-            return error(StatusCode::BAD_GATEWAY, "the AP is not connected");
+        let id = match state.command(&ap, kind, Waiter::Reply(tx)) {
+            Ok(id) => id,
+            Err(e) => {
+                state.count_action("measure", "failed");
+                return unsent(e);
+            }
         };
         state
             .measurements
@@ -487,17 +486,10 @@ pub async fn start(
             ("timeout", StatusCode::GATEWAY_TIMEOUT, why)
         }
     };
-    *state.action_counts.entry(("measure", result)).or_default() += 1;
+    state.count_action("measure", result);
     let ok = status == StatusCode::ACCEPTED;
     // Unless it ended meanwhile, with its AP's link.
-    if state.measurements.answered(&ap, id, ok, detail.clone())
-        && let Some(r) = state
-            .measurements
-            .list
-            .iter()
-            .find(|r| r.id == id && r.ap == ap)
-    {
-        let r = r.clone();
+    if let Some(r) = state.measurements.answered(&ap, id, ok, detail.clone()) {
         record(&mut state, &r);
         state.notify(Change::Measurements);
     }
@@ -585,6 +577,18 @@ mod tests {
             ))
         );
         assert_eq!(m.why_not("ap1", STA, now + INTERVAL), None);
+        // More open than are kept, on many APs: once they ended, the list is
+        // back within its bound.
+        let mut many = Measurements::default();
+        for id in 0..2 * RECORDS_MAX as u64 {
+            many.begin(id, &format!("ap{id}"), sta(id as u8 + 1), ACTIVE, None, now);
+        }
+        assert_eq!(many.list.len(), 2 * RECORDS_MAX);
+        for r in &mut many.list {
+            r.status = Status::Failed;
+        }
+        many.begin(100, "ap1", STA, ACTIVE, None, now);
+        assert_eq!(many.list.len(), RECORDS_MAX);
         // The oldest ended records go; the open ones stay.
         for id in 10..10 + RECORDS_MAX as u64 {
             m.begin(id, "ap2", sta(9), ACTIVE, None, now);
@@ -600,8 +604,9 @@ mod tests {
         let mut m = Measurements::default();
         let now = Instant::now();
         m.begin(1, "ap1", STA, ACTIVE, Some("alice".into()), now);
-        assert!(m.answered("ap1", 1, true, "wlan5: active beacon request 3 sent".into()));
-        assert!(!m.answered("ap1", 1, true, "again".into()));
+        let sent = m.answered("ap1", 1, true, "wlan5: active beacon request 3 sent".into());
+        assert_eq!(sent.map(|r| r.status), Some(Status::Sent));
+        assert_eq!(m.answered("ap1", 1, true, "again".into()), None);
         for (ap, r) in [
             ("ap2", report(1, STA, beacon(BeaconMode::Active))),
             ("ap1", report(2, STA, beacon(BeaconMode::Active))),

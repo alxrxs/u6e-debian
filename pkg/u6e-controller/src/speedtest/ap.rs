@@ -35,7 +35,7 @@ use u6e_proto::speedtest::{self, BYTES_MAX, CHUNK, Chunks};
 use super::{ApResult, ApTest, Measured, SpeedTests, Status, mbits};
 use crate::actions::{Via, Web, refusal, user};
 use crate::agents::Counted;
-use crate::http::{error, json_response};
+use crate::http::{error, json_response, unsent_status};
 use crate::state::{Action, Change, Shared, State, Waiter};
 
 /// What an AP test takes.
@@ -206,7 +206,7 @@ pub async fn start(Ext(web): Ext<Web>, Path(ap): Path<String>, req: HeaderMap) -
             Some(r) => Err(r),
             None => state
                 .command(&ap, kind, Waiter::Reply(tx))
-                .ok_or((format!("{ap} is not connected"), StatusCode::BAD_GATEWAY)),
+                .map_err(|e| (e.why().to_owned(), unsent_status(e))),
         };
         match id {
             Ok(id) => {

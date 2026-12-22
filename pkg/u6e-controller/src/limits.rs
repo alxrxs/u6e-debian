@@ -67,6 +67,14 @@ fn rate(r: &Rate) -> Value {
     json!({ "down_kbit": r.down_kbit, "up_kbit": r.up_kbit })
 }
 
+/// Every state a limit has on an AP.
+pub const STATUSES: [LimitStatus; 4] = [
+    LimitStatus::Enforced,
+    LimitStatus::Waiting,
+    LimitStatus::Refused,
+    LimitStatus::NotEnforced,
+];
+
 pub fn status_name(s: LimitStatus) -> &'static str {
     match s {
         LimitStatus::Enforced => "enforced",

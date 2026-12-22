@@ -273,7 +273,7 @@ Metrics: `wifi_radius_log_up`, `wifi_radius_log_last_success_timestamp_seconds`,
 | Unblock | `POST /api/clients/{mac}/unblock` | Likewise |
 | Steer | `POST /api/clients/{mac}/steer` with `{"target_bssid": "<mac>"}` | An 802.11v request to move to another network of its SSID; `"force": true` disassociates it about 10 s later if it declines |
 
-- Each access point's result is awaited 5 s (504 past it). Each action is an event and a journal line.
+- Each access point's result is awaited 5 s (504 past it); 502 says it is not connected, 503 that it does not keep up. Each action is an event and a journal line.
 - A steer's result says whether the client accepted, declined and why, or did not answer within 3 s; or that it was not asked, and why (it does not support BSS transition management, or reported that it cannot operate on the target's channel).
 - Access points keep blocks in RAM only. On every connection the controller sends its whole list, which every network's deny list is then made to hold exactly, so a client unblocked while an access point could not be told is let on there too.
 - The UI lists every blocked client, associated or not, so one kept off every access point can still be found and unblocked.
@@ -338,7 +338,7 @@ POST /api/clients/{mac}/measure  {"kind": "beacon", "mode": "active"}
 | Beacon, `table` | The same, from what it holds of its earlier scans, at once |
 | Link | How it heard the access point's request (RCPI, RSNI), the power it answered with and its link margin |
 
-- The request goes to the access point the client is on and is answered 202 with `{"id", "ap", "detail"}` once the access point sent it; 404 when the client is on no access point, 409 when the access point or hostapd refused it (hostapd asks only a client whose RM Enabled Capabilities advertise that measurement), 429 past a bound, 502 and 504 as for any action.
+- The request goes to the access point the client is on and is answered 202 with `{"id", "ap", "detail"}` once the access point sent it; 404 when the client is on no access point, 409 when the access point or hostapd refused it (hostapd asks only a client whose RM Enabled Capabilities advertise that measurement), 429 past a bound, 502, 503 and 504 as for any action.
 - The client's report comes as the access point's `Measured` event, kept with its measurement rather than in the access point's events. One still unreported a minute after its request is ended as lost; one whose access point's link goes ends with it. The agent waits at most 15 s.
 - The request and the report are each an action `measure`, in the events and the timeline and counted in `wifi_actions_total`.
 - The live view carries the measurements to admins only, as `measurements`, newest first: each with its status (`asked`, `sent`, `reported`, `failed`), and each BSS heard with its band, channel, `rcpi_dbm` and `rsni_db`, the site's own named by access point, BSS and SSID from the access points' snapshots.

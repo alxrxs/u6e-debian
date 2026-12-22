@@ -55,10 +55,10 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use u6e_proto::PROTOCOL;
 use u6e_proto::mac;
-use u6e_proto::msg::{LimitStatus, Radio, Snapshot, Station, radio};
+use u6e_proto::msg::{Radio, Snapshot, Station, radio};
 
 use crate::experience::{self, PARTS};
-use crate::limits::status_name;
+use crate::limits;
 use crate::mtls;
 use crate::roaming::{Answer, Kind};
 use crate::services::Table;
@@ -66,29 +66,8 @@ use crate::sessions::Totals;
 use crate::sessions::unix_ms;
 use crate::spectrum::Scan;
 use crate::speedtest;
-use crate::state::{Ap, OUTCOMES, Shared, State, is_failure};
+use crate::state::{ACTIONS, Ap, OUTCOMES, RESULTS, Shared, State, is_failure};
 use crate::view::{band, guard_name};
-
-/// The operator's actions and their results, every pair always exported.
-const ACTIONS: [&str; 9] = [
-    "kick",
-    "block",
-    "unblock",
-    "steer",
-    "limit",
-    "unlimit",
-    "ssid-limit",
-    "capture",
-    "measure",
-];
-const RESULTS: [&str; 3] = ["ok", "failed", "timeout"];
-/// The states a limit has on an AP, every one always exported.
-const LIMIT_STATUSES: [LimitStatus; 4] = [
-    LimitStatus::Enforced,
-    LimitStatus::Waiting,
-    LimitStatus::Refused,
-    LimitStatus::NotEnforced,
-];
 
 /// The most clients with an experience series of their own.
 pub const EXPERIENCE_CLIENTS: usize = 64;
@@ -518,13 +497,16 @@ pub fn render(state: &State) -> String {
         "Rate limits on each connected AP, by how they stand there.",
     );
     for (name, ap) in state.aps().filter(|(_, a)| a.is_up()) {
-        for status in LIMIT_STATUSES {
+        for status in limits::STATUSES {
             let n = ap
                 .limit_states
                 .iter()
                 .filter(|s| s.status == status)
                 .count();
-            m.sample(&[("ap", name), ("status", status_name(status))], n as f64);
+            m.sample(
+                &[("ap", name), ("status", limits::status_name(status))],
+                n as f64,
+            );
         }
     }
     m.family(

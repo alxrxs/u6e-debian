@@ -781,8 +781,7 @@ fn finish(web: &Web, m: [u8; 6], a: &Ask, user: Option<String>, done: Done) -> R
 
 /// Whether the client is on a MAC-authenticated SSID.
 fn on_mab(state: &State, ssids: &[String], m: [u8; 6]) -> bool {
-    let c = state.clients().into_iter().find(|c| c.station.mac == m);
-    c.is_some_and(|c| ssids.contains(&c.ssid))
+    state.client(&m).is_some_and(|c| ssids.contains(&c.ssid))
 }
 
 /// Starts following a move onto `to`, replacing a pending one; what the
@@ -927,9 +926,9 @@ async fn kick_and_watch(web: Web, m: [u8; 6], generation: u64, waits: Waits) {
             if current(&s, m, generation).is_none() {
                 return;
             }
-            let c = s.clients().into_iter().find(|c| c.station.mac == m);
             // A new association: younger than the kick.
-            c.filter(|c| u64::from(c.station.connected_s) < kicked.elapsed().as_secs())
+            s.client(&m)
+                .filter(|c| u64::from(c.station.connected_s) < kicked.elapsed().as_secs())
                 .map(|c| (c.ap, c.station.vlan))
         };
         let Some((ap, vlan)) = back else { continue };

@@ -79,7 +79,7 @@ use u6e_proto::mac;
 use crate::actions::{self, Access, Via, Web};
 use crate::services;
 use crate::spectrum::{self, Watching};
-use crate::state::{Change, Full, ROLLOUT_LOG_CAP, Shared, WatchGuard};
+use crate::state::{Change, Full, ROLLOUT_LOG_CAP, Shared, Unsent, WatchGuard};
 use crate::view;
 use crate::{captures, limits, macauth, measure, names, rf, sessions, speedtest, theme, traffic};
 
@@ -456,6 +456,18 @@ pub(crate) fn error(status: StatusCode, why: &str) -> Response {
     (status, json_response(&json!({ "error": why }))).into_response()
 }
 
+/// The answer to a request whose AP was not sent it.
+pub(crate) fn unsent(why: Unsent) -> Response {
+    error(unsent_status(why), why.why())
+}
+
+pub(crate) fn unsent_status(why: Unsent) -> StatusCode {
+    match why {
+        Unsent::NotConnected => StatusCode::BAD_GATEWAY,
+        Unsent::Behind => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
 async fn api_flows(Ext(state): Ext<Shared>, Query(q): Query<FlowsQuery>) -> Response {
     let client = match q.client.as_deref().map(mac::parse) {
         None => None,
@@ -481,7 +493,10 @@ async fn api_flows_full(Ext(web): Ext<Web>, Query(q): Query<FullQuery>) -> Respo
         .want_full(&q.ap, std::time::Instant::now());
     let answer = match asked {
         Ok(answer) => answer,
-        Err(Full::NotConnected) => return error(StatusCode::NOT_FOUND, "not a connected AP"),
+        Err(Full::Unsent(Unsent::NotConnected)) => {
+            return error(StatusCode::NOT_FOUND, "not a connected AP");
+        }
+        Err(Full::Unsent(why)) => return unsent(why),
         Err(Full::TooSoon(left)) => {
             let wait = left.as_secs() + 1;
             let mut resp = error(
