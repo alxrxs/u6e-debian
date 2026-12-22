@@ -4,50 +4,26 @@
 //! is fed in directly.
 
 use std::cell::Cell;
-use std::fs;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
-use std::thread;
-use std::time::Duration;
 
-use serde_json::{Value, json};
-use tokio::runtime::{Builder, Runtime};
-use u6e_controller::agents::Timing;
-use u6e_controller::config::Config;
-use u6e_controller::names::Resolve;
 use u6e_controller::rf::git::{self, Repo};
 use u6e_controller::rf::live;
 use u6e_controller::rf::site::{self, Change, Setting};
 use u6e_controller::state::Registration;
-use u6e_controller::{Controller, start};
 use u6e_git::Remote;
-use u6e_proto::mac;
-use u6e_proto::msg::{
-    AgentMsg, Band, Bss, Command as AgentCommand, CommandKind, CommandResult, CtlMsg, Hello, Radio,
-    RateMode, Snapshot, Station,
-};
-use u6e_proto::tls::Identity;
+use u6e_proto::msg::Command as AgentCommand;
 
-// The tests' keys, the signing one not used here.
-#[allow(dead_code)]
-#[path = "common/keys.rs"]
-mod keys;
+use super::*;
 
-use u6e_proto::testing::TestDir;
-
-use keys::{KEY_AP1, KEY_AP2, KEY_CONTROLLER};
-
-const SITE: &str = include_str!("fixtures/site.yml");
+const SITE: &str = include_str!("../fixtures/site.yml");
 const FILE: &str = "wifi/site.yml";
-const WAIT: Duration = Duration::from_secs(20);
 
 /// What `git` prints in `dir`, which must succeed.
 fn git_in(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(dir)
+        // Whoever runs the tests may sign commits, or keep hooks elsewhere.
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .args([
             "-c",
             "user.name=someone",
@@ -63,6 +39,12 @@ fn git_in(dir: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).unwrap()
+}
+
+/// Makes `script` the hook at `path`.
+fn hook(path: &Path, script: &str) {
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// A bare remote holding the fixture as `wifi/site.yml` on `main`, and
@@ -133,7 +115,6 @@ impl Scratch {
     fn push_other_during_push(&self, clone: &Path, path: &str, text: &str) {
         let staged = self.dir.path().join("meanwhile");
         fs::write(&staged, text).unwrap();
-        let hook = clone.join(".git/hooks/pre-push");
         let script = format!(
             "#!/bin/sh\n[ -e \"$0.done\" ] && exit 0\ntouch \"$0.done\"\nunset $(git rev-parse --local-env-vars)\n\
              cd '{}' && cp '{}' '{path}' && \
@@ -142,8 +123,7 @@ impl Scratch {
             self.other().display(),
             staged.display()
         );
-        fs::write(&hook, script).unwrap();
-        Command::new("chmod").arg("+x").arg(&hook).status().unwrap();
+        hook(&clone.join(".git/hooks/pre-push"), &script);
     }
 
     /// `path` as the remote's main has it.
@@ -282,9 +262,8 @@ fn a_change_made_meanwhile_is_never_overwritten() {
 #[test]
 fn a_push_the_remote_refuses_is_not_tried_again() {
     let s = Scratch::new();
-    let hook = s.remote().join("hooks/pre-receive");
-    fs::write(&hook, "#!/bin/sh\necho 'main is protected' >&2\nexit 1\n").unwrap();
-    Command::new("chmod").arg("+x").arg(&hook).status().unwrap();
+    let refuse = "#!/bin/sh\necho 'main is protected' >&2\nexit 1\n";
+    hook(&s.remote().join("hooks/pre-receive"), refuse);
     let repo = s.repo();
     let landed = repo.land(edit, "wifi: one change\n");
     match landed {
@@ -346,71 +325,22 @@ fn an_edit_refused_lands_nothing() {
 
 // The API, on a controller in this process.
 
-const ORIGIN: &str = "https://wifi.example.org";
-const SAME_SITE: &str = "Content-Type: application/json\r\nOrigin: https://wifi.example.org\r\n";
-const ADMIN: &str =
-    "X-Auth-Request-Groups: wifi-admins\r\nX-Forwarded-Preferred-Username: alice\r\n";
-
-struct NoNames;
-
-impl Resolve for NoNames {
-    fn reverse(&self, _: std::net::IpAddr) -> Option<String> {
-        None
-    }
-
-    fn forward(&self, _: &str) -> Vec<std::net::IpAddr> {
-        Vec::new()
-    }
-}
-
-struct Running {
-    c: Controller,
-    _rt: Runtime,
-}
-
-fn public(pem: &str) -> String {
-    mac::hex(&Identity::from_pem(pem).unwrap().public_key())
-}
-
-/// A controller of ap1 and ap2, with the planner on `scratch` if given.
-fn controller(dir: &Path, scratch: Option<&Scratch>) -> Running {
-    let mut text = format!(
-        "listen_agents = \"127.0.0.1:0\"\nlisten_http = \"127.0.0.1:0\"\nlisten_metrics = \"127.0.0.1:0\"\n\
-         public_origin = \"{ORIGIN}\"\npolicy_path = \"{}\"\nhistory_path = \"{}\"\n\
-         captures_path = \"{}\"\n\
-         [aps.ap1]\npublic_key = \"{}\"\n[aps.ap2]\npublic_key = \"{}\"\n",
-        dir.join("policy.json").display(),
-        dir.join("history").display(),
-        dir.join("captures").display(),
-        public(KEY_AP1),
-        public(KEY_AP2),
-    );
-    if let Some(s) = scratch {
-        text.push_str(&format!(
-            "[rf]\nremote = \"{}\"\nrepo = \"{}\"\nfile = \"{FILE}\"\nauthor_email = \"wifi-controller@example.org\"\n\
-             [rf.channels.ZZ]\n\"24\" = [{{ channels = \"1-13\" }}]\n\
-             \"5\" = [{{ channels = \"36-48\" }}, {{ channels = \"149-177\" }}]\n\
-             \"6\" = [{{ channels = \"1-93\" }}]\n",
-            s.remote().display(),
-            s.repo().path.display(),
-        ));
-    }
-    let config = Config::parse(&text).unwrap();
-    let rt = Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let identity = Identity::from_pem(KEY_CONTROLLER).unwrap();
-    // The tests converge the radios themselves (`converge`).
+/// A controller of ap1 and ap2, the planner on `s`. The tests converge the
+/// radios themselves (`converge`).
+fn planned(s: &Scratch) -> Running {
     let timing = Timing {
         reconcile: Duration::from_secs(3600),
         ..Timing::default()
     };
-    let c = rt
-        .block_on(start(&config, &identity, timing, Arc::new(NoNames), None))
-        .unwrap();
-    Running { c, _rt: rt }
+    let rf = format!(
+        "[rf]\nremote = \"{}\"\nrepo = \"{}\"\nfile = \"{FILE}\"\nauthor_email = \"wifi-controller@example.org\"\n\
+         [rf.channels.ZZ]\n\"24\" = [{{ channels = \"1-13\" }}]\n\
+         \"5\" = [{{ channels = \"36-48\" }}, {{ channels = \"149-177\" }}]\n\
+         \"6\" = [{{ channels = \"1-93\" }}]\n",
+        s.remote().display(),
+        s.repo().path.display(),
+    );
+    configured(timing, s.dir.path(), &rf)
 }
 
 fn station(mac: [u8; 6], bss: u16, signal: i8) -> Station {
@@ -512,27 +442,24 @@ fn feed_both(r: &Running) -> [Registration; 2] {
     ]
 }
 
-/// The commands sent on `reg` so far.
-fn sent(reg: &mut Registration) -> Vec<AgentCommand> {
-    let mut out = Vec::new();
-    while let Ok(msg) = reg.outbox.try_recv() {
-        if let CtlMsg::Command(c) = msg {
-            out.push(c);
+/// The first command sent on `reg` not taken yet, if there is one; those
+/// after it stay.
+fn sent(reg: &mut Registration) -> Option<AgentCommand> {
+    loop {
+        if let CtlMsg::Command(c) = reg.outbox.try_recv().ok()? {
+            return Some(c);
         }
     }
-    out
 }
 
 /// The next command sent on `reg`, waited for.
 fn next_command(reg: &mut Registration) -> AgentCommand {
-    let start = std::time::Instant::now();
-    loop {
-        if let Some(c) = sent(reg).into_iter().next() {
-            return c;
-        }
-        assert!(start.elapsed() < WAIT, "no command");
-        thread::sleep(Duration::from_millis(10));
-    }
+    let mut next = None;
+    wait_for("a command", || {
+        next = sent(reg);
+        next.is_some()
+    });
+    next.unwrap()
 }
 
 /// `ap`'s answer to command `id` on session `reg`.
@@ -549,34 +476,13 @@ fn answer(r: &Running, ap: &str, reg: &Registration, id: u64, ok: bool, detail: 
 /// to. The answers must be given meanwhile, from another thread.
 fn converge(r: &Running) -> Vec<(String, Result<String, String>)> {
     let planner = r.c.access.rf.clone().unwrap();
-    let wait = Duration::from_secs(5);
-    r._rt
-        .block_on(live::converge(&r.c.state, &planner, None, wait))
+    let wait = Timing::default().command;
+    r.rt.block_on(live::converge(&r.c.state, &planner, None, wait))
         .unwrap()
 }
 
-fn http(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &str) -> (u16, Value) {
-    let mut sock = TcpStream::connect(addr).unwrap();
-    sock.set_read_timeout(Some(WAIT)).unwrap();
-    write!(
-        sock,
-        "{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}",
-        body.len()
-    )
-    .unwrap();
-    let mut resp = String::new();
-    sock.read_to_string(&mut resp).unwrap();
-    let (head, body) = resp.split_once("\r\n\r\n").unwrap();
-    (
-        head[9..12].parse().unwrap(),
-        serde_json::from_str(body).unwrap(),
-    )
-}
-
 fn plan(r: &Running) -> Value {
-    let (status, v) = http(r.c.http, "GET", "/api/rf/plan", "", "");
-    assert_eq!(status, 200, "{v}");
-    v
+    json_get(r.c.http, "/api/rf/plan")
 }
 
 fn radio<'a>(plan: &'a Value, key: &str) -> &'a Value {
@@ -601,18 +507,18 @@ fn confirm(plan: &Value, keys: &[&str]) -> String {
 }
 
 fn apply(r: &Running, headers: &str, body: &str) -> (u16, Value) {
-    http(r.c.http, "POST", "/api/rf/apply", headers, body)
+    post(r.c.http, "/api/rf/apply", headers, body)
 }
 
 fn events(r: &Running, query: &str) -> Vec<Value> {
-    let (_, events) = http(r.c.http, "GET", &format!("/api/events{query}"), "", "");
+    let events = json_get(r.c.http, &format!("/api/events{query}"));
     events.as_array().unwrap().clone()
 }
 
 #[test]
 fn the_plan_is_for_anyone_and_says_what_it_rests_on() {
     let s = Scratch::new();
-    let r = controller(s.dir.path(), Some(&s));
+    let r = planned(&s);
     feed_both(&r);
     let p = plan(&r);
     assert_eq!(p["configured"], true);
@@ -665,7 +571,7 @@ fn the_plan_is_for_anyone_and_says_what_it_rests_on() {
 #[test]
 fn applying_a_plan_needs_an_admin_on_the_uis_page_and_what_was_confirmed() {
     let s = Scratch::new();
-    let r = controller(s.dir.path(), Some(&s));
+    let r = planned(&s);
     feed_both(&r);
     let p = plan(&r);
     let body = confirm(&p, &["ap2/radio24"]);
@@ -673,9 +579,8 @@ fn applying_a_plan_needs_an_admin_on_the_uis_page_and_what_was_confirmed() {
         apply(&r, ADMIN, &body),
         (403, json!({"error": "cross-site"}))
     );
-    let viewer = "X-Forwarded-Preferred-Username: bob\r\n";
-    assert_eq!(apply(&r, &format!("{SAME_SITE}{viewer}"), &body).0, 403);
-    let admin = format!("{SAME_SITE}{ADMIN}");
+    assert_eq!(apply(&r, &by_a_viewer(), &body).0, 403);
+    let admin = by_admin();
     assert_eq!(apply(&r, &admin, "{\"radios\": []}").0, 400);
     let none = json!({"plan": p["hash"], "radios": []}).to_string();
     assert_eq!(apply(&r, &admin, &none).0, 400);
@@ -712,10 +617,10 @@ fn applying_a_plan_needs_an_admin_on_the_uis_page_and_what_was_confirmed() {
 #[test]
 fn a_radio_not_of_the_site_is_refused_before_it_is_logged() {
     let s = Scratch::new();
-    let r = controller(s.dir.path(), Some(&s));
+    let r = planned(&s);
     feed_both(&r);
     let p = plan(&r);
-    let admin = format!("{SAME_SITE}{ADMIN}");
+    let admin = by_admin();
     let odd = json!({"plan": p["hash"], "radios": [
         {"key": "ap9/radio5\nforged line", "channel": 1, "width": 20, "center": 1, "power": 1}
     ]});
@@ -745,13 +650,13 @@ fn a_radio_not_of_the_site_is_refused_before_it_is_logged() {
 #[test]
 fn an_applied_plan_is_a_commit_an_event_and_a_live_switch() {
     let s = Scratch::new();
-    let r = Arc::new(controller(s.dir.path(), Some(&s)));
+    let r = Arc::new(planned(&s));
     let [_ap1, mut ap2] = feed_both(&r);
     let p = plan(&r);
     let body = confirm(&p, &["ap2/radio24"]);
     let asked = {
         let r = Arc::clone(&r);
-        thread::spawn(move || apply(&r, &format!("{SAME_SITE}{ADMIN}"), &body))
+        thread::spawn(move || apply(&r, &by_admin(), &body))
     };
     let c = next_command(&mut ap2);
     assert_eq!(
@@ -825,16 +730,12 @@ fn an_applied_plan_is_a_commit_an_event_and_a_live_switch() {
 #[test]
 fn a_site_that_changed_while_the_plan_was_landing_is_reviewed_again() {
     let s = Scratch::new();
-    let r = controller(s.dir.path(), Some(&s));
+    let r = planned(&s);
     feed_both(&r);
     let p = plan(&r);
     let theirs = SITE.replace("    ap2:\n", "    ap2:  # planner: fixed\n");
     s.push_other_during_push(&s.repo().path, FILE, &theirs);
-    let (status, v) = apply(
-        &r,
-        &format!("{SAME_SITE}{ADMIN}"),
-        &confirm(&p, &["ap2/radio24"]),
-    );
+    let (status, v) = apply(&r, &by_admin(), &confirm(&p, &["ap2/radio24"]));
     assert_eq!(status, 409, "{v}");
     assert_eq!(
         v["error"],
@@ -846,14 +747,12 @@ fn a_site_that_changed_while_the_plan_was_landing_is_reviewed_again() {
 
 #[test]
 fn without_rf_the_planner_is_off() {
-    let dir = TestDir::new();
-    let r = controller(dir.path(), None);
-    let (status, v) = http(r.c.http, "GET", "/api/rf/plan", "", "");
-    assert_eq!((status, v), (200, json!({"configured": false})));
+    let r = controller(Timing::default());
+    assert_eq!(plan(&r), json!({"configured": false}));
     let body = json!({"plan": "x", "radios": [
         {"key": "ap1/radio5", "channel": 36, "width": 80, "center": 42, "power": 23}
     ]});
-    let (status, _) = apply(&r, &format!("{SAME_SITE}{ADMIN}"), &body.to_string());
+    let (status, _) = apply(&r, &by_admin(), &body.to_string());
     assert_eq!(status, 404);
 }
 
@@ -864,7 +763,7 @@ fn without_rf_the_planner_is_off() {
 #[test]
 fn a_radio_back_off_its_plan_is_switched_once() {
     let s = Scratch::new();
-    let r = Arc::new(controller(s.dir.path(), Some(&s)));
+    let r = Arc::new(planned(&s));
     let _ap1 = feed(&r, "ap1", [(6, 20), (36, 80), (37, 160)], true);
     let mut ap2 = feed(&r, "ap2", [(11, 20), (149, 80), (69, 160)], false);
     let pass = {
@@ -891,7 +790,7 @@ fn a_radio_back_off_its_plan_is_switched_once() {
     );
     // Its snapshot has not come yet: not asked again.
     assert!(converge(&r).is_empty());
-    assert!(sent(&mut ap2).is_empty());
+    assert_eq!(sent(&mut ap2), None);
     let off = radio(&plan(&r), "ap2/radio24")["not_as_planned"].clone();
     assert!(off["since"].is_u64(), "{off}");
     // As planned now: nothing asked, nothing shown.
@@ -911,7 +810,7 @@ fn a_radio_back_off_its_plan_is_switched_once() {
 #[test]
 fn a_refused_switch_is_shown_and_not_looped() {
     let s = Scratch::new();
-    let r = Arc::new(controller(s.dir.path(), Some(&s)));
+    let r = Arc::new(planned(&s));
     let mut ap2 = feed(&r, "ap2", [(11, 20), (149, 80), (69, 160)], false);
     let pass = {
         let r = Arc::clone(&r);
@@ -935,24 +834,13 @@ fn a_refused_switch_is_shown_and_not_looped() {
         )
     );
     assert!(converge(&r).is_empty());
-    assert!(sent(&mut ap2).is_empty());
+    assert_eq!(sent(&mut ap2), None);
     let off = radio(&plan(&r), "ap2/radio24")["not_as_planned"].clone();
     assert_eq!(
         off["detail"],
         "not moved as planned: wlan24: channel 6 is not enabled"
     );
-    let (_, metrics) = {
-        let mut sock = TcpStream::connect(r.c.metrics).unwrap();
-        write!(
-            sock,
-            "GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut resp = String::new();
-        sock.read_to_string(&mut resp).unwrap();
-        let (h, b) = resp.split_once("\r\n\r\n").unwrap();
-        (h.to_owned(), b.to_owned())
-    };
+    let metrics = body_of(r.c.metrics, "/metrics");
     assert!(
         metrics.contains(
             "wifi_radio_not_as_planned_since_timestamp_seconds{ap=\"ap2\",radio=\"radio24\"} "
@@ -966,17 +854,16 @@ fn a_refused_switch_is_shown_and_not_looped() {
 #[test]
 fn a_stale_clone_moves_nothing() {
     let s = Scratch::new();
-    let r = controller(s.dir.path(), Some(&s));
+    let r = planned(&s);
     // The clone made, then its remote gone.
     plan(&r);
     fs::rename(s.remote(), s.dir.path().join("gone.git")).unwrap();
-    thread::sleep(Duration::from_millis(10));
     let mut ap2 = feed(&r, "ap2", [(11, 20), (149, 80), (69, 160)], false);
     // A fetch that fails, as the timer's does.
     let planner = r.c.access.rf.clone().unwrap();
-    r._rt.block_on(planner.refresh());
+    r.rt.block_on(planner.refresh());
     assert!(converge(&r).is_empty());
-    assert!(sent(&mut ap2).is_empty());
+    assert_eq!(sent(&mut ap2), None);
     assert_eq!(
         not_as_planned(&r),
         "runs ch 11 at 20 MHz, site file says ch 6 at 20 MHz · \
@@ -995,12 +882,12 @@ fn not_as_planned(r: &Running) -> String {
 #[test]
 fn what_keeps_a_radio_from_its_plan_is_said() {
     let s = Scratch::new();
-    let r = controller(s.dir.path(), Some(&s));
+    let r = planned(&s);
     let [_ap1, mut ap2] = feed_both(&r);
     let p = plan(&r);
     r.c.state.write().hold("ap2", "a new power supply").unwrap();
     let body = confirm(&p, &["ap2/radio24"]);
-    let (status, v) = apply(&r, &format!("{SAME_SITE}{ADMIN}"), &body);
+    let (status, v) = apply(&r, &by_admin(), &body);
     assert_eq!(status, 200, "{v}");
     let live = &v["live"][0];
     let detail = live["detail"].as_str().unwrap();
@@ -1011,12 +898,12 @@ fn what_keeps_a_radio_from_its_plan_is_said() {
         "{detail}"
     );
     assert!(not_as_planned(&r).ends_with("ap2 is held: a new power supply"));
-    assert!(sent(&mut ap2).is_empty());
+    assert_eq!(sent(&mut ap2), None);
     s.push_other(FILE, "wifi: {}\n");
     let planner = r.c.access.rf.clone().unwrap();
-    r._rt.block_on(planner.refresh());
-    let wait = Duration::from_secs(5);
-    let e = (r._rt).block_on(live::converge(&r.c.state, &planner, None, wait));
+    r.rt.block_on(planner.refresh());
+    let wait = Timing::default().command;
+    let e = (r.rt).block_on(live::converge(&r.c.state, &planner, None, wait));
     assert_eq!(e.unwrap_err(), "wifi/site.yml: there is no u6e.aps in it");
 }
 
@@ -1025,13 +912,13 @@ fn what_keeps_a_radio_from_its_plan_is_said() {
 #[test]
 fn answers_that_never_come_are_waited_for_once() {
     let s = Scratch::new();
-    let r = controller(s.dir.path(), Some(&s));
+    let r = planned(&s);
     let _ap1 = feed(&r, "ap1", [(11, 20), (36, 80), (37, 160)], true);
     let _ap2 = feed(&r, "ap2", [(11, 20), (149, 80), (69, 160)], false);
     let planner = r.c.access.rf.clone().unwrap();
     let wait = Duration::from_secs(2);
-    let start = std::time::Instant::now();
-    let asked = (r._rt).block_on(live::converge(&r.c.state, &planner, None, wait));
+    let start = Instant::now();
+    let asked = (r.rt).block_on(live::converge(&r.c.state, &planner, None, wait));
     let took = start.elapsed();
     assert_eq!(asked.unwrap().len(), 2);
     assert!(took >= wait && took < 2 * wait, "{took:?}");
@@ -1043,14 +930,14 @@ fn answers_that_never_come_are_waited_for_once() {
 #[test]
 fn a_commit_to_another_file_leaves_the_plan_as_confirmed() {
     let s = Scratch::new();
-    let r = Arc::new(controller(s.dir.path(), Some(&s)));
+    let r = Arc::new(planned(&s));
     let [_ap1, mut ap2] = feed_both(&r);
     let p = plan(&r);
     s.push_other("README.md", "The site, described.\n");
     let body = confirm(&p, &["ap2/radio24"]);
     let asked = {
         let r = Arc::clone(&r);
-        thread::spawn(move || apply(&r, &format!("{SAME_SITE}{ADMIN}"), &body))
+        thread::spawn(move || apply(&r, &by_admin(), &body))
     };
     let c = next_command(&mut ap2);
     answer(&r, "ap2", &ap2, c.id, true, "wlan24: on 2412 MHz");

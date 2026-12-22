@@ -150,7 +150,7 @@ pub struct ClientTest {
     up_first: Option<Instant>,
     up_last: Option<Instant>,
     /// Its upload bodies being read now.
-    up_in_flight: u8,
+    pub up_in_flight: u8,
     /// The result: the browser's download, the controller's upload.
     pub down: Option<Measured>,
     pub up: Option<Measured>,

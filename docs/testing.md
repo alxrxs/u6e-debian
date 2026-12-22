@@ -91,7 +91,7 @@ cargo test --workspace
 | `u6e-shaper` | Planning and applying against a faked host |
 | `u6e-qos` | Strict parsing of hostapd's requests; the nftables table rendered for MSCS and SCS, and the DSCP of each user priority checked against the radio's DSCP-to-TID table; applying and undoing against a faked host; connections answered one at a time in the order they came, root's only |
 | `u6e-spectral` | Decoding a recorded 80 MHz scan (`tests/fixtures/radio5-80mhz.relay`) |
-| `u6e-controller` | Integration tests of the controller (`tests/controller.rs`), mutual TLS with generated certificates (`tests/fixtures/mtls/make.sh`), and the RF planner against scratch git repositories (`tests/rf.rs`) |
+| `u6e-controller` | Integration tests of the controller, one program with a file for each subject (`tests/controller/`), mutual TLS with generated certificates (`tests/fixtures/mtls/make.sh`) and the RF planner against scratch git repositories among them. With `promtool` (Debian's `prometheus`) they check the metrics' format, without it they skip that |
 
 The `live` tests need `CAP_SYS_ADMIN` and `CAP_NET_ADMIN`, `ip`, and `tc` (the guards') or `nft` (the capture's, the shaper's and the QoS helper's); without them they say so and pass.
 
