@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Tue, 22 Dec 2026 13:45:25 +0200
+Subject: [PATCH] AP: Send a protected Disassociation frame after an SA Query
+ timeout
+
+When a STA with PMF does not answer the SA Query procedure that a
+(Re)Association Request frame started, the next such frame is accepted
+and the AP is to send a Disassociation frame with reason code
+INVALID_AUTHENTICATION within the old association (IEEE Std 802.11-2024,
+11.3.5.3 k and 11.3.5.5 j). hostapd had a TODO comment for this. A STA
+that did not send the request (it was forged, and the SA Query frames did
+not get through) was left with an association and keys the AP no longer
+had, until it noticed on its own.
+
+Send the frame before the old association ends, which is when the driver
+still has the old PTK to protect it with. A STA that did send the request
+has deleted that PTK and discards the frame. Do not send it when there is
+no PTK or when the authentication (FT, EPPKE, IEEE 802.1X) has already
+replaced it, since the frame would then reach the new association.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ src/ap/ieee802_11.c        | 20 +++++++++++------
+ tests/hwsim/test_ap_pmf.py | 44 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 58 insertions(+), 6 deletions(-)
+
+diff --git a/src/ap/ieee802_11.c b/src/ap/ieee802_11.c
+index a3016a6e9..a02acd9e1 100644
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -8366,12 +8366,20 @@ static void handle_assoc(struct hostapd_data *hapd,
+ 	if ((sta->flags & WLAN_STA_MFP) && sta->sa_query_timed_out) {
+ 		wpa_printf(MSG_DEBUG, "Allowing %sassociation after timed out "
+ 			   "SA Query procedure", reassoc ? "re" : "");
+-		/* TODO: Send a protected Disassociate frame to the STA using
+-		 * the old key and Reason Code "Previous Authentication no
+-		 * longer valid". Make sure this is only sent protected since
+-		 * unprotected frame would be received by the STA that is now
+-		 * trying to associate.
+-		 */
++		/* Tell a STA that still has the old PTK, i.e., one that did not
++		 * send this request or did not answer the SA Query, that the
++		 * association has ended (IEEE Std 802.11-2024, 11.3.5.3 k and
++		 * 11.3.5.5 j). An unprotected frame would be received by the
++		 * STA that is now trying to associate, so send this only while
++		 * that PTK is in use; these authentication algorithms have
++		 * replaced it before the association. */
++		if (wpa_auth_pairwise_set(sta->wpa_sm) &&
++		    sta->auth_alg != WLAN_AUTH_FT &&
++		    sta->auth_alg != WLAN_AUTH_EPPKE &&
++		    sta->auth_alg != WLAN_AUTH_802_1X)
++			hostapd_drv_sta_disassoc(
++				hapd, sta->addr,
++				WLAN_REASON_PREV_AUTH_NOT_VALID);
+ 
+ 		/* The STA no longer has the previous association, so end it
+ 		 * here: this association then gets a new driver STA entry and
+diff --git a/tests/hwsim/test_ap_pmf.py b/tests/hwsim/test_ap_pmf.py
+index 06e93d4d2..95d051db4 100644
+--- a/tests/hwsim/test_ap_pmf.py
++++ b/tests/hwsim/test_ap_pmf.py
+@@ -1346,6 +1346,50 @@ def test_ap_pmf_sa_query_timeout(dev, apdev):
+     if ev is not None:
+         raise Exception("Unexpected disconnection after reconnection seen")
+ 
++def test_ap_pmf_sa_query_timeout_disassoc(dev, apdev):
++    """Protected Disassociation frame when allowing association after SA Query timeout"""
++    ssid = "test-pmf-required"
++    params = hostapd.wpa2_params(ssid=ssid, passphrase="12345678")
++    params["wpa_key_mgmt"] = "WPA-PSK-SHA256"
++    params["ieee80211w"] = "2"
++    params["assoc_sa_query_max_timeout"] = "100"
++    params["assoc_sa_query_retry_timeout"] = "50"
++    hapd = hostapd.add_ap(apdev[0], params)
++    dev[0].connect(ssid, psk="12345678", ieee80211w="2",
++                   key_mgmt="WPA-PSK-SHA256", proto="WPA2",
++                   scan_freq="2412")
++    hapd.wait_sta(wait_4way_hs=True)
++
++    # A forged Association Request frame, while the responses of the STA to the
++    # SA Query procedure that it starts do not reach the AP
++    bssid = hapd.own_addr().replace(':', '')
++    addr = dev[0].own_addr().replace(':', '')
++    assoc = "00003a01" + bssid + addr + bssid + "2000" + "31040500"
++    assoc += "0011" + ssid.encode().hex() + "010802040b160c121824"
++    assoc += "30140100000fac040100000fac040100000fac06c000"
++    hapd.set("ext_mgmt_frame_handling", "1")
++    cmd = "MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + assoc
++    if "OK" not in hapd.request(cmd):
++        raise Exception("MGMT_RX_PROCESS failed")
++    ev = dev[0].wait_event(["CTRL-EVENT-DISCONNECTED"], timeout=0.5)
++    if ev is not None:
++        raise Exception("Disconnection before SA Query timeout: " + ev)
++
++    # The next one is accepted. The STA receives only a protected Disassociation
++    # frame with this reason code.
++    if "OK" not in hapd.request(cmd):
++        raise Exception("MGMT_RX_PROCESS failed")
++    ev = dev[0].wait_event(["CTRL-EVENT-DISCONNECTED"], timeout=2)
++    hapd.set("ext_mgmt_frame_handling", "0")
++    if ev is None:
++        raise Exception("No Disassociation frame received by the STA")
++    if "reason=2" not in ev:
++        raise Exception("Unexpected disconnection reason: " + ev)
++
++    dev[0].wait_connected()
++    hapd.wait_sta(wait_4way_hs=True)
++    hwsim_utils.test_connectivity(dev[0], hapd)
++
+ def mac80211_read_key(keydir):
+     vals = {}
+     for name in os.listdir(keydir):
+-- 
+2.47.3
+

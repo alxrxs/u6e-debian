@@ -10,7 +10,7 @@ The hostapd package the images run: a pinned upstream development snapshot, buil
 |---|---|
 | Upstream source | hostap `main` at commit `5b156e272a0266ca6be0f394192bad42b0ff176c` (newer than the 2.12 release: AP-side Wi-Fi QoS Management) |
 | Packaging | Debian's `wpa` 2.11-2 (experimental), fetched from snapshot.debian.org and checked against its SHA-256 |
-| Package version | `2:2.13~git20261001-0+u6e34` |
+| Package version | `2:2.13~git20261001-0+u6e35` |
 | Build profile | `pkg.wpa.nogui noudeb nodoc`, `nocheck`, without hostapd's testing options |
 | Extra features | `pkg/hostapd/hostapd.config`: RADIUS over TLS, proxy ARP, `prune_roamed_sta`, PASN, DPP 3, EAP-TEAP, PMKSA privacy, taxonomy, encrypted association, 802.11be, NAN USD, SQLite, epoll, syslog debug, robust AV |
 | Features of Debian's configuration | OWE, SAE-PK, Hotspot 2.0 and Interworking, among others |
@@ -24,7 +24,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 
 ## The patches
 
-44 patches in `pkg/hostapd/`, applied in the order `build.sh` lists them. 43 are ours, written for upstream submission; each patch's message says what and why. One is an upstream commit newer than the pinned snapshot.
+47 patches in `pkg/hostapd/`, applied in the order `build.sh` lists them. 46 are ours, written for upstream submission; each patch's message says what and why. One is an upstream commit newer than the pinned snapshot.
 
 **Radio and discovery**
 
@@ -52,7 +52,9 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 | `nr-ftm-responder` | The FTM bit in the own neighbor report of an FTM responder, so every neighbor report, candidate list and ANQP neighbor report entry marks it |
 | `anqp-neighbor-report` | The Neighbor Report ANQP-element: the network's BSSs, each with a preference, and on 2.4 and 5 GHz every 6 GHz BSS of the access point, whatever its SSID, with its SSID |
 | `ft-pmksa-xxkey` | An FT 4-way handshake keeps the key it took from a PMKSA cache entry, which a client returning to a stale association would otherwise replace mid-handshake |
+| `ft-delete-superseded-keys` | A client's fast transition keys from before its latest full authentication are deleted once it has shown that it has the new ones, instead of staying usable until they expire |
 | `sa-query-replace-assoc` | A client returning after the SA Query timed out starts a new association instead of being refused or disconnected |
+| `sa-query-disassoc` | When that new association is accepted, a protected Disassociation frame within the old one tells a client that still has the old keys, whose name someone else used, that the association has ended |
 
 **Optimized Connectivity, Agile Multiband and QoS**
 
@@ -65,6 +67,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 | `fils-req-params-length` | FILS Request Parameters parsing |
 | `mbo-cell-pref-optional` | The BTM cellular preference only for cellular clients |
 | `dscp-policy-fixes` | DSCP policy (Wi-Fi QoS Management) fixes |
+| `dscp-policy-length` | A DSCP policy too long for its element (a long domain name, say) is refused when it is set, instead of being sent with a wrong length |
 | `mscs-scs` | MSCS and SCS (Wi-Fi QoS Management) on an AP: `mscs`, `scs` and `qos_mgmt_socket`. Each request of a client with PMF is checked, answered and kept per client; the client's whole classification goes, one line per change, to the service on `qos_mgmt_socket` ([u6e-qos](../../pkg/u6e-qos/README.md)), and an Add or Change succeeds once that service has applied it. hostapd asks the service one line at a time, in order, each once the service has closed the last, and does not wait for it: a request is answered within 0.5 s, with the service's answer or, without an "ok" by then, declined (a Remove always ends the stream, answered TCLAS_PROCESSING_TERMINATED), and the service is sent the client's classification again whenever it may hold another. The request frames are registered only for a BSS with `mscs` or `scs`; a request the BSS does not take is declined. MSCS requested in a (Re)Association Request is accepted in the response without waiting for the service, which is asked once the client is authorized; if the service refuses, or says nothing for 10 s, hostapd cancels the session with an unsolicited MSCS Response. A client that leaves or associates again loses its streams, at the service too |
 | `wmm-downlink-medium-time` | A zero Medium Time for downlink TSPECs |
 

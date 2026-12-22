@@ -1,0 +1,364 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Tue, 22 Dec 2026 13:46:51 +0200
+Subject: [PATCH] FT: Delete the superseded PMK-R0 and PMK-R1 of a STA
+
+When a STA authenticates afresh, the R0KH is to delete the PMK-R0 and
+PMK-R1 security associations it has for that STA (IEEE Std 802.11-2024,
+13.4.2 and 13.4.3), and a target AP that receives a new PMK-R1 for a STA
+is to delete the prior one (13.5.2). hostapd only added to its caches, so
+the keys of an earlier authentication could be used for the FT protocol
+until they expired, 14 days later by default.
+
+Delete the older entries of the STA once it has shown that it has the new
+keys, in EAPOL-Key msg 2/4 or in the FILS (Re)Association Request frame,
+and not when an authentication starts: until then, the STA may still roam
+with the old keys, and with FILS and PMKSA caching the new PMK-R0 is
+stored before anything has proven who sent the Authentication frame. The
+state machine has its own copy of the PMK-R1 from the FT Authentication
+frame on, so a roam that is under way does not need the cache entry.
+
+Remember which R0KH a PMK-R1 is from and replace only a prior one from the
+same R0KH, since the order in which PMK-R1s from different R0KHs arrive
+does not tell which one the STA uses.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ src/ap/wpa_auth.c         |  5 +++
+ src/ap/wpa_auth_ft.c      | 73 ++++++++++++++++++++++++++-----
+ src/ap/wpa_auth_i.h       |  1 +
+ tests/hwsim/test_ap_ft.py | 90 +++++++++++++++++++++++++++++++++++++++
+ tests/hwsim/test_fils.py  | 31 +++++++++++++-
+ 5 files changed, 188 insertions(+), 12 deletions(-)
+
+diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
+index 8a1f6fead..3920cc033 100644
+--- a/src/ap/wpa_auth.c
++++ b/src/ap/wpa_auth.c
+@@ -3596,6 +3596,11 @@ int fils_decrypt_assoc(struct wpa_state_machine *sm, const u8 *fils_session,
+ 		return -1;
+ 	}
+ 
++#ifdef CONFIG_IEEE80211R_AP
++	if (wpa_key_mgmt_ft(sm->wpa_key_mgmt))
++		wpa_ft_del_superseded_pmk(sm);
++#endif /* CONFIG_IEEE80211R_AP */
++
+ 	return left - AES_BLOCK_SIZE;
+ }
+ 
+diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
+index 90b6678db..e9d1527f3 100644
+--- a/src/ap/wpa_auth_ft.c
++++ b/src/ap/wpa_auth_ft.c
+@@ -1210,6 +1210,8 @@ struct wpa_ft_pmk_r1_sa {
+ 	u8 pmk_r1[PMK_LEN_MAX];
+ 	size_t pmk_r1_len;
+ 	u8 pmk_r1_name[WPA_PMK_NAME_LEN];
++	u8 r0kh_id[FT_R0KH_ID_MAX_LEN];
++	size_t r0kh_id_len;
+ 	u8 spa[ETH_ALEN];
+ 	int pairwise; /* Pairwise cipher suite, WPA_CIPHER_* */
+ 	struct vlan_description *vlan;
+@@ -1430,7 +1432,9 @@ static int wpa_ft_fetch_pmk_r0(struct wpa_authenticator *wpa_auth,
+ static int wpa_ft_store_pmk_r1(struct wpa_authenticator *wpa_auth,
+ 			       const u8 *spa, const u8 *pmk_r1,
+ 			       size_t pmk_r1_len,
+-			       const u8 *pmk_r1_name, int pairwise,
++			       const u8 *pmk_r1_name,
++			       const u8 *r0kh_id, size_t r0kh_id_len,
++			       int pairwise,
+ 			       const struct vlan_description *vlan,
+ 			       int expires_in, int session_timeout,
+ 			       const u8 *identity, size_t identity_len,
+@@ -1438,9 +1442,12 @@ static int wpa_ft_store_pmk_r1(struct wpa_authenticator *wpa_auth,
+ {
+ 	struct wpa_ft_pmk_cache *cache = wpa_auth->ft_pmk_cache;
+ 	int max_expires_in = wpa_auth->conf.r1_max_key_lifetime;
+-	struct wpa_ft_pmk_r1_sa *r1;
++	struct wpa_ft_pmk_r1_sa *r1, *old, *prev;
+ 	struct os_reltime now;
+ 
++	if (r0kh_id_len > FT_R0KH_ID_MAX_LEN)
++		return -1;
++
+ 	/* TODO: limit on number of entries in cache */
+ 	os_get_reltime(&now);
+ 
+@@ -1454,6 +1461,8 @@ static int wpa_ft_store_pmk_r1(struct wpa_authenticator *wpa_auth,
+ 	os_memcpy(r1->pmk_r1, pmk_r1, pmk_r1_len);
+ 	r1->pmk_r1_len = pmk_r1_len;
+ 	os_memcpy(r1->pmk_r1_name, pmk_r1_name, WPA_PMK_NAME_LEN);
++	os_memcpy(r1->r0kh_id, r0kh_id, r0kh_id_len);
++	r1->r0kh_id_len = r0kh_id_len;
+ 	os_memcpy(r1->spa, spa, ETH_ALEN);
+ 	r1->pairwise = pairwise;
+ 	if (vlan && vlan->notempty) {
+@@ -1481,6 +1490,15 @@ static int wpa_ft_store_pmk_r1(struct wpa_authenticator *wpa_auth,
+ 	if (session_timeout > 0)
+ 		r1->session_timeout = now.sec + session_timeout;
+ 
++	/* A new PMK-R1 replaces the prior one (IEEE Std 802.11-2024, 13.5.2) */
++	dl_list_for_each_safe(old, prev, &cache->pmk_r1,
++			      struct wpa_ft_pmk_r1_sa, list) {
++		if (ether_addr_equal(old->spa, spa) &&
++		    old->r0kh_id_len == r0kh_id_len &&
++		    os_memcmp(old->r0kh_id, r0kh_id, r0kh_id_len) == 0)
++			wpa_ft_free_pmk_r1(old);
++	}
++
+ 	dl_list_add(&cache->pmk_r1, &r1->list);
+ 
+ 	if (expires_in > 0)
+@@ -1494,6 +1512,37 @@ static int wpa_ft_store_pmk_r1(struct wpa_authenticator *wpa_auth,
+ }
+ 
+ 
++/*
++ * Delete the PMK-R0 and PMK-R1 entries of a STA from before its latest
++ * authentication (IEEE Std 802.11-2024, 13.4.2), i.e., all but the latest
++ * PMK-R0. This is to be called only once the STA has shown that it has the new
++ * keys, since the STA needs the old ones to roam until then.
++ */
++void wpa_ft_del_superseded_pmk(struct wpa_state_machine *sm)
++{
++	struct wpa_ft_pmk_cache *cache = sm->wpa_auth->ft_pmk_cache;
++	struct wpa_ft_pmk_r0_sa *r0, *r0prev;
++	struct wpa_ft_pmk_r1_sa *r1, *r1prev;
++	bool latest = true;
++
++	dl_list_for_each_safe(r0, r0prev, &cache->pmk_r0,
++			      struct wpa_ft_pmk_r0_sa, list) {
++		if (!ether_addr_equal(r0->spa, sm->addr))
++			continue;
++		/* New entries are added to the beginning of the list */
++		if (!latest)
++			wpa_ft_free_pmk_r0(r0);
++		latest = false;
++	}
++
++	dl_list_for_each_safe(r1, r1prev, &cache->pmk_r1,
++			      struct wpa_ft_pmk_r1_sa, list) {
++		if (ether_addr_equal(r1->spa, sm->addr))
++			wpa_ft_free_pmk_r1(r1);
++	}
++}
++
++
+ int wpa_ft_fetch_pmk_r1(struct wpa_authenticator *wpa_auth,
+ 			const u8 *spa, const u8 *pmk_r1_name,
+ 			u8 *pmk_r1, size_t *pmk_r1_len, int *pairwise,
+@@ -2178,13 +2227,17 @@ void wpa_auth_ft_store_keys(struct wpa_state_machine *sm, const u8 *pmk_r0,
+ 	session_timeout = wpa_ft_get_session_timeout(sm->wpa_auth, sm->addr);
+ 
+ 
+-	wpa_ft_store_pmk_r0(sm->wpa_auth, sm->addr, pmk_r0, key_len,
+-			    pmk_r0_name,
+-			    sm->pairwise, &vlan, expires_in,
+-			    session_timeout, identity, identity_len,
+-			    radius_cui, radius_cui_len);
++	/* The STA has used the keys in EAPOL-Key msg 2/4 */
++	if (wpa_ft_store_pmk_r0(sm->wpa_auth, sm->addr, pmk_r0, key_len,
++				pmk_r0_name,
++				sm->pairwise, &vlan, expires_in,
++				session_timeout, identity, identity_len,
++				radius_cui, radius_cui_len) == 0)
++		wpa_ft_del_superseded_pmk(sm);
+ 	wpa_ft_store_pmk_r1(sm->wpa_auth, sm->addr, pmk_r1, key_len,
+-			    sm->pmk_r1_name, sm->pairwise, &vlan,
++			    sm->pmk_r1_name, sm->wpa_auth->conf.r0_key_holder,
++			    sm->wpa_auth->conf.r0_key_holder_len,
++			    sm->pairwise, &vlan,
+ 			    expires_in, session_timeout, identity,
+ 			    identity_len, radius_cui, radius_cui_len);
+ }
+@@ -3103,7 +3156,7 @@ static int wpa_ft_local_derive_pmk_r1(struct wpa_authenticator *wpa_auth,
+ 		session_timeout = r0->session_timeout - now.sec;
+ 
+ 	wpa_ft_store_pmk_r1(wpa_auth, sm->addr, out_pmk_r1, r0->pmk_r0_len,
+-			    out_pmk_r1_name,
++			    out_pmk_r1_name, r0kh_id, r0kh_id_len,
+ 			    sm->pairwise, r0->vlan, expires_in, session_timeout,
+ 			    r0->identity, r0->identity_len,
+ 			    r0->radius_cui, r0->radius_cui_len);
+@@ -4287,7 +4340,7 @@ static int wpa_ft_rrb_rx_r1(struct wpa_authenticator *wpa_auth,
+ 	wpa_printf(MSG_DEBUG, "FT: session_timeout %d", session_timeout);
+ 
+ 	if (wpa_ft_store_pmk_r1(wpa_auth, f_s1kh_id, f_pmk_r1, pmk_r1_len,
+-				f_pmk_r1_name,
++				f_pmk_r1_name, f_r0kh_id, f_r0kh_id_len,
+ 				pairwise, &vlan, expires_in, session_timeout,
+ 				f_identity, f_identity_len, f_radius_cui,
+ 				f_radius_cui_len) < 0)
+diff --git a/src/ap/wpa_auth_i.h b/src/ap/wpa_auth_i.h
+index acfbe455d..bc32684d0 100644
+--- a/src/ap/wpa_auth_i.h
++++ b/src/ap/wpa_auth_i.h
+@@ -366,6 +366,7 @@ void wpa_ft_pmk_cache_deinit(struct wpa_ft_pmk_cache *cache);
+ void wpa_ft_install_ptk(struct wpa_state_machine *sm, int retry);
+ int wpa_ft_store_pmk_fils(struct wpa_state_machine *sm, const u8 *pmk_r0,
+ 			  const u8 *pmk_r0_name);
++void wpa_ft_del_superseded_pmk(struct wpa_state_machine *sm);
+ #endif /* CONFIG_IEEE80211R_AP */
+ 
+ #endif /* WPA_AUTH_I_H */
+diff --git a/tests/hwsim/test_ap_ft.py b/tests/hwsim/test_ap_ft.py
+index 29bec3de9..5c35bf1e4 100644
+--- a/tests/hwsim/test_ap_ft.py
++++ b/tests/hwsim/test_ap_ft.py
+@@ -1204,6 +1204,96 @@ def test_ap_ft_sae(dev, apdev):
+     hapd0, hapd1 = start_ft_sae(dev[0], apdev)
+     run_roams(dev[0], apdev, hapd0, hapd1, "test-ft", "12345678", sae=True)
+ 
++def ft_roam_capture_auth(dev, hapd):
++    """Roam to hapd and return the first FT Authentication frame"""
++    hapd.set("ext_mgmt_frame_handling", "1")
++    if "OK" not in dev.request("ROAM " + hapd.own_addr()):
++        raise Exception("ROAM failed")
++    for i in range(10):
++        req = hapd.mgmt_rx()
++        if req is None:
++            raise Exception("MGMT RX wait timed out")
++        if req['subtype'] == 11 and req['payload'][0:4] == b'\x02\x00\x01\x00':
++            break
++        req = None
++    hapd.set("ext_mgmt_frame_handling", "0")
++    if req is None:
++        raise Exception("No FT Authentication frame seen")
++    dev.wait_connected()
++    if dev.get_status_field('bssid') != hapd.own_addr():
++        raise Exception("Did not roam to the target AP")
++    return req['frame']
++
++def ft_replay_auth(hapd, frame):
++    """Have hapd process an FT Authentication frame addressed to any AP and
++    return the status code of its response"""
++    bssid = binascii.unhexlify(hapd.own_addr().replace(':', ''))
++    frame = frame[0:4] + bssid + frame[10:16] + bssid + frame[22:]
++    hapd.dump_monitor()
++    hapd.set("ext_mgmt_frame_handling", "1")
++    if "OK" not in hapd.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + frame.hex()):
++        raise Exception("MGMT_RX_PROCESS failed")
++    ev = hapd.wait_event(["MGMT-TX-STATUS"], timeout=5)
++    hapd.set("ext_mgmt_frame_handling", "0")
++    if ev is None:
++        raise Exception("No response to the FT Authentication frame")
++    resp = binascii.unhexlify(ev.split(" buf=")[1])
++    alg, trans, status = struct.unpack('<HHH', resp[24:30])
++    if alg != 2 or trans != 2:
++        raise Exception("Unexpected response: " + ev)
++    return status
++
++def test_ap_ft_sae_superseded_keys(dev, apdev):
++    """WPA2-PSK-FT-SAE AP and keys from before a new SAE authentication"""
++    hapd0, hapd1 = start_ft_sae(dev[0], apdev)
++    dev[1].request("SET sae_groups ")
++    for i in range(2):
++        dev[i].scan_for_bss(hapd1.own_addr(), freq="2412")
++        dev[i].connect("test-ft", psk="12345678", key_mgmt="FT-SAE",
++                       proto="WPA2", ieee80211w="1", scan_freq="2412",
++                       bssid=hapd0.own_addr())
++        hapd0.wait_sta(addr=dev[i].own_addr(), wait_4way_hs=True)
++        dev[i].set_network(0, "bssid", "")
++
++    old = ft_roam_capture_auth(dev[0], hapd1)
++    # hapd0 has the PMK-R0 and hapd1 a PMK-R1 from it
++    for hapd in [hapd0, hapd1]:
++        status = ft_replay_auth(hapd, old)
++        if status != 0:
++            raise Exception("Current keys not accepted: status=%d" % status)
++
++    # A new SAE authentication with the same R0KH
++    dev[0].request("DISCONNECT")
++    dev[0].wait_disconnected()
++    dev[0].request("PMKSA_FLUSH")
++    dev[0].set_network(0, "bssid", hapd0.own_addr())
++    hapd0.dump_monitor()
++    dev[0].request("RECONNECT")
++    dev[0].wait_connected()
++    hapd0.wait_sta(addr=dev[0].own_addr(), wait_4way_hs=True)
++    dev[0].set_network(0, "bssid", "")
++
++    # Roaming with the new keys works, also with the PMK-R1 that hapd0 pushed
++    dev[0].dump_monitor()
++    dev[0].roam(hapd1.own_addr())
++    dev[0].roam(hapd0.own_addr())
++    dev[0].roam(hapd1.own_addr())
++    dev[0].request("DISCONNECT")
++    dev[0].wait_disconnected()
++
++    for hapd in [hapd0, hapd1]:
++        status = ft_replay_auth(hapd, old)
++        if status != 53:
++            raise Exception("Superseded keys used: status=%d" % status)
++
++    # The other STA still has the keys from its only authentication
++    dev[1].dump_monitor()
++    dev[1].request("ROAM " + hapd1.own_addr())
++    ev = dev[1].wait_event(["CTRL-EVENT-CONNECTED", "CTRL-EVENT-AUTH-REJECT"],
++                           timeout=10)
++    if ev is None or "CTRL-EVENT-CONNECTED" not in ev:
++        raise Exception("Roam of another STA failed: " + str(ev))
++
+ def test_ap_ft_sae_transition(dev, apdev):
+     """WPA2-PSK-FT-SAE/PSK AP"""
+     hapd0, hapd1 = start_ft_sae(dev[0], apdev, sae_transition=True)
+diff --git a/tests/hwsim/test_fils.py b/tests/hwsim/test_fils.py
+index 7ea3b94ca..dfad14e66 100644
+--- a/tests/hwsim/test_fils.py
++++ b/tests/hwsim/test_fils.py
+@@ -21,6 +21,7 @@ from utils import *
+ from test_eap import check_eap_capa
+ from test_erp import start_erp_as
+ from test_ap_hs20 import ip_checksum
++from test_ap_ft import ft_roam_capture_auth, ft_replay_auth
+ 
+ def test_fils_sk_full_auth(dev, apdev, params):
+     """FILS SK full authentication"""
+@@ -1985,7 +1986,32 @@ def run_fils_and_ft_over_ds(dev, apdev, params, key_mgmt):
+     dev[0].roam_over_ds(apdev[0]['bssid'])
+     hapd.wait_sta()
+ 
+-def run_fils_and_ft_setup(dev, apdev, params, key_mgmt):
++def test_fils_and_ft_superseded_keys(dev, apdev, params):
++    """FILS SK using ERP and FT keys from before a new FILS authentication"""
++    hapd, hapd2 = run_fils_and_ft_setup(dev, apdev, params, "FT-FILS-SHA256",
++                                        keep_as=True)
++    dev[0].scan_for_bss(hapd2.own_addr(), freq="2412", force_scan=True)
++    old = ft_roam_capture_auth(dev[0], hapd2)
++    status = ft_replay_auth(hapd, old)
++    if status != 0:
++        raise Exception("Current keys not accepted: status=%d" % status)
++
++    dev[0].request("DISCONNECT")
++    dev[0].wait_disconnected()
++    hapd2.disable()
++    dev[0].flush_scan_cache()
++    hapd.dump_monitor()
++    dev[0].request("RECONNECT")
++    dev[0].wait_connected()
++    hapd.wait_sta()
++    dev[0].request("DISCONNECT")
++    dev[0].wait_disconnected()
++
++    status = ft_replay_auth(hapd, old)
++    if status != 53:
++        raise Exception("Superseded keys used: status=%d" % status)
++
++def run_fils_and_ft_setup(dev, apdev, params, key_mgmt, keep_as=False):
+     check_fils_capa(dev[0])
+     check_erp_capa(dev[0])
+ 
+@@ -2060,7 +2086,8 @@ def run_fils_and_ft_setup(dev, apdev, params, key_mgmt):
+     hapd.wait_sta()
+     hwsim_utils.test_connectivity(dev[0], hapd)
+ 
+-    er.disable()
++    if not keep_as:
++        er.disable()
+ 
+     params['wpa_key_mgmt'] = key_mgmt
+     params['nas_identifier'] = "nas2.w1.fi"
+-- 
+2.47.3
+

@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 REV=5b156e272a0266ca6be0f394192bad42b0ff176c  # hostap main, 2026-10-01
-UP=2.13~git20261001 DEBVER=2.11-2 VER=2:2.13~git20261001-0+u6e34
+UP=2.13~git20261001 DEBVER=2.11-2 VER=2:2.13~git20261001-0+u6e35
 [ ! -e work ] || { echo "work exists; remove it first" >&2; exit 1; }
 mkdir work; mkdir -p out
 git clone -q https://w1.fi/hostap.git work/src
@@ -79,7 +79,11 @@ sed -i '/^Bump-DEFAULT_BSS_MAX_COUNT-to-1000.patch$/d; /^CVE-2024-5290-lib_engin
 # may hold something else, and MSCS asked for in a (Re)Association Request
 # accepted without the service, which is asked once the STA is authorized and
 # whose refusal cancels it; and the VLANs of vlan_file kept over a DISABLE and
-# ENABLE, which had put a STA's VLAN in a bridge of its own.
+# ENABLE, which had put a STA's VLAN in a bridge of its own; and a DSCP policy
+# that does not fit in its element refused; and a protected Disassociation
+# frame, within the old association, when one is accepted after the SA Query
+# timed out; and a STA's PMK-R0 and PMK-R1 from before its latest full
+# authentication deleted.
 # Upstream commits newer than REV, unchanged: 77d1229c5 (eapol-logoff-restart),
 # an EAPOL authenticator that stayed stopped after an EAPOL-Logoff when the STA
 # associated again before its STA entry was removed.
@@ -95,7 +99,8 @@ for p in no-pri-sec-switch-option rnr-6ghz-psd \
 	nl80211-spurious-link-id assoc-resp-implicit-ack ft-pmksa-xxkey openssl-pkcs11-on-demand \
 	roam-prune wpa-deny-ptk0-ptk-valid mbssid-aid-pool vlan-offload-8021q ft-iface \
 	nr-ftm-responder fils-discovery-mbssid-present esp-probe-resp-only default-vlanid vlan-fdb-unpin \
-	eapol-logoff-restart nl80211-get-tsf time-adv-tsf mscs-scs vlan-file-keep; do
+	eapol-logoff-restart nl80211-get-tsf time-adv-tsf mscs-scs vlan-file-keep \
+	dscp-policy-length sa-query-disassoc ft-delete-superseded-keys; do
 	cp $p.patch $D/patches/
 	echo $p.patch >> $D/patches/series
 done
