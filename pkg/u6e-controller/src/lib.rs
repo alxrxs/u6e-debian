@@ -1,35 +1,17 @@
-//! The Wi-Fi controller: the APs' agents dial in over the post-quantum,
-//! key-pinned TLS of `u6e_proto::tls`, and their snapshots, flows and events
-//! become a live state in RAM, served to Prometheus (`metrics`) and to the web
-//! UI (`http`, which reads it through `view`). The UI's operators act on
-//! clients through `actions`, limit their rates and the SSIDs' on the APs'
-//! NSS through `limits` and capture a client's traffic through `captures`;
-//! what must outlive the process is in `policy`.
-//! The radios' spectrum scans run while the UI watches them (`spectrum`).
-//! The controller signs the live Wi-Fi configurations root's local command
-//! hands it (`local`, `configs`) with a key of its own, which the APs pin,
-//! and sends them; it keeps the images root's other local command adds
-//! (`images`), stages them on the APs itself over SSH (`stage`) and rolls an
-//! AP onto its newest one when an admin asks, health-gated and rolled back
-//! when the AP does not come back healthy (`rollout`). The RF planner (`rf`)
-//! proposes the radios' channels, widths and powers from their history, and
-//! commits a proposal an admin applies to the site file. Clients are named
-//! from the DHCP servers' leases, the reverse DNS of their addresses and
-//! their MACs' vendors (`identity`, `leases`, `names`, `oui`). Each
-//! client's sessions and timeline (`sessions`, `timeline`) come from all of
-//! that and from RADIUS's verdicts, read from its log (`radius`). What the
-//! APs read of mDNS shows which device offers which service and whether it
-//! answers for it (`services`), and which client answers for a sleeping
-//! one as its sleep proxy rather than breaking a client guard
-//! (`sleep_proxy`); the flows and the station counters each client's
-//! volumes and where they went (`traffic`). An admin measures an
-//! AP's throughput to the controller, and a signed-in viewer their own
-//! device's through the UI (`speedtest`). The devices the configuration
-//! lists are announced to Home Assistant as they join and leave the Wi-Fi
-//! (`presence`). Admins set the VLAN RADIUS's MAC authentication puts a
-//! device in, in the mapping every RADIUS server reads from OpenBao
-//! (`macauth`). The metrics, RADIUS's log and the leases each speak mutual
-//! TLS with the host's monitoring certificate when switched to it (`mtls`).
+//! The Wi-Fi controller. The APs' agents dial in over the post-quantum,
+//! key-pinned TLS of `u6e_proto::tls` (`agents`), and what they send becomes a
+//! live state in RAM (`state`), served to Prometheus (`metrics`) and to the
+//! web UI (`http`, which reads it through `view`). What must outlive the
+//! process each subsystem keeps in a file of its own (`policy`, `store`).
+//!
+//! | Modules | What they do |
+//! |---|---|
+//! | `actions`, `limits`, `captures`, `measure`, `spectrum`, `speedtest` | What the UI's operators ask of the APs, and see of it |
+//! | `configs`, `script`, `images`, `stage`, `rollout`, `local` | Root's local commands: Wi-Fi configurations, signed with a key of the controller's own, and images, staged over SSH and rolled out health-gated |
+//! | `rf` | The planner of the radios' channels, widths and powers, which commits what an admin applies to the site file |
+//! | `identity`, `leases`, `names`, `oui` | Who a client is |
+//! | `sessions`, `timeline`, `radius`, `roaming`, `services`, `sleep_proxy`, `traffic`, `experience` | What each went through, and how well it is served |
+//! | `presence`, `macauth`, `fetch`, `mtls` | What goes to and comes from Home Assistant, OpenBao, Loki and the DHCP servers |
 
 pub mod actions;
 pub mod agents;
