@@ -26,7 +26,9 @@ pins each station to its VLAN's interface).
 The slot of a VLAN group key is now picked before the key is installed:
 ath11k_install_key() passes it as group_key_idx, and it used to be
 chosen only afterwards, so the first install of a VLAN's key named the
-key index instead.
+key index instead. The map of the VLANs' slots, indexed by VLAN ID, now
+has an entry for every VLAN ID: it had half of them, and a VLAN from 2048
+on was read and written past its end.
 
 EAPOL from a station in a VLAN arrives tagged; the tag is removed with
 the PAE group readdressing, so hostapd still receives it on the BSS
@@ -34,16 +36,24 @@ netdev.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- drivers/net/wireless/ath/ath11k/mac.c | 126 ++++++++++++++++++--------
- drivers/net/wireless/ath/ath11k/nss.c |  79 +++++++++++++++-
+ drivers/net/wireless/ath/ath11k/mac.c | 131 ++++++++++++++++++--------
+ drivers/net/wireless/ath/ath11k/nss.c |  80 +++++++++++++++-
  drivers/net/wireless/ath/ath11k/nss.h |  14 +++
- 3 files changed, 176 insertions(+), 43 deletions(-)
+ 3 files changed, 181 insertions(+), 44 deletions(-)
 
 diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
-index 28f1812..1d4a359 100644
+index 28f1812..11ac1da 100644
 --- a/drivers/net/wireless/ath/ath11k/mac.c
 +++ b/drivers/net/wireless/ath/ath11k/mac.c
-@@ -4686,7 +4686,7 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+@@ -8,6 +8,7 @@
+ #include <net/cfg80211.h>
+ #include <linux/etherdevice.h>
+ #include <linux/bitfield.h>
++#include <linux/if_vlan.h>
+ #include <linux/inetdevice.h>
+ #include <net/if_inet6.h>
+ #include <net/ipv6.h>
+@@ -4686,7 +4687,7 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
  	struct ath11k_vif *ap_vlan_arvif = NULL;
  	struct ath11k_peer *peer;
  	struct ath11k_sta *arsta = NULL;
@@ -52,7 +62,7 @@ index 28f1812..1d4a359 100644
  	const u8 *peer_addr;
  	int ret = 0;
  	u32 flags = 0;
-@@ -4800,52 +4800,23 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+@@ -4800,52 +4801,23 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
  	 * allowing firmware to recover from the race if it had occurred.
  	 */
  
@@ -114,7 +124,7 @@ index 28f1812..1d4a359 100644
  				set_bit(key->hw_key_idx, arvif->free_groupidx_map);
  				spin_unlock_bh(&ar->data_lock);
  			}
-@@ -4859,7 +4830,31 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+@@ -4859,7 +4831,31 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
  				    key->vlan_id, ret);
  			goto exit;
  		}
@@ -146,7 +156,7 @@ index 28f1812..1d4a359 100644
  		ret = ath11k_nss_ext_vdev_configure(ap_vlan_arvif);
  		if (ret) {
  			ath11k_warn(ab, "failed to nss cfg ext vdev %pM: %d\n",
-@@ -4888,6 +4883,14 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+@@ -4888,6 +4884,14 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
  			ath11k_warn(ab, "failed to set dyn vlan UP %d\n", ret);
  			goto exit;
  		}
@@ -161,7 +171,7 @@ index 28f1812..1d4a359 100644
  	}
  
  	spin_lock_bh(&ab->base_lock);
-@@ -5715,6 +5718,44 @@ out:
+@@ -5715,6 +5719,44 @@ out:
  	return ret;
  }
  
@@ -206,7 +216,18 @@ index 28f1812..1d4a359 100644
  static void ath11k_mac_op_sta_set_4addr(struct ieee80211_hw *hw,
  					struct ieee80211_vif *vif,
  					struct ieee80211_sta *sta, bool enabled)
-@@ -10832,6 +10873,12 @@ static int ath11k_mac_op_sta_state(struct ieee80211_hw *hw,
+@@ -7686,7 +7728,9 @@ static int ath11k_mac_op_add_interface(struct ieee80211_hw *hw,
+ 	arvif->free_groupidx_map[0] &= ~(1L);
+ 	spin_unlock_bh(&ar->data_lock);
+ 
+-	arvif->vlan_keyid_map = kzalloc(4096, GFP_KERNEL);
++	arvif->vlan_keyid_map = kcalloc(VLAN_N_VID,
++					sizeof(*arvif->vlan_keyid_map),
++					GFP_KERNEL);
+ 	if (!arvif->vlan_keyid_map) {
+ 		ret = -ENOMEM;
+ 		goto err;
+@@ -10832,6 +10876,12 @@ static int ath11k_mac_op_sta_state(struct ieee80211_hw *hw,
  					ath11k_warn(ar->ab, "failed to cfg dyn vlan for peer %pM: %d\n",
  						    sta->addr, ret);
  			}
@@ -219,7 +240,7 @@ index 28f1812..1d4a359 100644
  		}
  
  		if (!ret &&
-@@ -10929,6 +10976,7 @@ static const struct ieee80211_ops ath11k_ops = {
+@@ -10929,6 +10979,7 @@ static const struct ieee80211_ops ath11k_ops = {
  	.set_rekey_data	                = ath11k_mac_op_set_rekey_data,
  	.sta_state                      = ath11k_mac_op_sta_state,
  	.sta_set_4addr                  = ath11k_mac_op_sta_set_4addr,
@@ -228,7 +249,7 @@ index 28f1812..1d4a359 100644
  	.sta_set_airtime_weight		= ath11k_mac_op_sta_set_airtime_weight,
  	.link_sta_rc_update		= ath11k_mac_op_sta_rc_update,
 diff --git a/drivers/net/wireless/ath/ath11k/nss.c b/drivers/net/wireless/ath/ath11k/nss.c
-index ef2a503..7c7b131 100644
+index ef2a503..7e61e08 100644
 --- a/drivers/net/wireless/ath/ath11k/nss.c
 +++ b/drivers/net/wireless/ath/ath11k/nss.c
 @@ -2,6 +2,7 @@
@@ -319,13 +340,14 @@ index ef2a503..7c7b131 100644
  		break;
  #ifdef CPTCFG_ATH11K_NSS_MESH_SUPPORT
  	case NL80211_IFTYPE_MESH_POINT:
-@@ -3451,6 +3479,49 @@ free:
+@@ -3451,6 +3479,50 @@ free:
  	return ret;
  }
  
 +/* An offloaded AP keeps every station's VLAN in the NSS data path itself
-+ * (multipass): frames carry an 802.1Q tag between host and NSS, and NSS only
-+ * hands a station frames of its own VLAN.
++ * (multipass): frames carry an 802.1Q tag between host and NSS. NSS still
++ * hands a unicast frame of any VLAN to the station with its destination
++ * address, so the host's bridges must keep the VLANs' unicast apart.
 + */
 +bool ath11k_nss_multipass(struct ath11k_vif *arvif)
 +{

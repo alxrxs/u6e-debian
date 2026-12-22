@@ -18,13 +18,13 @@ sta_set_vlan op tells the driver when an uploaded station moves.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- include/net/mac80211.h    | 10 ++++++++++
+ include/net/mac80211.h    | 11 +++++++++++
  net/mac80211/cfg.c        | 32 ++++++++++++++++++++++++++++++++
  net/mac80211/driver-ops.h | 16 ++++++++++++++++
- 3 files changed, 58 insertions(+)
+ 3 files changed, 59 insertions(+)
 
 diff --git a/include/net/mac80211.h b/include/net/mac80211.h
-index 4e0928d..2b2be23 100644
+index 4e0928d..35911af 100644
 --- a/include/net/mac80211.h
 +++ b/include/net/mac80211.h
 @@ -2742,6 +2742,9 @@ struct ieee80211_link_sta {
@@ -45,18 +45,19 @@ index 4e0928d..2b2be23 100644
  
  	struct ieee80211_txq *txq[IEEE80211_NUM_TIDS + 1];
  
-@@ -4734,6 +4738,10 @@ struct ieee80211_prep_tx_info {
+@@ -4734,6 +4738,11 @@ struct ieee80211_prep_tx_info {
   *	This callback may sleep.
   * @sta_set_4addr: Called to notify the driver when a station starts/stops using
   *	4-address mode
 + * @sta_set_vlan: Called with VLAN offload when an existing station moves to
-+ *	another VLAN; the driver must stop delivering the station's frames to
-+ *	and from its old VLAN before returning success. @sta->vlan_id still
-+ *	holds the old VLAN during the call.
++ *	another VLAN; the driver exchanges the station's frames with that VLAN
++ *	only from then on. With an offloaded data path that is once it has
++ *	taken the change up, which may be after the call returned.
++ *	@sta->vlan_id still holds the old VLAN during the call.
   * @set_sar_specs: Update the SAR (TX power) settings.
   * @sta_set_decap_offload: Called to notify the driver when a station is allowed
   *	to use rx decapsulation offload
-@@ -5153,6 +5161,8 @@ struct ieee80211_ops {
+@@ -5153,6 +5162,8 @@ struct ieee80211_ops {
  				   struct ieee80211_vif *vif);
  	void (*sta_set_4addr)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  			      struct ieee80211_sta *sta, bool enabled);

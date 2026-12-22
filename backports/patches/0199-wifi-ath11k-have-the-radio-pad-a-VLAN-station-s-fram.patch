@@ -25,10 +25,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 65 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
-index 1d4a359..ed1cfdd 100644
+index 11ac1da..db4e3aa 100644
 --- a/drivers/net/wireless/ath/ath11k/mac.c
 +++ b/drivers/net/wireless/ath/ath11k/mac.c
-@@ -5718,14 +5718,17 @@ out:
+@@ -5719,14 +5719,17 @@ out:
  	return ret;
  }
  
@@ -48,7 +48,7 @@ index 1d4a359..ed1cfdd 100644
  
  	spin_lock_bh(&ar->ab->base_lock);
  	peer = ath11k_peer_find(ar, arvif->vdev_id, addr);
-@@ -5736,6 +5739,12 @@ static int ath11k_mac_nss_peer_vlan(struct ath11k *ar, struct ath11k_vif *arvif,
+@@ -5737,6 +5740,12 @@ static int ath11k_mac_nss_peer_vlan(struct ath11k *ar, struct ath11k_vif *arvif,
  	peer_id = peer->peer_id;
  	spin_unlock_bh(&ar->ab->base_lock);
  
