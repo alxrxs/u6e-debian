@@ -10,7 +10,7 @@ The hostapd package the images run: a pinned upstream development snapshot, buil
 |---|---|
 | Upstream source | hostap `main` at commit `5b156e272a0266ca6be0f394192bad42b0ff176c` (newer than the 2.12 release: AP-side Wi-Fi QoS Management) |
 | Packaging | Debian's `wpa` 2.11-2 (experimental), fetched from snapshot.debian.org and checked against its SHA-256 |
-| Package version | `2:2.13~git20261001-0+u6e39` |
+| Package version | `2:2.13~git20261001-0+u6e40` |
 | Build profile | `pkg.wpa.nogui noudeb nodoc`, `nocheck`, without hostapd's testing options |
 | Extra features | `pkg/hostapd/hostapd.config`: RADIUS over TLS, proxy ARP, `prune_roamed_sta`, PASN, DPP 3, EAP-TEAP, PMKSA privacy, taxonomy, encrypted association, 802.11be, NAN USD, SQLite, epoll, syslog debug, robust AV |
 | Features of Debian's configuration | OWE, SAE-PK, Hotspot 2.0 and Interworking, among others |
@@ -24,7 +24,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 
 ## The patches
 
-61 patches in `pkg/hostapd/`, applied in the order `build.sh` lists them. 58 are ours, written for upstream submission; each patch's message says what and why. One is an upstream commit newer than the pinned snapshot, and two (`ft-first-sta-group-init` and its test) are Pyry Kontio's from the hostap list.
+62 patches in `pkg/hostapd/`, applied in the order `build.sh` lists them. 59 are ours, written for upstream submission; each patch's message says what and why. One is an upstream commit newer than the pinned snapshot, and two (`ft-first-sta-group-init` and its test) are Pyry Kontio's from the hostap list.
 
 **Radio and discovery**
 
@@ -87,7 +87,8 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 
 | Patch | What it does |
 |---|---|
-| `gtk-rekey-join` | A client joining during a group rekey gets the group keys in use, then the new ones. A rekey that starts while another one still waits for a client replaces the keys not yet in use, not the ones the radio sends with, so no connected client loses group frames; which clients still need the latest keys goes by their generation |
+| `gtk-rekey-join` | A client joining during a group rekey gets the group keys in use, then the new ones with a Group Key Handshake once its key is set, if group message 1 can be sent again (`wpa_group_update_count` > 1 and EAPOL-Key retries on, the defaults); otherwise it gets the new keys at once, as upstream does. With FT it always gets the new keys (`gtk-rekey-join-ft`). A rekey that starts while another one still waits for a client replaces the keys not yet in use, not the ones the radio sends with, so no connected client loses group frames; which clients still need the latest keys goes by their generation |
+| `gtk-rekey-join-ft` | A client joining with FT during a group rekey gets the new group keys and no Group Key Handshake: wpa_supplicant installs FT's keys without noting them, so it skipped new keys of a handshake that it had got before roaming away and back, and could receive no group frame until the next rekey |
 | `wpa-deny-ptk0-ptk-valid` | A PTK0 rekey is refused only for a client that has a pairwise key, not one that has just (re)associated |
 | `assoc-resp-implicit-ack` | A Class 3 frame completes an association whose response lost its acknowledgement |
 | `eapol-logoff-restart` | Upstream commit 77d1229c5: an EAPOL authenticator starts again when a client that sent an EAPOL-Logoff associates again before its entry is removed |
