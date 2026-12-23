@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 23 Dec 2026 17:40:15 +0200
+Subject: [PATCH] tests: FT-EAP reauthentication tests wait for the AP's events
+ in either order
+
+With IEEE 802.1X the port is authorized only after the 4-way handshake, so
+hostapd reports EAPOL-4WAY-HS-COMPLETED before AP-STA-CONNECTED. wait_sta()
+with wait_4way_hs waits for them the other way round, missed the first one
+and failed every one of these tests after two seconds, with and without the
+change they test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/hwsim/test_ap_ft.py | 21 +++++++++++++++++----
+ 1 file changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/tests/hwsim/test_ap_ft.py b/tests/hwsim/test_ap_ft.py
+index 736757ae6..3ac29aa10 100644
+--- a/tests/hwsim/test_ap_ft.py
++++ b/tests/hwsim/test_ap_ft.py
+@@ -1967,6 +1967,19 @@ def test_ap_ft_eap(dev, apdev):
+     """WPA2-EAP-FT AP"""
+     generic_ap_ft_eap(dev, apdev)
+ 
++def wait_sta_4way(hapd, addr, timeout=5):
++    """AP-STA-CONNECTED and EAPOL-4WAY-HS-COMPLETED for a STA, in either order:
++    with IEEE 802.1X the port is authorized only after the 4-way handshake"""
++    want = {"AP-STA-CONNECTED", "EAPOL-4WAY-HS-COMPLETED"}
++    end = time.time() + timeout
++    while want:
++        ev = hapd.wait_event(list(want), timeout=max(0.1, end - time.time()))
++        if ev is None:
++            raise Exception("AP did not report " + " or ".join(sorted(want)))
++        for w in list(want):
++            if w in ev and addr in ev:
++                want.discard(w)
++
+ def start_ft_eap(apdev, reauth=(None, None)):
+     """Two APs of a mobility domain with FT-EAP, PMF, and the given
+     eap_reauth_period values"""
+@@ -1993,7 +2006,7 @@ def connect_ft_eap(dev, hapd, identity="gpsk user"):
+                      password="abcdefghijklmnop0123456789abcdef",
+                      bssid=hapd.own_addr(), scan_freq="2412", ieee80211w="2",
+                      ft_eap_pmksa_caching="1")
+-    hapd.wait_sta(addr=dev.own_addr(), wait_4way_hs=True)
++    wait_sta_4way(hapd, dev.own_addr())
+     return id
+ 
+ def wait_eap_connection(dev, hapd):
+@@ -2096,7 +2109,7 @@ def check_reauth_new_association(dev, hapd):
+         raise Exception("STA not told to associate anew: " + ev)
+     hapd.dump_monitor()
+     wait_eap_connection(dev, hapd)
+-    hapd.wait_sta(addr=dev.own_addr(), wait_4way_hs=True)
++    wait_sta_4way(hapd, dev.own_addr())
+     hwsim_utils.test_connectivity(dev, hapd)
+ 
+ def test_ap_ft_eap_reauth(dev, apdev):
+@@ -2138,7 +2151,7 @@ def test_ap_ft_eap_reauth_after_ft_old_entry(dev, apdev):
+     hapd0.dump_monitor()
+     dev[0].request("RECONNECT")
+     wait_eap_connection(dev[0], hapd0)
+-    hapd0.wait_sta(addr=addr, wait_4way_hs=True)
++    wait_sta_4way(hapd0, addr)
+     if "FAIL" in hapd1.request("STA " + addr):
+         raise Exception("The old STA entry is gone")
+     roam_ft_eap(dev[0], hapd1)
+@@ -2216,7 +2229,7 @@ def test_ap_ft_eap_reauth_no_msg4(dev, apdev):
+     hapd.dump_monitor()
+     dev[0].request("RECONNECT")
+     wait_eap_connection(dev[0], hapd)
+-    hapd.wait_sta(addr=addr, wait_4way_hs=True)
++    wait_sta_4way(hapd, addr)
+ 
+     # From now on, no PTK rekey is tried, although it would work
+     for i in range(2):
+-- 
+2.47.3
+

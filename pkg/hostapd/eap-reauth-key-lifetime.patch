@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 23 Dec 2026 17:30:44 +0200
+Subject: [PATCH] Do not use keys from EAP after the next reauthentication is
+ due
+
+A PMKSA cache entry from IEEE 802.1X authentication lasts 12 hours and a
+PMK-R0 14 days by default, also when eap_reauth_period has the STA
+authenticated every hour. A STA that is refused at a reauthentication,
+or that is not there when it is due, can return with these keys, with
+PMKSA caching or with the FT protocol at another AP, and the RADIUS
+server is not asked again until they expire. The AP that refuses the
+STA can remove the keys it has, but not those at other APs.
+
+Unless the RADIUS server ends the session at a set time with
+Session-Timeout, set the session timeout of the STA to the
+reauthentication period plus the time a reauthentication has to
+complete, without ending the session at this AP. The PMKSA cache entry,
+the PMK-R0, and the PMK-R1s, also those sent to other APs, get this
+limit, and the STA is told it as the key lifetime in EAPOL-Key msg 3/4.
+A STA that stays is reauthenticated before it is reached and gets new
+keys; at an AP that it joined with the FT protocol, its session ends
+when the PMK-R1 expires, as with a Session-Timeout.
+
+The time to complete is 30 seconds. This is enough for three lost EAP
+requests, which are retransmitted after 3, 6, and 12 seconds, and for
+the slowest reauthentications seen with STAs in use, which took 12
+seconds from the EAP-Request/Identity frame to the end of the 4-way
+handshake; it keeps the key lifetime that the STA is told beyond the
+time at which the reauthentication gives it new keys. A period of less
+than a minute, as in tests, gets half of itself.
+
+With Termination-Action RADIUS-Request, the Session-Timeout value is
+the reauthentication period, so the same applies to it instead of keys
+expiring at the moment of the reauthentication. The integrated EAP
+server gives no Session-Timeout, so the limit is set when it completes
+an authentication.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hostapd/hostapd.conf |  5 +++++
+ src/ap/ieee802_1x.c  | 45 ++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 50 insertions(+)
+
+diff --git a/hostapd/hostapd.conf b/hostapd/hostapd.conf
+index 31e1806f3..dc904d201 100644
+--- a/hostapd/hostapd.conf
++++ b/hostapd/hostapd.conf
+@@ -1295,6 +1295,11 @@ eapol_key_index_workaround=0
+ # or that uses FT and did not complete the 4-way handshake after an earlier
+ # reauthentication, is disconnected with reason code 2 instead, and has to
+ # associate anew with full EAP authentication.
++# Unless the RADIUS server sends Session-Timeout for the end of the session, the
++# PMKSA cache entry, PMK-R0, and PMK-R1s from an authentication expire this
++# period plus 30 seconds (half the period if it is shorter than a minute)
++# after it. With Session-Timeout and Termination-Action RADIUS-Request, the
++# Session-Timeout value is the period.
+ #eap_reauth_period=3600
+ 
+ # Use PAE group address (01:80:c2:00:00:03) instead of individual target
+diff --git a/src/ap/ieee802_1x.c b/src/ap/ieee802_1x.c
+index 9fffbd543..acb1f506e 100644
+--- a/src/ap/ieee802_1x.c
++++ b/src/ap/ieee802_1x.c
+@@ -48,6 +48,40 @@ static bool ieee802_1x_finished(struct hostapd_data *hapd,
+ 				bool logoff);
+ 
+ 
++/*
++ * Seconds that a reauthentication has before the keys it replaces expire. This
++ * is enough for three lost EAP requests, which are retransmitted after 3, 6,
++ * and 12 seconds, and for slow STAs. A period of less than a minute, as in
++ * tests, gets half of itself.
++ */
++#define EAP_REAUTH_KEY_SLACK 30
++
++static unsigned int ieee802_1x_reauth_slack(struct eapol_state_machine *sm)
++{
++	return sm->reAuthPeriod / 2 < EAP_REAUTH_KEY_SLACK ?
++		sm->reAuthPeriod / 2 : EAP_REAUTH_KEY_SLACK;
++}
++
++
++/*
++ * Keys from an authentication are not to be used after the next
++ * reauthentication, at this AP or another one. The session timeout limits the
++ * PMKSA cache entry, the PMK-R0, and the PMK-R1s without ending the session
++ * here.
++ */
++static void ieee802_1x_limit_keys_to_reauth(struct hostapd_data *hapd,
++					    struct sta_info *sta)
++{
++	struct eapol_state_machine *sm = sta->eapol_sm;
++
++	sta->session_timeout_set = 1;
++	os_get_reltime(&sta->session_timeout);
++	sta->session_timeout.sec += sm->reAuthPeriod +
++		ieee802_1x_reauth_slack(sm);
++	ap_sta_no_session_timeout(hapd, sta);
++}
++
++
+ static void ieee802_1x_send(struct hostapd_data *hapd, struct sta_info *sta,
+ 			    u8 type, const u8 *data, size_t datalen)
+ {
+@@ -2134,6 +2168,13 @@ ieee802_1x_receive_auth(struct radius_msg *msg, struct radius_msg *req,
+ 		else
+ 			ap_sta_no_session_timeout(hapd, sta);
+ 
++		/* Unless the session ends at a set time */
++		if (sm->reAuthEnabled &&
++		    (!session_timeout_set ||
++		     termination_action ==
++		     RADIUS_TERMINATION_ACTION_RADIUS_REQUEST))
++			ieee802_1x_limit_keys_to_reauth(hapd, sta);
++
+ 		sm->eap_if->aaaSuccess = true;
+ 		override_eapReq = 1;
+ 		ieee802_1x_get_keys(hapd, sta, msg, req, shared_secret,
+@@ -3120,6 +3161,10 @@ static bool ieee802_1x_finished(struct hostapd_data *hapd,
+ 	ieee802_1x_notify_create_actor_hapd(hapd, sta);
+ #endif /* CONFIG_MACSEC */
+ 
++	/* The integrated EAP server gives no Session-Timeout */
++	if (success && hapd->conf->eap_server && sta->eapol_sm->reAuthEnabled)
++		ieee802_1x_limit_keys_to_reauth(hapd, sta);
++
+ 	key = ieee802_1x_get_key(sta->eapol_sm, &len);
+ 	if (sta->session_timeout_set) {
+ 		os_get_reltime(&now);
+-- 
+2.47.3
+

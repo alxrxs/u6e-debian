@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 23 Dec 2026 15:53:59 +0200
+Subject: [PATCH] FT: Require a new association for EAP reauthentication of an
+ FT STA
+
+When the EAP reauthentication timer expires for a STA that joined the BSS
+with the FT protocol, the state machines are not ready for a
+reauthentication: ieee802_1x_new_station() leaves keyRun and
+eapKeyAvailable set, which only a 4-way handshake clears, and the WPA
+state machine has not been started. If the STA has no older entry here,
+the PTK is removed, INITPMK is entered at once, finds no MSK, and the STA
+is disconnected without EAP and with a Deauthentication frame that is no
+longer protected, so a STA that uses PMF ignores it. If there is an older
+entry, the 4-way handshake starts next to EAP with the MSK of the earlier
+association and fails.
+
+Correct flags would not be enough. A new PMK-R0 made here is bound to the
+R0KH-ID of this AP, while the STA has the one of the AP with which it
+performed the FT initial mobility domain association, so the 4-way
+handshake would fail. IEEE Std 802.11-2024, 13.4.2 has the AP
+deauthenticate the STA with reason code 2 (INVALID_AUTHENTICATION) for
+this, and the STA then performs a new FT initial mobility domain
+association.
+
+Do that while the PTK is still in place, so that the frame is protected.
+Remove the PMKSA, PMK-R0, and PMK-R1 of the STA first to have it
+authenticated with EAP and not with cached keys.
+
+A STA that joined with a 4-way handshake is still reauthenticated and
+rekeyed without losing its association.
+
+The hwsim tests use the timer, since the EAPOL_REAUTH command does not
+notify the WPA state machine.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ hostapd/hostapd.conf      |  2 +
+ src/ap/wpa_auth.c         | 20 ++++++++++
+ tests/hwsim/test_ap_ft.py | 82 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 104 insertions(+)
+
+diff --git a/hostapd/hostapd.conf b/hostapd/hostapd.conf
+index c6f825665..47bc5ecd2 100644
+--- a/hostapd/hostapd.conf
++++ b/hostapd/hostapd.conf
+@@ -1291,6 +1291,8 @@ eapol_key_index_workaround=0
+ # reauthentication).
+ # Note: Reauthentications may enforce a disconnection, check the related
+ # parameter wpa_deny_ptk0_rekey for details.
++# A station that joined the BSS with the FT protocol is disconnected with reason
++# code 2 instead, and has to associate anew with full EAP authentication.
+ #eap_reauth_period=3600
+ 
+ # Use PAE group address (01:80:c2:00:00:03) instead of individual target
+diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
+index 3b7f55a26..a3d6ed80c 100644
+--- a/src/ap/wpa_auth.c
++++ b/src/ap/wpa_auth.c
+@@ -2655,6 +2655,26 @@ int wpa_auth_sm_event(struct wpa_state_machine *sm, enum wpa_event event)
+ 			break;
+ 		}
+ 
++#ifdef CONFIG_IEEE80211R_AP
++		if (event == WPA_REAUTH_EAPOL && sm->ft_completed) {
++			/*
++			 * The STA joined with the FT protocol, so its R0KH-ID
++			 * can be that of another AP and a PMK-R0 from a new
++			 * MSK would not match here. Have it perform a new FT
++			 * initial mobility domain association (IEEE Std
++			 * 802.11-2024, 13.4.2), and with EAP.
++			 */
++			wpa_auth_logger(sm->wpa_auth, wpa_auth_get_spa(sm),
++					LOGGER_INFO,
++					"FT: EAP reauthentication needs a new initial mobility domain association");
++			wpa_ft_remove_sta_keys(sm->wpa_auth, sm->addr);
++			sm->Disconnect = true;
++			sm->disconnect_reason =
++				WLAN_REASON_PREV_AUTH_NOT_VALID;
++			break;
++		}
++#endif /* CONFIG_IEEE80211R_AP */
++
+ 		if (!sm->started) {
+ 			/*
+ 			 * When using WPS, we may end up here if the STA
+diff --git a/tests/hwsim/test_ap_ft.py b/tests/hwsim/test_ap_ft.py
+index 299a8ee3b..496e3635b 100644
+--- a/tests/hwsim/test_ap_ft.py
++++ b/tests/hwsim/test_ap_ft.py
+@@ -2062,6 +2062,88 @@ def test_ap_ft_eap_refused(dev, apdev):
+         raise Exception("Refused STA was not authenticated anew: " + str(ev))
+     dev[0].request("DISCONNECT")
+ 
++def roam_ft_eap(dev, hapd):
++    """Roam using the FT protocol and stay with the target AP"""
++    dev.scan_for_bss(hapd.own_addr(), freq="2412")
++    dev.set_network(0, "bssid", "any")
++    dev.roam(hapd.own_addr())
++    if hapd.get_sta(dev.own_addr())["auth_alg"] != "2":
++        raise Exception("Expected FT authentication")
++    dev.set_network(0, "bssid", hapd.own_addr())
++
++def check_reauth_in_place(dev, hapd):
++    """Wait for an EAP reauthentication that keeps the association"""
++    hapd.dump_monitor()
++    timeout = 20
++    for event in ["CTRL-EVENT-EAP-STARTED", "CTRL-EVENT-EAP-SUCCESS",
++                  "WPA: Key negotiation completed"]:
++        ev = dev.wait_event([event, "CTRL-EVENT-DISCONNECTED"],
++                            timeout=timeout)
++        if ev is None or event not in ev:
++            raise Exception("Reauthentication failed, no %s: %s" % (event, ev))
++        # The 4-way handshake has to follow this EAP authentication
++        timeout = 3
++    hapd.wait_4way_hs(addr=dev.own_addr())
++    hwsim_utils.test_connectivity(dev, hapd)
++
++def check_reauth_new_association(dev, hapd):
++    """Wait for an EAP reauthentication that needs a new association"""
++    ev = dev.wait_event(["CTRL-EVENT-EAP-STARTED", "CTRL-EVENT-DISCONNECTED"],
++                        timeout=20)
++    if ev is None:
++        raise Exception("No reauthentication")
++    if "CTRL-EVENT-DISCONNECTED" not in ev or "reason=2" not in ev.split(' '):
++        raise Exception("STA not told to associate anew: " + ev)
++    hapd.dump_monitor()
++    wait_eap_connection(dev, hapd)
++    hapd.wait_sta(addr=dev.own_addr(), wait_4way_hs=True)
++    hwsim_utils.test_connectivity(dev, hapd)
++
++def test_ap_ft_eap_reauth(dev, apdev):
++    """FT-EAP and EAP reauthentication after an initial association"""
++    hapd = start_ft_eap(apdev, reauth=(5, None))[0]
++    connect_ft_eap(dev[0], hapd)
++    check_reauth_in_place(dev[0], hapd)
++
++    # The same after an initial association with PMKSA caching
++    dev[0].request("DISCONNECT")
++    dev[0].wait_disconnected()
++    dev[0].dump_monitor()
++    dev[0].request("RECONNECT")
++    ev = dev[0].wait_event(["CTRL-EVENT-EAP-STARTED", "CTRL-EVENT-CONNECTED"],
++                           timeout=15)
++    if ev is None or "CTRL-EVENT-CONNECTED" not in ev:
++        raise Exception("PMKSA caching not used: " + str(ev))
++    check_reauth_in_place(dev[0], hapd)
++
++def test_ap_ft_eap_reauth_after_ft(dev, apdev):
++    """FT-EAP and EAP reauthentication after FT from the R0KH"""
++    hapd0, hapd1 = start_ft_eap(apdev, reauth=(None, 5))
++    connect_ft_eap(dev[0], hapd0)
++    roam_ft_eap(dev[0], hapd1)
++    check_reauth_new_association(dev[0], hapd1)
++    # That was an initial association, so the next one is in place
++    check_reauth_in_place(dev[0], hapd1)
++
++def test_ap_ft_eap_reauth_after_ft_old_entry(dev, apdev):
++    """FT-EAP and EAP reauthentication after FT to an AP with an old STA entry"""
++    hapd0, hapd1 = start_ft_eap(apdev, reauth=(None, 15))
++    addr = dev[0].own_addr()
++    connect_ft_eap(dev[0], hapd1)
++    roam_ft_eap(dev[0], hapd0)
++    # hapd0 becomes the R0KH while hapd1 has the STA and the old MSK
++    dev[0].request("DISCONNECT")
++    dev[0].wait_disconnected()
++    dev[0].dump_monitor()
++    hapd0.dump_monitor()
++    dev[0].request("RECONNECT")
++    wait_eap_connection(dev[0], hapd0)
++    hapd0.wait_sta(addr=addr, wait_4way_hs=True)
++    if "FAIL" in hapd1.request("STA " + addr):
++        raise Exception("The old STA entry is gone")
++    roam_ft_eap(dev[0], hapd1)
++    check_reauth_new_association(dev[0], hapd1)
++
+ def test_ap_ft_eap_cui(dev, apdev):
+     """WPA2-EAP-FT AP with CUI"""
+     generic_ap_ft_eap(dev, apdev, vlan=False, cui=True)
+-- 
+2.47.3
+

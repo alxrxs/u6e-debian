@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 23 Dec 2026 15:54:34 +0200
+Subject: [PATCH] FT: Do not repeat a failed PTK rekey at each EAP
+ reauthentication
+
+Some STAs that use FT cannot replace their PTK without a new association.
+HomePods answer EAPOL-Key msg 3/4 of such a 4-way handshake with an
+unprotected msg 4/4, which the AP has to discard since a PTK is in use.
+The handshake times out three seconds after EAP has succeeded, at every
+EAP reauthentication. The STA then returns with the PMKSA from that
+authentication and asks for EAP with EAPOL-Start frames, which are
+discarded when FT is used, so it leaves and associates once more.
+
+Remember the last 32 STAs for which this handshake timed out, in all the
+BSSs of the same SSID and mobility domain in the process and beyond the
+association. At the next EAP reauthentication, have them perform a new FT
+initial mobility domain association with EAP right away, like a STA that
+joined with the FT protocol.
+
+Remove the PMKSA of the STA at the timeout, so that it is authenticated
+with EAP when it returns. The PMK-R0 can stay: it is from the EAP
+authentication that has just succeeded.
+
+Other handshakes that time out change nothing: those of a new
+association, those of a PTK rekey without EAP, and those of STAs that do
+not use FT.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ hostapd/hostapd.conf      |  6 ++--
+ src/ap/wpa_auth.c         | 18 +++++-----
+ src/ap/wpa_auth_ft.c      | 74 +++++++++++++++++++++++++++++++++++++++
+ src/ap/wpa_auth_i.h       | 11 ++++++
+ tests/hwsim/test_ap_ft.py | 48 +++++++++++++++++++++++++
+ 5 files changed, 147 insertions(+), 10 deletions(-)
+
+diff --git a/hostapd/hostapd.conf b/hostapd/hostapd.conf
+index 47bc5ecd2..abef4f2f0 100644
+--- a/hostapd/hostapd.conf
++++ b/hostapd/hostapd.conf
+@@ -1291,8 +1291,10 @@ eapol_key_index_workaround=0
+ # reauthentication).
+ # Note: Reauthentications may enforce a disconnection, check the related
+ # parameter wpa_deny_ptk0_rekey for details.
+-# A station that joined the BSS with the FT protocol is disconnected with reason
+-# code 2 instead, and has to associate anew with full EAP authentication.
++# A station that joined the BSS with the FT protocol, or that uses FT and did not
++# complete the 4-way handshake after an earlier reauthentication, is disconnected
++# with reason code 2 instead, and has to associate anew with full EAP
++# authentication.
+ #eap_reauth_period=3600
+ 
+ # Use PAE group address (01:80:c2:00:00:03) instead of individual target
+diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
+index a3d6ed80c..04d59a1e3 100644
+--- a/src/ap/wpa_auth.c
++++ b/src/ap/wpa_auth.c
+@@ -2656,14 +2656,8 @@ int wpa_auth_sm_event(struct wpa_state_machine *sm, enum wpa_event event)
+ 		}
+ 
+ #ifdef CONFIG_IEEE80211R_AP
+-		if (event == WPA_REAUTH_EAPOL && sm->ft_completed) {
+-			/*
+-			 * The STA joined with the FT protocol, so its R0KH-ID
+-			 * can be that of another AP and a PMK-R0 from a new
+-			 * MSK would not match here. Have it perform a new FT
+-			 * initial mobility domain association (IEEE Std
+-			 * 802.11-2024, 13.4.2), and with EAP.
+-			 */
++		if (event == WPA_REAUTH_EAPOL &&
++		    wpa_ft_reauth_needs_assoc(sm)) {
+ 			wpa_auth_logger(sm->wpa_auth, wpa_auth_get_spa(sm),
+ 					LOGGER_INFO,
+ 					"FT: EAP reauthentication needs a new initial mobility domain association");
+@@ -2766,6 +2760,7 @@ int wpa_auth_sm_event(struct wpa_state_machine *sm, enum wpa_event event)
+ 
+ #ifdef CONFIG_IEEE80211R_AP
+ 	sm->ft_completed = 0;
++	sm->eap_rekey = event == WPA_REAUTH_EAPOL && sm->pairwise_set;
+ #endif /* CONFIG_IEEE80211R_AP */
+ 
+ 	if (sm->mgmt_frame_prot && event == WPA_AUTH)
+@@ -5771,6 +5766,7 @@ SM_STATE(WPA_PTK, PTKINITDONE)
+ 		MACSTR, MAC2STR(sm->addr));
+ 
+ #ifdef CONFIG_IEEE80211R_AP
++	sm->eap_rekey = 0;
+ 	wpa_ft_push_pmk_r1(sm->wpa_auth, wpa_auth_get_spa(sm));
+ #endif /* CONFIG_IEEE80211R_AP */
+ 
+@@ -5874,6 +5870,9 @@ SM_STEP(WPA_PTK)
+ 					 LOGGER_DEBUG,
+ 					 "PTKSTART: Retry limit %u reached",
+ 					 conf->wpa_pairwise_update_count);
++#ifdef CONFIG_IEEE80211R_AP
++			wpa_ft_eap_rekey_timeout(sm);
++#endif /* CONFIG_IEEE80211R_AP */
+ 			sm->disconnect_reason =
+ 				WLAN_REASON_4WAY_HANDSHAKE_TIMEOUT;
+ 			SM_ENTER(WPA_PTK, DISCONNECT);
+@@ -5907,6 +5906,9 @@ SM_STEP(WPA_PTK)
+ 					 LOGGER_DEBUG,
+ 					 "PTKINITNEGOTIATING: Retry limit %u reached",
+ 					 conf->wpa_pairwise_update_count);
++#ifdef CONFIG_IEEE80211R_AP
++			wpa_ft_eap_rekey_timeout(sm);
++#endif /* CONFIG_IEEE80211R_AP */
+ 			sm->disconnect_reason =
+ 				WLAN_REASON_4WAY_HANDSHAKE_TIMEOUT;
+ 			SM_ENTER(WPA_PTK, DISCONNECT);
+diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
+index e648a27d3..c6139b6a3 100644
+--- a/src/ap/wpa_auth_ft.c
++++ b/src/ap/wpa_auth_ft.c
+@@ -1612,6 +1612,80 @@ void wpa_ft_remove_sta_keys(struct wpa_authenticator *wpa_auth, const u8 *addr)
+ }
+ 
+ 
++static bool wpa_ft_rekey_has_failed(struct wpa_authenticator *wpa_auth,
++				    const u8 *addr)
++{
++	unsigned int i;
++
++	for (i = 0; i < FT_REKEY_FAILED_MAX; i++) {
++		if (ether_addr_equal(wpa_auth->ft_rekey_failed[i], addr))
++			return true;
++	}
++
++	return false;
++}
++
++
++static int wpa_ft_eap_rekey_timeout_iter(struct wpa_authenticator *a, void *ctx)
++{
++	struct wpa_ft_sta_iter_data *data = ctx;
++
++	if (!wpa_ft_same_ess(a, data->wpa_auth))
++		return 0;
++
++	wpa_auth_pmksa_remove(a, data->addr);
++
++	if (!wpa_ft_rekey_has_failed(a, data->addr)) {
++		/* Replace the oldest entry */
++		os_memcpy(a->ft_rekey_failed[a->ft_rekey_failed_next],
++			  data->addr, ETH_ALEN);
++		a->ft_rekey_failed_next++;
++		a->ft_rekey_failed_next %= FT_REKEY_FAILED_MAX;
++	}
++
++	return 0;
++}
++
++
++/*
++ * A 4-way handshake timed out. If it was to replace the PTK of an FT STA after
++ * an EAP reauthentication, remember the STA so that this is not tried again,
++ * and remove its PMKSA so that it returns with EAP: a STA that associates with
++ * PMKSA caching may ask for EAP with an EAPOL-Start frame, which is discarded
++ * when FT is used.
++ */
++void wpa_ft_eap_rekey_timeout(struct wpa_state_machine *sm)
++{
++	struct wpa_ft_sta_iter_data data;
++
++	if (!sm->eap_rekey || !wpa_key_mgmt_ft(sm->wpa_key_mgmt))
++		return;
++
++	wpa_auth_logger(sm->wpa_auth, sm->addr, LOGGER_INFO,
++			"FT: PTK rekey after EAP reauthentication failed; use a new association from now on");
++	data.wpa_auth = sm->wpa_auth;
++	data.addr = sm->addr;
++	wpa_auth_for_each_auth(sm->wpa_auth, wpa_ft_eap_rekey_timeout_iter,
++			       &data);
++}
++
++
++/*
++ * Whether a STA has to perform a new FT initial mobility domain association
++ * (IEEE Std 802.11-2024, 13.4.2) for an EAP reauthentication
++ */
++bool wpa_ft_reauth_needs_assoc(struct wpa_state_machine *sm)
++{
++	/* After the FT protocol, the R0KH-ID of the STA can be that of another
++	 * AP and a PMK-R0 from a new MSK would not match here. */
++	if (sm->ft_completed)
++		return true;
++
++	return sm->pairwise_set && wpa_key_mgmt_ft(sm->wpa_key_mgmt) &&
++		wpa_ft_rekey_has_failed(sm->wpa_auth, sm->addr);
++}
++
++
+ int wpa_ft_fetch_pmk_r1(struct wpa_authenticator *wpa_auth,
+ 			const u8 *spa, const u8 *pmk_r1_name,
+ 			u8 *pmk_r1, size_t *pmk_r1_len, int *pairwise,
+diff --git a/src/ap/wpa_auth_i.h b/src/ap/wpa_auth_i.h
+index 658e53b77..6d695927a 100644
+--- a/src/ap/wpa_auth_i.h
++++ b/src/ap/wpa_auth_i.h
+@@ -99,6 +99,7 @@ struct wpa_state_machine {
+ #ifdef CONFIG_IEEE80211R_AP
+ 	unsigned int ft_completed:1;
+ 	unsigned int pmk_r1_name_valid:1;
++	unsigned int eap_rekey:1; /* PTK is being replaced after EAP reauth */
+ #endif /* CONFIG_IEEE80211R_AP */
+ 	unsigned int is_wnmsleep:1;
+ 	unsigned int pmkid_set:1;
+@@ -255,6 +256,8 @@ struct wpa_group {
+ 
+ struct wpa_ft_pmk_cache;
+ 
++#define FT_REKEY_FAILED_MAX 32
++
+ /* per authenticator data */
+ struct wpa_authenticator {
+ 	struct wpa_group *group;
+@@ -285,6 +288,12 @@ struct wpa_authenticator {
+ 
+ 	struct rsn_pmksa_cache *pmksa;
+ 	struct wpa_ft_pmk_cache *ft_pmk_cache;
++#ifdef CONFIG_IEEE80211R_AP
++	/* The latest FT STAs that did not complete a PTK rekey after an EAP
++	 * reauthentication */
++	u8 ft_rekey_failed[FT_REKEY_FAILED_MAX][ETH_ALEN];
++	unsigned int ft_rekey_failed_next;
++#endif /* CONFIG_IEEE80211R_AP */
+ 
+ 	bool non_tx_beacon_prot;
+ 
+@@ -386,6 +395,8 @@ void wpa_ft_install_ptk(struct wpa_state_machine *sm, int retry);
+ int wpa_ft_store_pmk_fils(struct wpa_state_machine *sm, const u8 *pmk_r0,
+ 			  const u8 *pmk_r0_name);
+ void wpa_ft_del_superseded_pmk(struct wpa_state_machine *sm);
++void wpa_ft_eap_rekey_timeout(struct wpa_state_machine *sm);
++bool wpa_ft_reauth_needs_assoc(struct wpa_state_machine *sm);
+ #endif /* CONFIG_IEEE80211R_AP */
+ 
+ #endif /* WPA_AUTH_I_H */
+diff --git a/tests/hwsim/test_ap_ft.py b/tests/hwsim/test_ap_ft.py
+index 496e3635b..87d29507c 100644
+--- a/tests/hwsim/test_ap_ft.py
++++ b/tests/hwsim/test_ap_ft.py
+@@ -2144,6 +2144,54 @@ def test_ap_ft_eap_reauth_after_ft_old_entry(dev, apdev):
+     roam_ft_eap(dev[0], hapd1)
+     check_reauth_new_association(dev[0], hapd1)
+ 
++def relay_eapol_without_msg4(dev, hapd):
++    """Deliver the EAPOL frames of a STA up to EAPOL-Key msg 4/4"""
++    for i in range(20):
++        ev = dev.wait_event(["EAPOL-TX", "CTRL-EVENT-DISCONNECTED"],
++                            timeout=20)
++        if ev is None or "EAPOL-TX" not in ev:
++            raise Exception("EAPOL-Key msg 4/4 not seen: " + str(ev))
++        frame = ev.split(' ')[2]
++        raw = binascii.unhexlify(frame)
++        # msg 4/4 is the one with Key Nonce 0
++        if raw[1] == 3 and raw[17:49] == 32 * b'\x00':
++            return
++        hapd.request("EAPOL_RX " + dev.own_addr() + " " + frame)
++    raise Exception("Too many EAPOL frames")
++
++def test_ap_ft_eap_reauth_no_msg4(dev, apdev):
++    """FT-EAP and STA not completing the PTK rekey after EAP reauthentication"""
++    hapd = start_ft_eap(apdev, reauth=(5, None))[0]
++    addr = dev[0].own_addr()
++    connect_ft_eap(dev[0], hapd)
++
++    dev[0].set("ext_eapol_frame_io", "1")
++    try:
++        relay_eapol_without_msg4(dev[0], hapd)
++        ev = hapd.wait_event(["AP-STA-DISCONNECTED"], timeout=10)
++        if ev is None:
++            raise Exception("No timeout of the 4-way handshake")
++    finally:
++        dev[0].set("ext_eapol_frame_io", "0")
++    if hapd.get_pmksa(addr):
++        raise Exception("PMKSA not removed")
++
++    # The STA uses the new PTK already and does not see that it was
++    # deauthenticated. It has the new PMKSA.
++    dev[0].request("DISCONNECT")
++    dev[0].wait_disconnected()
++    if not dev[0].get_pmksa(hapd.own_addr()):
++        raise Exception("No PMKSA in the STA")
++    dev[0].dump_monitor()
++    hapd.dump_monitor()
++    dev[0].request("RECONNECT")
++    wait_eap_connection(dev[0], hapd)
++    hapd.wait_sta(addr=addr, wait_4way_hs=True)
++
++    # From now on, no PTK rekey is tried, although it would work
++    for i in range(2):
++        check_reauth_new_association(dev[0], hapd)
++
+ def test_ap_ft_eap_cui(dev, apdev):
+     """WPA2-EAP-FT AP with CUI"""
+     generic_ap_ft_eap(dev, apdev, vlan=False, cui=True)
+-- 
+2.47.3
+

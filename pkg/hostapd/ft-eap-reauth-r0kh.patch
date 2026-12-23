@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 23 Dec 2026 15:55:09 +0200
+Subject: [PATCH] FT: Reauthenticate in place a STA that returned to its R0KH
+
+The R0KH-ID of a STA stays the same over transitions within the mobility
+domain. If the STA uses the FT protocol to return to the AP with which it
+performed the FT initial mobility domain association, that AP can derive
+matching keys from a new MSK, as for a STA that never left. The STA does
+not have to lose its association at the EAP reauthentication then.
+
+Compare the R0KH-ID from the FT Authentication frame with the own one, and
+require a new association only if they differ. Make the state machines
+ready for the reauthentication after the FT protocol: leave keyRun and
+eapKeyAvailable cleared, since there is no 4-way handshake to clear them,
+and do not initialize the WPA state machine, which would remove the PTK.
+
+If the 4-way handshake does fail, that STA performs a new association at
+the next EAP reauthentication, like any other.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ hostapd/hostapd.conf      |  8 ++++----
+ src/ap/ieee802_1x.c       |  9 ++++++---
+ src/ap/wpa_auth.c         |  6 ++++++
+ src/ap/wpa_auth_ft.c      |  7 ++++++-
+ tests/hwsim/test_ap_ft.py | 30 ++++++++++++++++++++++++++++++
+ 5 files changed, 52 insertions(+), 8 deletions(-)
+
+diff --git a/hostapd/hostapd.conf b/hostapd/hostapd.conf
+index abef4f2f0..31e1806f3 100644
+--- a/hostapd/hostapd.conf
++++ b/hostapd/hostapd.conf
+@@ -1291,10 +1291,10 @@ eapol_key_index_workaround=0
+ # reauthentication).
+ # Note: Reauthentications may enforce a disconnection, check the related
+ # parameter wpa_deny_ptk0_rekey for details.
+-# A station that joined the BSS with the FT protocol, or that uses FT and did not
+-# complete the 4-way handshake after an earlier reauthentication, is disconnected
+-# with reason code 2 instead, and has to associate anew with full EAP
+-# authentication.
++# A station that joined the BSS with the FT protocol and keys from another R0KH,
++# or that uses FT and did not complete the 4-way handshake after an earlier
++# reauthentication, is disconnected with reason code 2 instead, and has to
++# associate anew with full EAP authentication.
+ #eap_reauth_period=3600
+ 
+ # Use PAE group address (01:80:c2:00:00:03) instead of individual target
+diff --git a/src/ap/ieee802_1x.c b/src/ap/ieee802_1x.c
+index d3ef085b6..9fffbd543 100644
+--- a/src/ap/ieee802_1x.c
++++ b/src/ap/ieee802_1x.c
+@@ -1447,9 +1447,12 @@ void ieee802_1x_new_station(struct hostapd_data *hapd, struct sta_info *sta)
+ 			       HOSTAPD_LEVEL_DEBUG,
+ 			       "PMK from FT - skip IEEE 802.1X/EAP");
+ 		/* Setup EAPOL state machines to already authenticated state
+-		 * because of existing FT information from R0KH. */
+-		sta->eapol_sm->keyRun = true;
+-		sta->eapol_sm->eap_if->eapKeyAvailable = true;
++		 * because of existing FT information from R0KH. There is no
++		 * 4-way handshake to clear keyRun and eapKeyAvailable. If they
++		 * were set, the one of a later EAP reauthentication would start
++		 * before EAP. */
++		sta->eapol_sm->keyRun = false;
++		sta->eapol_sm->eap_if->eapKeyAvailable = false;
+ 		sta->eapol_sm->auth_pae_state = AUTH_PAE_AUTHENTICATING;
+ 		sta->eapol_sm->be_auth_state = BE_AUTH_SUCCESS;
+ 		sta->eapol_sm->authSuccess = true;
+diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
+index 04d59a1e3..ae53a56ed 100644
+--- a/src/ap/wpa_auth.c
++++ b/src/ap/wpa_auth.c
+@@ -2667,6 +2667,12 @@ int wpa_auth_sm_event(struct wpa_state_machine *sm, enum wpa_event event)
+ 				WLAN_REASON_PREV_AUTH_NOT_VALID;
+ 			break;
+ 		}
++
++		/* The FT protocol leaves the state machine in PTKINITDONE
++		 * without starting it. The PTK is to be kept until the 4-way
++		 * handshake after EAP replaces it. */
++		if (event == WPA_REAUTH_EAPOL && sm->ft_completed)
++			sm->started = 1;
+ #endif /* CONFIG_IEEE80211R_AP */
+ 
+ 		if (!sm->started) {
+diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
+index c6139b6a3..6d5c8f8b1 100644
+--- a/src/ap/wpa_auth_ft.c
++++ b/src/ap/wpa_auth_ft.c
+@@ -1676,9 +1676,14 @@ void wpa_ft_eap_rekey_timeout(struct wpa_state_machine *sm)
+  */
+ bool wpa_ft_reauth_needs_assoc(struct wpa_state_machine *sm)
+ {
++	const struct wpa_auth_config *conf = &sm->wpa_auth->conf;
++
+ 	/* After the FT protocol, the R0KH-ID of the STA can be that of another
+ 	 * AP and a PMK-R0 from a new MSK would not match here. */
+-	if (sm->ft_completed)
++	if (sm->ft_completed &&
++	    (sm->r0kh_id_len != conf->r0_key_holder_len ||
++	     os_memcmp(sm->r0kh_id, conf->r0_key_holder,
++		       sm->r0kh_id_len) != 0))
+ 		return true;
+ 
+ 	return sm->pairwise_set && wpa_key_mgmt_ft(sm->wpa_key_mgmt) &&
+diff --git a/tests/hwsim/test_ap_ft.py b/tests/hwsim/test_ap_ft.py
+index 87d29507c..2485288fc 100644
+--- a/tests/hwsim/test_ap_ft.py
++++ b/tests/hwsim/test_ap_ft.py
+@@ -2144,6 +2144,36 @@ def test_ap_ft_eap_reauth_after_ft_old_entry(dev, apdev):
+     roam_ft_eap(dev[0], hapd1)
+     check_reauth_new_association(dev[0], hapd1)
+ 
++def run_ap_ft_eap_reauth_after_ft_to_r0kh(dev, apdev, old_entry):
++    hapd0, hapd1 = start_ft_eap(apdev, reauth=(15, None))
++    if not old_entry:
++        hapd0.set("skip_prune_assoc", "0")
++    addr = dev[0].own_addr()
++    connect_ft_eap(dev[0], hapd0)
++    roam_ft_eap(dev[0], hapd1)
++    if old_entry:
++        if "FAIL" in hapd0.request("STA " + addr):
++            raise Exception("The old STA entry is gone")
++    else:
++        hapd0.request("DISASSOCIATE " + addr + " tx=0")
++        if "FAIL" not in hapd0.request("STA " + addr):
++            raise Exception("The old STA entry is still there")
++    roam_ft_eap(dev[0], hapd0)
++    check_reauth_in_place(dev[0], hapd0)
++    check_reauth_in_place(dev[0], hapd0)
++
++    # The other AP can use the keys from the reauthentication
++    roam_ft_eap(dev[0], hapd1)
++    hwsim_utils.test_connectivity(dev[0], hapd1)
++
++def test_ap_ft_eap_reauth_after_ft_to_r0kh(dev, apdev):
++    """FT-EAP and EAP reauthentication after FT back to the R0KH"""
++    run_ap_ft_eap_reauth_after_ft_to_r0kh(dev, apdev, False)
++
++def test_ap_ft_eap_reauth_after_ft_to_r0kh_old_entry(dev, apdev):
++    """FT-EAP and EAP reauthentication after FT back to the R0KH with an old STA entry"""
++    run_ap_ft_eap_reauth_after_ft_to_r0kh(dev, apdev, True)
++
+ def relay_eapol_without_msg4(dev, hapd):
+     """Deliver the EAPOL frames of a STA up to EAPOL-Key msg 4/4"""
+     for i in range(20):
+-- 
+2.47.3
+

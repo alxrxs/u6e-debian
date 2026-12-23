@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 23 Dec 2026 17:19:42 +0200
+Subject: [PATCH] FT: Tell the STA the remaining lifetime of its PMK-R0
+
+TIE[KeyLifetime] in EAPOL-Key msg 3/4 gives the lifetime of the PTK,
+which is that of the PMK-R0 (IEEE Std 802.11-2024, 13.4.2). The STA
+counts it from the 4-way handshake, also after transitions with the FT
+protocol, and has to perform a new FT initial mobility domain
+association when it ends.
+
+hostapd sent the configured r0_key_lifetime even when the session
+timeout of the STA limits the PMK-R0, e.g., when the RADIUS server
+sends Session-Timeout. Send the shorter of the two.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/ap/wpa_auth.c    |  4 ++--
+ src/ap/wpa_auth_ft.c | 18 ++++++++++++++++++
+ src/ap/wpa_auth_i.h  |  1 +
+ 3 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
+index ae53a56ed..80f5a9023 100644
+--- a/src/ap/wpa_auth.c
++++ b/src/ap/wpa_auth.c
+@@ -5534,7 +5534,7 @@ SM_STATE(WPA_PTK, PTKINITNEGOTIATING)
+ 		*pos++ = WLAN_EID_TIMEOUT_INTERVAL;
+ 		*pos++ = 5;
+ 		*pos++ = WLAN_TIMEOUT_KEY_LIFETIME;
+-		WPA_PUT_LE32(pos, conf->r0_key_lifetime);
++		WPA_PUT_LE32(pos, wpa_ft_key_lifetime(sm));
+ 		pos += 4;
+ 	}
+ #endif /* CONFIG_IEEE80211R_AP */
+@@ -8069,7 +8069,7 @@ int wpa_auth_resend_m3(struct wpa_state_machine *sm,
+ 		*pos++ = WLAN_EID_TIMEOUT_INTERVAL;
+ 		*pos++ = 5;
+ 		*pos++ = WLAN_TIMEOUT_KEY_LIFETIME;
+-		WPA_PUT_LE32(pos, conf->r0_key_lifetime);
++		WPA_PUT_LE32(pos, wpa_ft_key_lifetime(sm));
+ 		pos += 4;
+ 	}
+ #endif /* CONFIG_IEEE80211R_AP */
+diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
+index 270275c02..1f2fc5a1f 100644
+--- a/src/ap/wpa_auth_ft.c
++++ b/src/ap/wpa_auth_ft.c
+@@ -2391,6 +2391,24 @@ void wpa_auth_ft_store_keys(struct wpa_state_machine *sm, const u8 *pmk_r0,
+ }
+ 
+ 
++/*
++ * Lifetime of the PMK-R0 from which the PTK is derived, which is also that of
++ * the PTK (IEEE Std 802.11-2024, 13.4.2), for TIE[KeyLifetime]
++ */
++u32 wpa_ft_key_lifetime(struct wpa_state_machine *sm)
++{
++	u32 lifetime = sm->wpa_auth->conf.r0_key_lifetime;
++	int session_timeout;
++
++	session_timeout = wpa_ft_get_session_timeout(sm->wpa_auth, sm->addr);
++	if (session_timeout > 0 &&
++	    (!lifetime || (u32) session_timeout < lifetime))
++		lifetime = session_timeout;
++
++	return lifetime;
++}
++
++
+ static inline int wpa_auth_get_seqnum(struct wpa_authenticator *wpa_auth,
+ 				      const u8 *addr, int idx, u8 *seq)
+ {
+diff --git a/src/ap/wpa_auth_i.h b/src/ap/wpa_auth_i.h
+index 6d695927a..1e2f3d7cd 100644
+--- a/src/ap/wpa_auth_i.h
++++ b/src/ap/wpa_auth_i.h
+@@ -395,6 +395,7 @@ void wpa_ft_install_ptk(struct wpa_state_machine *sm, int retry);
+ int wpa_ft_store_pmk_fils(struct wpa_state_machine *sm, const u8 *pmk_r0,
+ 			  const u8 *pmk_r0_name);
+ void wpa_ft_del_superseded_pmk(struct wpa_state_machine *sm);
++u32 wpa_ft_key_lifetime(struct wpa_state_machine *sm);
+ void wpa_ft_eap_rekey_timeout(struct wpa_state_machine *sm);
+ bool wpa_ft_reauth_needs_assoc(struct wpa_state_machine *sm);
+ #endif /* CONFIG_IEEE80211R_AP */
+-- 
+2.47.3
+
