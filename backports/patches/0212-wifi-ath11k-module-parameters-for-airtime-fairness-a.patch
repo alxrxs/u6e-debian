@@ -10,18 +10,18 @@ wakes, seconds later. The IPQ5018 empties its queue at every DTIM.
 
 Two settings may decide this: the firmware's limit on the queue sent
 after a DTIM beacon, WMI_VDEV_PARAM_CABQ_MAXDUR, which nothing set, and
-its airtime fairness. Make both choosable: cabq_maxdur is read when a BSS
-starts, atf when a radio starts, so one image can compare them. The
-defaults change nothing.
+its airtime fairness. Make both choosable: cabq_maxdur, in percent, is
+sent when a BSS starts, and atf is read when the firmware starts, which has
+to be told then. The defaults change nothing.
 ---
  drivers/net/wireless/ath/ath11k/core.c |  9 +++++++++
- drivers/net/wireless/ath/ath11k/core.h |  2 ++
- drivers/net/wireless/ath/ath11k/mac.c  | 14 ++++++++++++--
- drivers/net/wireless/ath/ath11k/wmi.c  |  2 +-
- 4 files changed, 24 insertions(+), 3 deletions(-)
+ drivers/net/wireless/ath/ath11k/core.h |  4 ++++
+ drivers/net/wireless/ath/ath11k/mac.c  | 16 +++++++++++++---
+ drivers/net/wireless/ath/ath11k/wmi.c  |  3 ++-
+ 4 files changed, 28 insertions(+), 4 deletions(-)
 
 diff --git a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/wireless/ath/ath11k/core.c
-index 7057e02..8318705 100644
+index 7057e02..ce2022c 100644
 --- a/drivers/net/wireless/ath/ath11k/core.c
 +++ b/drivers/net/wireless/ath/ath11k/core.c
 @@ -44,6 +44,15 @@ bool ath11k_ftm_mode;
@@ -30,18 +30,18 @@ index 7057e02..8318705 100644
  
 +bool ath11k_atf = true;
 +module_param_named(atf, ath11k_atf, bool, 0644);
-+MODULE_PARM_DESC(atf, "Firmware airtime fairness, read when a radio starts (default: on)");
++MODULE_PARM_DESC(atf, "Firmware airtime fairness, read when the firmware starts (default: on)");
 +
 +unsigned int ath11k_cabq_maxdur;
 +module_param_named(cabq_maxdur, ath11k_cabq_maxdur, uint, 0644);
 +MODULE_PARM_DESC(cabq_maxdur,
-+		 "Limit of the group frames after a DTIM beacon, read when a BSS starts (0: the firmware's default)");
++		 "Most airtime of the group frames after a DTIM beacon in percent, sent when a BSS starts (0: not sent)");
 +
  static const struct ath11k_num_vdevs_peers ath11k_vdevs_peers[];
  static const struct ath11k_num_vdevs_peers ath11k_vdevs_peers_ipq5018[];
  
 diff --git a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/ath11k/core.h
-index aca8b14..dae2921 100644
+index aca8b14..21128ac 100644
 --- a/drivers/net/wireless/ath/ath11k/core.h
 +++ b/drivers/net/wireless/ath/ath11k/core.h
 @@ -67,6 +67,8 @@
@@ -53,8 +53,17 @@ index aca8b14..dae2921 100644
  extern bool ath11k_ftm_mode;
  
  #define ATH11K_SCAN_TIMEOUT_HZ (20 * HZ)
+@@ -1142,6 +1144,8 @@ struct ath11k_base {
+ 	struct dentry *debugfs_soc;
+ #endif
+ 	struct ath11k_soc_dp_stats soc_stats;
++	/* The running firmware was started with airtime fairness */
++	bool atf;
+ 
+ 	unsigned long dev_flags;
+ 	struct completion driver_recovery;
 diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
-index 9a3cd92..9872968 100644
+index 9a3cd92..0405531 100644
 --- a/drivers/net/wireless/ath/ath11k/mac.c
 +++ b/drivers/net/wireless/ath/ath11k/mac.c
 @@ -1795,6 +1795,16 @@ static void ath11k_control_beaconing(struct ath11k_vif *arvif,
@@ -74,34 +83,44 @@ index 9a3cd92..9872968 100644
  	arvif->aid = 0;
  
  	ether_addr_copy(arvif->bssid, info->bssid);
-@@ -7400,7 +7410,7 @@ static int ath11k_mac_op_start(struct ieee80211_hw *hw)
+@@ -7398,7 +7408,7 @@ static int ath11k_mac_op_start(struct ieee80211_hw *hw)
+ 		goto err;
+ 	}
  
- 	if (test_bit(WMI_TLV_SERVICE_ATF, ab->wmi_ab.svc_map)) {
+-	if (test_bit(WMI_TLV_SERVICE_ATF, ab->wmi_ab.svc_map)) {
++	if (ab->atf) {
  		ret = ath11k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_ATF_DYNAMIC_ENABLE,
--						1, pdev->pdev_id);
-+						ath11k_atf, pdev->pdev_id);
+ 						1, pdev->pdev_id);
  		/* Without it the radio still works, just without ATF */
- 		if (ret)
- 			ath11k_warn(ab, "failed to enable airtime fairness: %d\n",
 @@ -10877,7 +10887,7 @@ static int ath11k_mac_atf_update(struct ath11k *ar)
  
  	lockdep_assert_held(&ar->conf_mutex);
  
 -	if (!test_bit(WMI_TLV_SERVICE_ATF, ar->ab->wmi_ab.svc_map))
-+	if (!ath11k_atf || !test_bit(WMI_TLV_SERVICE_ATF, ar->ab->wmi_ab.svc_map))
++	if (!ar->ab->atf)
  		return 0;
  
  	it.peers = kcalloc(it.max, sizeof(*it.peers), GFP_KERNEL);
+@@ -11746,7 +11756,7 @@ static int __ath11k_mac_register(struct ath11k *ar)
+ 		wiphy_ext_feature_set(ar->hw->wiphy,
+ 				      NL80211_EXT_FEATURE_BEACON_PROTECTION);
+ 
+-	if (test_bit(WMI_TLV_SERVICE_ATF, ar->ab->wmi_ab.svc_map))
++	if (ar->ab->atf)
+ 		wiphy_ext_feature_set(ar->hw->wiphy,
+ 				      NL80211_EXT_FEATURE_AIRTIME_FAIRNESS);
+ 
 diff --git a/drivers/net/wireless/ath/ath11k/wmi.c b/drivers/net/wireless/ath/ath11k/wmi.c
-index 8bb500d..3b48ef4 100644
+index 0b63e51..e63eaee 100644
 --- a/drivers/net/wireless/ath/ath11k/wmi.c
 +++ b/drivers/net/wireless/ath/ath11k/wmi.c
-@@ -4775,7 +4775,7 @@ int ath11k_wmi_cmd_init(struct ath11k_base *ab)
+@@ -4777,7 +4777,8 @@ int ath11k_wmi_cmd_init(struct ath11k_base *ab)
  		     ab->wmi_ab.svc_map))
  		config.is_reg_cc_ext_event_supported = 1;
  
 -	if (test_bit(WMI_TLV_SERVICE_ATF, ab->wmi_ab.svc_map))
-+	if (ath11k_atf && test_bit(WMI_TLV_SERVICE_ATF, ab->wmi_ab.svc_map))
++	ab->atf = ath11k_atf && test_bit(WMI_TLV_SERVICE_ATF, ab->wmi_ab.svc_map);
++	if (ab->atf)
  		config.flag1 |= WMI_RSRC_CFG_FLAG1_ATF_CONFIG_ENABLE;
  
  	memcpy(&wmi_ab->wlan_resource_config, &config, sizeof(config));

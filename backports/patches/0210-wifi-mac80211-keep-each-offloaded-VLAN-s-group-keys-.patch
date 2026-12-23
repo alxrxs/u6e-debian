@@ -13,6 +13,7 @@ installed again.
 A VLAN's new group key now replaces that VLAN's own key only. VLANs' keys
 are found on the interface's key list, by which keys are also freed and
 installed again after a recovery; link->gtk[] has the BSS's own keys. A
+key after a failed installation goes to the driver like a first one. A
 driver without VLAN offload sees no change.
 
 nl80211 ignored the VLAN ID when user space made a VLAN's key the default
@@ -25,12 +26,12 @@ encrypts a BSS's group addressed management frames once, with one key.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- net/mac80211/key.c     | 33 ++++++++++++++++++++++++++++++++-
+ net/mac80211/key.c     | 36 +++++++++++++++++++++++++++++++++++-
  net/wireless/nl80211.c |  9 +++++++++
- 2 files changed, 41 insertions(+), 1 deletion(-)
+ 2 files changed, 44 insertions(+), 1 deletion(-)
 
 diff --git a/net/mac80211/key.c b/net/mac80211/key.c
-index 5df8f0e..1499c99 100644
+index 5df8f0e..264b3f7 100644
 --- a/net/mac80211/key.c
 +++ b/net/mac80211/key.c
 @@ -438,6 +438,35 @@ void ieee80211_set_default_beacon_key(struct ieee80211_link_data *link,
@@ -69,7 +70,17 @@ index 5df8f0e..1499c99 100644
  static int ieee80211_key_replace(struct ieee80211_sub_if_data *sdata,
  				 struct ieee80211_link_data *link,
  				 struct sta_info *sta,
-@@ -570,7 +599,7 @@ static int ieee80211_key_replace(struct ieee80211_sub_if_data *sdata,
+@@ -510,6 +539,9 @@ static int ieee80211_key_replace(struct ieee80211_sub_if_data *sdata,
+ 
+ 			if (new)
+ 				ret = ieee80211_key_enable_hw_accel(new);
++		} else if (new && ieee80211_key_is_vlan_gtk(sdata, new)) {
++			/* A failed install left old on the list only */
++			ret = ieee80211_key_enable_hw_accel(new);
+ 		}
+ 	} else {
+ 		if (!new->local->wowlan) {
+@@ -570,7 +602,7 @@ static int ieee80211_key_replace(struct ieee80211_sub_if_data *sdata,
  
  		if (is_wep || pairwise)
  			rcu_assign_pointer(sdata->keys[idx], new);
@@ -78,7 +89,7 @@ index 5df8f0e..1499c99 100644
  			rcu_assign_pointer(link->gtk[idx], new);
  
  		if (defunikey && new)
-@@ -901,6 +930,8 @@ int ieee80211_key_link(struct ieee80211_key *key,
+@@ -901,6 +933,8 @@ int ieee80211_key_link(struct ieee80211_key *key,
  
  		old_key = wiphy_dereference(sdata->local->hw.wiphy,
  					    link_sta->gtk[idx]);

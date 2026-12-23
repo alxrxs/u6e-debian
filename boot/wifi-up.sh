@@ -74,11 +74,10 @@ qos_map_set=8,1,18,3,20,3,22,3,24,4,26,4,28,4,30,4,32,4,34,4,36,4,38,4,40,5,44,6
 # qos_map_set: RFC 8325's DSCP to user priority mapping (CS6/CS7 stay best
 # effort), so clients mark their uplink the way the network does.
 # Each VLAN's group frames reach its clients under that VLAN's group key; no
-# multicast_to_unicast, which converts only untagged frames, and every
-# client's frames are tagged on its BSS. bridge_hairpin: the bridge sends a
-# client's group frames back out its own interface to the other clients
-# there, so clients on one BSS find each other (no ap_isolate). No
-# proxy_arp: it needs ap_isolate. No wpa_strict_rekey: a group rekey on every
+# multicast_to_unicast, which copies a frame to every client of the BSS,
+# whatever its VLAN. bridge_hairpin: the bridge sends a client's group frames
+# back out its own interface to the other clients there, so clients on one BSS
+# find each other (no ap_isolate). No proxy_arp: it needs ap_isolate. No wpa_strict_rekey: a group rekey on every
 # departure (dozens an hour) has to wake every client, and sleeping phones
 # that miss hostapd's ~3.5 s of retries are disconnected.
 # prune_roamed_sta (pkg/hostapd/roam-prune.patch): a client that roamed to

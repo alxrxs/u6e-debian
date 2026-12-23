@@ -13,7 +13,8 @@ Note for each slot which VLAN it is for and which Key IDs that VLAN has
 installed. A VLAN keeps its slot until its last key is gone. This replaces
 the bitmap of free slots and the 8 KB map from VLAN ID to slot, which
 firmware recovery allocated again without freeing the old one. A key that
-could not be installed no longer costs a slot.
+could not be installed no longer costs a slot. Tell the firmware that the
+slot number of a VLAN's key is valid, for which the command has a field.
 
 When the first station joins a BSS whose group keys changed while it was
 empty, all of its group keys are installed again. That took them from the
@@ -26,7 +27,8 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
  drivers/net/wireless/ath/ath11k/core.h |  15 ++-
  drivers/net/wireless/ath/ath11k/mac.c  | 144 ++++++++-----------------
- 2 files changed, 51 insertions(+), 108 deletions(-)
+ drivers/net/wireless/ath/ath11k/wmi.c  |   2 +
+ 3 files changed, 53 insertions(+), 108 deletions(-)
 
 diff --git a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/ath11k/core.h
 index 856c25d..aca8b14 100644
@@ -309,3 +311,16 @@ index 7478c9a..9a3cd92 100644
  	ath11k_peer_cleanup(ar, arvif->vdev_id);
  
  	spin_lock_bh(&ar->data_lock);
+diff --git a/drivers/net/wireless/ath/ath11k/wmi.c b/drivers/net/wireless/ath/ath11k/wmi.c
+index 8bb500d..0b63e51 100644
+--- a/drivers/net/wireless/ath/ath11k/wmi.c
++++ b/drivers/net/wireless/ath/ath11k/wmi.c
+@@ -2060,6 +2060,8 @@ int ath11k_wmi_vdev_install_key(struct ath11k *ar,
+ 	cmd->key_len = arg->key_len;
+ 	cmd->key_txmic_len = arg->key_txmic_len;
+ 	cmd->key_rxmic_len = arg->key_rxmic_len;
++	/* Slot 0 is the BSS's own group, which needs none */
++	cmd->is_group_key_id_valid = !!arg->group_key_idx;
+ 	cmd->group_key_id = arg->group_key_idx;
+ 
+ 	if (arg->key_rsc_counter)

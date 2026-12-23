@@ -122,7 +122,7 @@ Further BSSs get locally administered BSSIDs derived from the radio's address. A
 
 Multicast and broadcast (mDNS, SSDP, ARP, IPv6 neighbor discovery) reach every client of a VLAN, and a client's broadcasts reach the other clients on its network. Nothing is isolated, proxied or snooped, so AirPlay and HomeKit devices find each other.
 
-- **Group frames go per VLAN.** Each VLAN's group frames reach its clients under that VLAN's own group key. Multicast-to-unicast conversion is off: it converts only untagged frames, and every client's frames are tagged on its BSS.
+- **Group frames go per VLAN.** Each VLAN's group frames reach its clients under that VLAN's own group key. Multicast-to-unicast conversion is off: it copies a frame to every client of the BSS, whatever its VLAN.
 - **Clients on one BSS hear each other.** `bridge_hairpin` has the bridge send a client's group frames back out of its own interface to the other clients there. There is no `ap_isolate` and no proxy ARP.
 - **The bridges do not snoop.** See [Configuration](configuration.md#client-vlans).
 

@@ -99,7 +99,7 @@ Since no BSS interface is in a bridge, fast roaming needs one more setting: host
 - A `sae` client's password carries its SSID's VLAN (`sae_password=…|vlanid=<id>`), so it is tagged like a RADIUS-assigned one.
 - An `owe` client, which has no password, gets its SSID's VLAN from `default_vlanid=<id>` (our `pkg/hostapd/default-vlanid.patch`): the VLAN of every station that gets none from RADIUS or a password. It is tagged the same way.
 - `ent` and `psk-mab` SSIDs require a VLAN from RADIUS (`dynamic_vlan=2`); a client without one is refused.
-- Group frames go out per VLAN under the VLAN's group key; multicast-to-unicast conversion stays off, because it converts only untagged frames and every client's frames are tagged on its BSS.
+- Group frames go out per VLAN under the VLAN's group key; multicast-to-unicast conversion stays off, because it copies a frame to every client of the BSS, whatever its VLAN.
 - `bridge_hairpin` lets a client's group frames reach the other clients of its own BSS and VLAN.
 
 ## What it means for the rest of the system

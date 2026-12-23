@@ -61,7 +61,7 @@ Nothing NSS loads on its own. `u6e-nss.service` brings the data plane up in orde
 
 Each step reports its own failure in the journal. The module options live in `/etc/modprobe.d/u6e-nss.conf`: `ath11k nss_offload=1 frame_mode=2`, `qca-dwmac-nss ifname=lan fw_if=1 fw_csum=1` (the firmware computes transmit checksums, so checksum offload and TSO stay on `lan`), and `qca-nss-drv qos_mem_size=<MB>` with `NSS_SHAPERS`. The plain `ath11k_ahb` and `ath11k_pci` are blacklisted so they load only at step 5.
 
-Two more ath11k options can be changed at run time in `/sys/module/ath11k/parameters/`: `atf` turns the firmware's airtime fairness off (read when a radio starts), and `cabq_maxdur` sets the firmware's limit on the group frames sent after a DTIM beacon (read when a BSS starts; 0 leaves the firmware's default). They exist because a BSS on the QCN9074 with a sleeping client sends only one group frame per DTIM beacon, so broadcasts arrive seconds late. (`backports/patches/0212`)
+Two more ath11k options: `atf=0` turns the firmware's airtime fairness off and is read when the firmware starts, so set it in that file and reboot; `cabq_maxdur` is the most airtime, in percent, of the group frames sent after a DTIM beacon. It can be changed in `/sys/module/ath11k/parameters/` and is sent when a BSS starts; 0 sends nothing, so a BSS goes back to the firmware's default only once its interface has been down. They exist because a BSS on the QCN9074 with a sleeping client sends only one group frame per DTIM beacon, so broadcasts arrive seconds late. (`backports/patches/0212`)
 
 ## Our ECM patches
 
