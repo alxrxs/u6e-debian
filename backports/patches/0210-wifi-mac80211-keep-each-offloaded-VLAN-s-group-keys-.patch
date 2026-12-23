@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 23 Dec 2026 13:48:57 +0200
+Subject: [PATCH] wifi: mac80211: keep each offloaded VLAN's group keys apart
+
+With NL80211_EXT_FEATURE_VLAN_OFFLOAD the group keys of a BSS and of all
+its VLANs are installed on the BSS interface, and all use Key IDs 1 and 2.
+mac80211 kept them by Key ID alone, so a VLAN's key replaced whichever
+group's key had the same Key ID: the driver was told to remove a key that
+was in use, and after a firmware recovery the replaced keys were not
+installed again.
+
+A VLAN's new group key now replaces that VLAN's own key only. VLANs' keys
+are found on the interface's key list, by which keys are also freed and
+installed again after a recovery; link->gtk[] has the BSS's own keys. A
+driver without VLAN offload sees no change.
+
+nl80211 ignored the VLAN ID when user space made a VLAN's key the default
+one. That would now make the BSS's own key with that Key ID the default,
+which can be its previous one or none, so it is accepted without effect:
+the driver uses a VLAN's key for that VLAN once it is installed.
+
+The IGTK stays as it was. User space gives each VLAN its own, but mac80211
+encrypts a BSS's group addressed management frames once, with one key.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ net/mac80211/key.c     | 33 ++++++++++++++++++++++++++++++++-
+ net/wireless/nl80211.c |  9 +++++++++
+ 2 files changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/net/mac80211/key.c b/net/mac80211/key.c
+index 5df8f0e..1499c99 100644
+--- a/net/mac80211/key.c
++++ b/net/mac80211/key.c
+@@ -438,6 +438,35 @@ void ieee80211_set_default_beacon_key(struct ieee80211_link_data *link,
+ 	__ieee80211_set_default_beacon_key(link, idx);
+ }
+ 
++/* With VLAN offload an AP interface has group keys of its own and of each
++ * VLAN, which use the same key indexes. Only its own are in link->gtk[]; a
++ * VLAN's are for the driver alone, and only on the interface's key list.
++ */
++static bool ieee80211_key_is_vlan_gtk(struct ieee80211_sub_if_data *sdata,
++				      struct ieee80211_key *key)
++{
++	return key->conf.vlan_id && key->conf.keyidx < NUM_DEFAULT_KEYS &&
++	       sdata->vif.type == NL80211_IFTYPE_AP &&
++	       wiphy_ext_feature_isset(sdata->local->hw.wiphy,
++				       NL80211_EXT_FEATURE_VLAN_OFFLOAD);
++}
++
++/* The key that @new, a VLAN's group key, replaces */
++static struct ieee80211_key *
++ieee80211_find_vlan_gtk(struct ieee80211_sub_if_data *sdata,
++			struct ieee80211_key *new)
++{
++	struct ieee80211_key *key;
++
++	list_for_each_entry(key, &sdata->key_list, list)
++		if (!key->sta && key->conf.vlan_id == new->conf.vlan_id &&
++		    key->conf.keyidx == new->conf.keyidx &&
++		    key->conf.link_id == new->conf.link_id)
++			return key;
++
++	return NULL;
++}
++
+ static int ieee80211_key_replace(struct ieee80211_sub_if_data *sdata,
+ 				 struct ieee80211_link_data *link,
+ 				 struct sta_info *sta,
+@@ -570,7 +599,7 @@ static int ieee80211_key_replace(struct ieee80211_sub_if_data *sdata,
+ 
+ 		if (is_wep || pairwise)
+ 			rcu_assign_pointer(sdata->keys[idx], new);
+-		else
++		else if (!ieee80211_key_is_vlan_gtk(sdata, new ?: old))
+ 			rcu_assign_pointer(link->gtk[idx], new);
+ 
+ 		if (defunikey && new)
+@@ -901,6 +930,8 @@ int ieee80211_key_link(struct ieee80211_key *key,
+ 
+ 		old_key = wiphy_dereference(sdata->local->hw.wiphy,
+ 					    link_sta->gtk[idx]);
++	} else if (ieee80211_key_is_vlan_gtk(sdata, key)) {
++		old_key = ieee80211_find_vlan_gtk(sdata, key);
+ 	} else {
+ 		if (idx < NUM_DEFAULT_KEYS)
+ 			old_key = wiphy_dereference(sdata->local->hw.wiphy,
+diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
+index 4d601b1..0be3d30 100644
+--- a/net/wireless/nl80211.c
++++ b/net/wireless/nl80211.c
+@@ -5530,6 +5530,15 @@ static int nl80211_set_key(struct sk_buff *skb, struct genl_info *info)
+ 		if (err)
+ 			return err;
+ 
++		/* A VLAN's group key on the BSS netdev is used for that VLAN
++		 * once it is installed; the netdev's own default key stays.
++		 */
++		if (info->attrs[NL80211_ATTR_VLAN_ID] &&
++		    wdev->iftype == NL80211_IFTYPE_AP &&
++		    wiphy_ext_feature_isset(&rdev->wiphy,
++					    NL80211_EXT_FEATURE_VLAN_OFFLOAD))
++			return 0;
++
+ 		err = rdev_set_default_key(rdev, wdev->netdev, link_id, key.idx,
+ 					   key.def_uni, key.def_multi);
+ 

@@ -1,0 +1,311 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 23 Dec 2026 13:48:57 +0200
+Subject: [PATCH] wifi: ath11k: keep a VLAN's group key slot while it has a key
+
+mac80211 removes a VLAN's old group key and then installs the new one. The
+removal freed the VLAN's firmware slot, whatever other key of the VLAN was
+still installed, while NSS went on sending the VLAN's group frames with
+that slot. The next VLAN to install a key took it, and the first one's
+frames went out under the other's key.
+
+Note for each slot which VLAN it is for and which Key IDs that VLAN has
+installed. A VLAN keeps its slot until its last key is gone. This replaces
+the bitmap of free slots and the 8 KB map from VLAN ID to slot, which
+firmware recovery allocated again without freeing the old one. A key that
+could not be installed no longer costs a slot.
+
+When the first station joins a BSS whose group keys changed while it was
+empty, all of its group keys are installed again. That took them from the
+self peer, which has one key per Key ID, so only one VLAN's, and in the
+order of the Key IDs, so with the previous key last after every other
+rekey. Take them from mac80211, which has every key, in the order of
+installation. That also has the BIGTK in use last, as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/net/wireless/ath/ath11k/core.h |  15 ++-
+ drivers/net/wireless/ath/ath11k/mac.c  | 144 ++++++++-----------------
+ 2 files changed, 51 insertions(+), 108 deletions(-)
+
+diff --git a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/ath11k/core.h
+index 856c25d..aca8b14 100644
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -113,9 +113,6 @@ enum ath11k_crypt_mode {
+ };
+ 
+ #define ATH11K_GROUP_KEYS_NUM_MAX	128
+-#define ATH11K_FREE_GROUP_IDX_MAP_BITS	(BITS_PER_BYTE * (sizeof(long)))
+-#define ATH11K_FREE_GROUP_IDX_MAP_MAX	(ATH11K_GROUP_KEYS_NUM_MAX /	\
+-					 ATH11K_FREE_GROUP_IDX_MAP_BITS)
+ 
+ static inline enum wme_ac ath11k_tid_to_ac(u32 tid)
+ {
+@@ -462,8 +459,6 @@ struct ath11k_vif {
+ 	struct ath11k_rekey_data rekey_data;
+ 	u32 num_stations;
+ 	bool reinstall_group_keys;
+-	/* BIGTK index the firmware signs beacons with (the last installed) */
+-	u8 bigtk_keyidx;
+ 
+ 	struct ath11k_reg_tpc_power_info reg_tpc_info;
+ 	struct ath11k_mgmt_frame_stats mgmt_stats;
+@@ -473,9 +468,13 @@ struct ath11k_vif {
+ 	struct list_head ap_vlan_arvifs;
+ 	/* list required by Dynamic VLAN during fw_recovery */
+ 	struct list_head dyn_vlan_cfg;
+-	/* VLAN keyidx map required for Dynamic VLAN */
+-	u16 *vlan_keyid_map;
+-	DECLARE_BITMAP(free_groupidx_map, ATH11K_GROUP_KEYS_NUM_MAX);
++	/* The VLAN whose group keys each firmware slot is for, and the Key IDs
++	 * it has installed; a slot with none is free. Slot 0 is the BSS's own.
++	 */
++	struct {
++		u16 vlan_id;
++		u8 key_ids;
++	} vlan_gtk_slots[ATH11K_GROUP_KEYS_NUM_MAX];
+ 	/* Must be last - ends in a flexible-array member.
+ 	 *
+ 	 * FIXME: Driver should not copy struct ieee80211_chanctx_conf,
+diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
+index 7478c9a..9a3cd92 100644
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -4740,78 +4740,57 @@ static void ath11k_mac_restart_tx_ba(struct ath11k_vif *arvif,
+ 			    sta->addr, tid - 1, ret);
+ }
+ 
+-static int ath11k_set_group_key(struct ath11k_vif *arvif,
+-				struct ieee80211_key_conf *key)
++static void ath11k_set_group_key(struct ieee80211_hw *hw,
++				 struct ieee80211_vif *vif,
++				 struct ieee80211_sta *sta,
++				 struct ieee80211_key_conf *key, void *data)
+ {
++	struct ath11k_vif *arvif = ath11k_vif_to_arvif(vif);
++	int *first_errno = data;
+ 	int ret;
+ 
+-	if (!key || (key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
+-		return 0;
++	if (sta || (key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
++		return;
+ 
+ 	ret = ath11k_install_key(arvif, key, SET_KEY, arvif->bssid,
+ 				 WMI_KEY_GROUP);
+-	if (ret < 0)
++	if (ret < 0) {
+ 		ath11k_warn(arvif->ar->ab, "failed to set group key of idx %d for vdev %d: %d\n",
+ 			    key->keyidx, arvif->vdev_id, ret);
+-	return ret;
++		if (!*first_errno)
++			*first_errno = ret;
++	}
+ }
+ 
++/* The firmware signs beacons with the BIGTK installed last, and a VLAN's keys
++ * share a slot, so a key in use has to go after the one it followed: mac80211
++ * lists the keys in the order of their installation.
++ */
+ static int ath11k_set_group_keys(struct ath11k_vif *arvif)
+ {
+-	struct ath11k *ar = arvif->ar;
+-	struct ath11k_base *ab = ar->ab;
+-	int i, ret, first_errno = 0;
+-	struct ath11k_peer *peer;
+-
+-	spin_lock_bh(&ab->base_lock);
+-	peer = ath11k_peer_find(ar, arvif->vdev_id, arvif->bssid);
+-	spin_unlock_bh(&ab->base_lock);
+-
+-	if (!peer)
+-		return -ENOENT;
++	int first_errno = 0;
+ 
+-	/* The firmware signs beacons with the BIGTK installed last, so the
+-	 * one in use goes after the other, whatever their indexes.
+-	 */
+-	for (i = 0; i < ARRAY_SIZE(peer->keys); i++) {
+-		if (arvif->bigtk_keyidx && i == arvif->bigtk_keyidx)
+-			continue;
+-		ret = ath11k_set_group_key(arvif, peer->keys[i]);
+-		if (ret < 0 && first_errno == 0)
+-			first_errno = ret;
+-	}
+-	if (arvif->bigtk_keyidx) {
+-		ret = ath11k_set_group_key(arvif, peer->keys[arvif->bigtk_keyidx]);
+-		if (ret < 0 && first_errno == 0)
+-			first_errno = ret;
+-	}
++	ieee80211_iter_keys(arvif->ar->hw, arvif->vif, ath11k_set_group_key,
++			    &first_errno);
+ 
+ 	return first_errno;
+ }
+ 
+-static int ath11k_get_vlan_groupkey_index(struct ath11k_vif *arvif,
+-					  struct ieee80211_key_conf *key)
++/* The firmware slot of a VLAN's group keys, or a free one if it has none */
++static int ath11k_vlan_gtk_slot(struct ath11k_vif *arvif, u16 vlan_id)
+ {
+-	struct ath11k *ar = arvif->ar;
+-	int map_idx = 0;
+-	int free_bit;
+-
+-	for (map_idx = 0; map_idx < ATH11K_FREE_GROUP_IDX_MAP_MAX; map_idx++)
+-		if (arvif->free_groupidx_map[map_idx] != 0)
+-			break;
++	int i, slot = -ENOSPC;
+ 
+-	if (map_idx == ATH11K_FREE_GROUP_IDX_MAP_MAX)
+-		return -ENOSPC;
++	lockdep_assert_held(&arvif->ar->conf_mutex);
+ 
+-	spin_lock_bh(&ar->data_lock);
+-	/* select the first free key index */
+-	free_bit = __ffs64(arvif->free_groupidx_map[map_idx]);
+-	key->hw_key_idx = (map_idx * ATH11K_FREE_GROUP_IDX_MAP_BITS) + free_bit;
+-	/* clear the selected bit from free index map */
+-	clear_bit(key->hw_key_idx, arvif->free_groupidx_map);
+-	spin_unlock_bh(&ar->data_lock);
++	for (i = ATH11K_GROUP_KEYS_NUM_MAX - 1; i > 0; i--) {
++		if (!arvif->vlan_gtk_slots[i].key_ids)
++			slot = i;
++		else if (arvif->vlan_gtk_slots[i].vlan_id == vlan_id)
++			return i;
++	}
+ 
+-	return 0;
++	return slot;
+ }
+ 
+ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+@@ -4966,30 +4945,14 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	vlan_gtk = key->vlan_id && !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
+ 		   (ap_vlan_arvif || ath11k_nss_multipass(arvif));
+ 	if (vlan_gtk) {
+-		key->hw_key_idx = arvif->vlan_keyid_map ?
+-				  arvif->vlan_keyid_map[key->vlan_id] : 0;
+-		switch (cmd) {
+-		case SET_KEY:
+-			/* A GTK rekey keeps the VLAN's slot */
+-			if (!key->hw_key_idx)
+-				ret = ath11k_get_vlan_groupkey_index(arvif, key);
+-			break;
+-		case DISABLE_KEY:
+-			if (key->hw_key_idx) {
+-				spin_lock_bh(&ar->data_lock);
+-				set_bit(key->hw_key_idx, arvif->free_groupidx_map);
+-				spin_unlock_bh(&ar->data_lock);
+-			}
+-			break;
+-		default:
+-			ret = -EINVAL;
+-		}
+-
+-		if (ret) {
+-			ath11k_warn(ab, "failed to set group key index for vlan %u : %d\n",
++		ret = ath11k_vlan_gtk_slot(arvif, key->vlan_id);
++		if (ret < 0) {
++			ath11k_warn(ab, "no group key slot for vlan %u: %d\n",
+ 				    key->vlan_id, ret);
+ 			goto exit;
+ 		}
++		key->hw_key_idx = ret;
++		ret = 0;
+ 	}
+ 
+ 	is_ap_with_no_sta = (vif->type == NL80211_IFTYPE_AP &&
+@@ -5015,8 +4978,6 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 
+ 		if (flags == WMI_KEY_GROUP && cmd == SET_KEY && is_ap_with_no_sta)
+ 			arvif->reinstall_group_keys = true;
+-		if (flags == WMI_KEY_GROUP && cmd == SET_KEY && key->keyidx >= 6)
+-			arvif->bigtk_keyidx = key->keyidx;
+ 	}
+ 
+ 	if (vlan_gtk && ap_vlan_arvif) {
+@@ -5117,17 +5078,19 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 			peer->mcast_keyidx = key->keyidx;
+ 			peer->sec_type_grp = ath11k_dp_tx_get_encrypt_type(key->cipher);
+ 		}
+-		/* storing group key idx which will be used during rekey */
+-		if (key->vlan_id)
+-			arvif->vlan_keyid_map[key->vlan_id] = key->hw_key_idx;
++		if (vlan_gtk) {
++			arvif->vlan_gtk_slots[key->hw_key_idx].vlan_id = key->vlan_id;
++			arvif->vlan_gtk_slots[key->hw_key_idx].key_ids |= BIT(key->keyidx);
++		}
+ 	} else if (peer && cmd == DISABLE_KEY) {
+ 		peer->keys[key->keyidx] = NULL;
+ 		if (key->flags & IEEE80211_KEY_FLAG_PAIRWISE)
+ 			peer->ucast_keyidx = 0;
+ 		else if (key->keyidx < 4)
+ 			peer->mcast_keyidx = 0;
+-		if (key->vlan_id)
+-			arvif->vlan_keyid_map[key->vlan_id] = 0;
++		/* The VLAN keeps its slot while its other key is installed */
++		if (vlan_gtk)
++			arvif->vlan_gtk_slots[key->hw_key_idx].key_ids &= ~BIT(key->keyidx);
+ 	} else if (!peer) {
+ 		/* impossible unless FW goes crazy */
+ 		ath11k_warn(ab, "peer %pM disappeared!\n", peer_addr);
+@@ -7946,22 +7909,6 @@ static int ath11k_mac_op_add_interface(struct ieee80211_hw *hw,
+ 	arvif->vdev_id = bit;
+ 	arvif->vdev_subtype = WMI_VDEV_SUBTYPE_NONE;
+ 
+-	spin_lock_bh(&ar->data_lock);
+-	/* Configure vlan specific parameters */
+-	for (i = 0; i < ATH11K_FREE_GROUP_IDX_MAP_MAX; i++)
+-		arvif->free_groupidx_map[i] = 0xFFFFFFFFL;
+-	/* Group idx 0 is not valid for VLAN*/
+-	arvif->free_groupidx_map[0] &= ~(1L);
+-	spin_unlock_bh(&ar->data_lock);
+-
+-	arvif->vlan_keyid_map = kcalloc(VLAN_N_VID,
+-					sizeof(*arvif->vlan_keyid_map),
+-					GFP_KERNEL);
+-	if (!arvif->vlan_keyid_map) {
+-		ret = -ENOMEM;
+-		goto err;
+-	}
+-
+ 	switch (vif->type) {
+ 	case NL80211_IFTYPE_UNSPECIFIED:
+ 	case NL80211_IFTYPE_STATION:
+@@ -8011,7 +7958,7 @@ static int ath11k_mac_op_add_interface(struct ieee80211_hw *hw,
+ 	if (ret) {
+ 		ath11k_warn(ab, "failed to create WMI vdev %d: %d\n",
+ 			    arvif->vdev_id, ret);
+-		goto err_keyid;
++		goto err;
+ 	}
+ 
+ 	ar->num_created_vdevs++;
+@@ -8175,7 +8122,7 @@ err_peer_del:
+ 		if (fbret) {
+ 			ath11k_warn(ar->ab, "fallback fail to delete peer addr %pM vdev_id %d ret %d\n",
+ 				    vif->addr, arvif->vdev_id, fbret);
+-			goto err_keyid;
++			goto err;
+ 		}
+ 	}
+ 
+@@ -8186,8 +8133,6 @@ err_vdev_del:
+ 	list_del(&arvif->list);
+ 	spin_unlock_bh(&ar->data_lock);
+ 
+-err_keyid:
+-	kfree(arvif->vlan_keyid_map);
+ err:
+ 	mutex_unlock(&ar->conf_mutex);
+ 
+@@ -8288,7 +8233,6 @@ err_vdev_del:
+ 	list_del(&arvif->list);
+ 	spin_unlock_bh(&ar->data_lock);
+ 
+-	kfree(arvif->vlan_keyid_map);
+ 	ath11k_peer_cleanup(ar, arvif->vdev_id);
+ 
+ 	spin_lock_bh(&ar->data_lock);

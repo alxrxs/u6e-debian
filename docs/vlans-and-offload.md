@@ -53,7 +53,7 @@ The driver sends this command, with the receive settings that enable the padding
 ath11k enables multipass on every access point vdev (the firmware's per-BSS object):
 
 - The NSS learns each station's VLAN (`NSS_WIFILI_PEER_SET_VLAN_ID`) once the station is authorized, and again whenever mac80211 reports that it moved.
-- Each VLAN's group key gets a firmware key slot of its own, which the NSS maps to the VLAN (`NSS_WIFI_VDEV_SET_GROUP_KEY`). The slot is picked before the key is installed.
+- Each VLAN's group key gets a firmware key slot of its own, which the NSS maps to the VLAN (`NSS_WIFI_VDEV_SET_GROUP_KEY`). The slot is picked before the key is installed, and the VLAN keeps it through every rekey, until its last key is removed. (`backports/patches/0209`)
 - Frames cross between the host and the NSS with an 802.1Q tag on the BSS interface.
 - EAPOL frames from a station in a VLAN arrive tagged; the driver removes the tag, so hostapd still receives them on the BSS interface.
 
@@ -62,6 +62,10 @@ ath11k enables multipass on every access point vdev (the firmware's per-BSS obje
 ### 3. mac80211 keeps each station's VLAN
 
 A driver that advertises `NL80211_EXT_FEATURE_VLAN_OFFLOAD` keeps every station on the BSS interface and separates VLANs itself, so it must know each station's VLAN ID. mac80211 keeps the ID hostapd passes (`NL80211_ATTR_VLAN_ID`) when it adds or updates a station, and a new driver operation, `sta_set_vlan`, tells the driver when an uploaded station moves. (`backports/patches/0197`)
+
+It also keeps each VLAN's group keys apart. The group keys of a BSS and of all its VLANs are installed on the BSS interface and all use Key IDs 1 and 2, so a new key replaces only the key of the same VLAN with the same Key ID. A BSS with two VLANs therefore holds up to six group keys, and all of them are installed again after a firmware recovery. (`backports/patches/0210`)
+
+The key for group-addressed management frames (IGTK) is not kept per VLAN: hostapd gives each VLAN its own, but mac80211 sends such a frame once, under the IGTK installed last, so only that VLAN's clients can verify it.
 
 The Layer 2 Update frame mac80211 sends when a station is authorized, which tells the wired network where the station now is, carries the station's VLAN tag, so it reaches the VLAN's 802.1Q interface and from there the VLAN's bridge and the uplink; untagged on the BSS interface, it reached no bridge, and the access point the station left never learned that it had roamed. (`backports/patches/0208`)
 
@@ -112,6 +116,8 @@ Since no BSS interface is in a bridge, fast roaming needs one more setting: host
 | `backports/patches/0200-wifi-mac80211-prevent-AP-VLAN-tx-from-other-interfac.patch` | mac80211 sends a VLAN's frames only to its stations (upstream fix) |
 | `backports/patches/0201-wifi-ath11k-authorize-an-open-BSS-s-stations-in-the-.patch` | ath11k authorizes an open BSS's stations in the NSS, which install no key |
 | `backports/patches/0208-wifi-mac80211-send-an-offloaded-VLAN-station-s-Layer.patch` | mac80211 sends a station's Layer 2 Update frame on its VLAN |
+| `backports/patches/0209-wifi-ath11k-keep-a-VLAN-s-group-key-slot-while-it-ha.patch` | ath11k keeps a VLAN's firmware key slot while the VLAN has a group key |
+| `backports/patches/0210-wifi-mac80211-keep-each-offloaded-VLAN-s-group-keys-.patch` | mac80211 keeps each VLAN's group keys apart |
 | `pkg/hostapd/vlan-offload-8021q.patch` | 802.1Q interfaces, binding by VLAN ID, per-VLAN group keys, no unicast flooding, static FDB entries |
 | `pkg/hostapd/default-vlanid.patch` | `default_vlanid`: the VLAN of a station that gets none from RADIUS or a password |
 | `boot/wifi-up.sh` | VLAN files, `sae` VLAN passwords, `owe` default VLANs, `dynamic_vlan`, no multicast-to-unicast, hairpin |
