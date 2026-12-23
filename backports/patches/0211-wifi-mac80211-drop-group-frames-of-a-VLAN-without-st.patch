@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 23 Dec 2026 13:53:41 +0200
+Subject: [PATCH] wifi: mac80211: drop group frames of a VLAN without stations
+
+With NL80211_EXT_FEATURE_VLAN_OFFLOAD the group frames of all of a BSS's
+VLANs are sent on the BSS interface, 802.1Q-tagged, whether or not the BSS
+has a station in the VLAN. ath11k's NSS sends a frame of a VLAN without one
+as it is: the tag stays in the payload and the frame goes out under the
+BSS's own group key, or in the clear on an open BSS, where anyone can read
+the broadcasts of a VLAN that the BSS does not serve. No station of the BSS
+has a use for the frame, and it takes air time and, with a station in power
+save, a place in the queue of the next DTIM.
+
+Drop it, as is done on an AP_VLAN interface without stations.
+
+For a VLAN that does have a station, NSS sends such a tagged copy besides
+the frame under the VLAN's key. mac80211 hands over one frame and cannot
+prevent that.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ net/mac80211/tx.c | 31 ++++++++++++++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/net/mac80211/tx.c b/net/mac80211/tx.c
+index 038cb07..d8e5dc3 100644
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -4989,6 +4989,34 @@ static void ieee80211_8023_xmit_ap(struct ieee80211_sub_if_data *sdata,
+ 
+ }
+ 
++/* With VLAN offload an AP interface is handed the group frames of all its
++ * VLANs, tagged. A device that finds no station in the VLAN may send the frame
++ * as it is, tagged and under the BSS's own key, or in the clear on an open BSS.
++ */
++static bool ieee80211_mcast_vlan_unused(struct ieee80211_sub_if_data *sdata,
++					struct sk_buff *skb)
++{
++	const struct vlan_ethhdr *veth = (void *)skb->data;
++	struct sta_info *sta;
++	u16 vlan_id;
++
++	if (sdata->vif.type != NL80211_IFTYPE_AP ||
++	    !is_multicast_ether_addr(veth->h_dest) ||
++	    !wiphy_ext_feature_isset(sdata->local->hw.wiphy,
++				     NL80211_EXT_FEATURE_VLAN_OFFLOAD) ||
++	    veth->h_vlan_proto != htons(ETH_P_8021Q) ||
++	    skb->len < VLAN_ETH_HLEN)
++		return false;
++
++	vlan_id = ntohs(veth->h_vlan_TCI) & VLAN_VID_MASK;
++
++	list_for_each_entry_rcu(sta, &sdata->local->sta_list, list)
++		if (sta->sdata == sdata && sta->sta.vlan_id == vlan_id)
++			return false;
++
++	return true;
++}
++
+ void __ieee80211_subif_start_xmit_8023(struct sk_buff *skb,
+ 				       struct net_device *dev,
+ 				       u32 info_flags, u32 ctrl_flags,
+@@ -5003,7 +5031,8 @@ void __ieee80211_subif_start_xmit_8023(struct sk_buff *skb,
+ 
+ 	rcu_read_lock();
+ 
+-	if (ieee80211_lookup_ra_sta(sdata, skb, &sta, is_eapol)) {
++	if (ieee80211_mcast_vlan_unused(sdata, skb) ||
++	    ieee80211_lookup_ra_sta(sdata, skb, &sta, is_eapol)) {
+ 		kfree_skb(skb);
+ 		goto out;
+ 	}

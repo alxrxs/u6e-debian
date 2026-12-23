@@ -73,6 +73,10 @@ The Layer 2 Update frame mac80211 sends when a station is authorized, which tell
 
 A unicast frame sent on one interface is matched only against stations of that interface, except control-port (EAPOL) frames, which may be sent for VLAN stations directly on the BSS interface. This is an upstream mac80211 fix; in this tree the 802.3 path sends EAPOL through the offload itself, so there the lookup matches any station of the BSS for EAPOL only. (`backports/patches/0200`)
 
+Every BSS has an interface in every VLAN's bridge, so the host hands each BSS the group frames of all VLANs. mac80211 drops those of a VLAN that has no station on the BSS: the NSS would send them as they are, tagged and under the BSS's own group key, or in the clear on an open BSS. (`backports/patches/0211`)
+
+For a VLAN that has a station, each group frame goes on air twice: untagged under the VLAN's group key, and still tagged under the BSS's own. The host hands the NSS one frame, and the NSS interface has no documented setting against the second copy. Every client gets its VLAN's group key and none the BSS's own, so no client can read that copy, but it takes air time.
+
 ### 5. hostapd builds 802.1Q interfaces and pins each station
 
 With a driver that offloads VLANs, our hostapd patch changes how VLANs are set up:
@@ -118,6 +122,7 @@ Since no BSS interface is in a bridge, fast roaming needs one more setting: host
 | `backports/patches/0208-wifi-mac80211-send-an-offloaded-VLAN-station-s-Layer.patch` | mac80211 sends a station's Layer 2 Update frame on its VLAN |
 | `backports/patches/0209-wifi-ath11k-keep-a-VLAN-s-group-key-slot-while-it-ha.patch` | ath11k keeps a VLAN's firmware key slot while the VLAN has a group key |
 | `backports/patches/0210-wifi-mac80211-keep-each-offloaded-VLAN-s-group-keys-.patch` | mac80211 keeps each VLAN's group keys apart |
+| `backports/patches/0211-wifi-mac80211-drop-group-frames-of-a-VLAN-without-st.patch` | mac80211 drops the group frames of a VLAN without stations on the BSS |
 | `pkg/hostapd/vlan-offload-8021q.patch` | 802.1Q interfaces, binding by VLAN ID, per-VLAN group keys, no unicast flooding, static FDB entries |
 | `pkg/hostapd/default-vlanid.patch` | `default_vlanid`: the VLAN of a station that gets none from RADIUS or a password |
 | `boot/wifi-up.sh` | VLAN files, `sae` VLAN passwords, `owe` default VLANs, `dynamic_vlan`, no multicast-to-unicast, hairpin |
