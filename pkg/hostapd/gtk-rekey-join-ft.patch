@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 23 Dec 2026 19:07:26 +0200
+Subject: [PATCH] FT: Give a STA joining during a group rekey the new group
+ keys
+
+A STA that joined during a group rekey got the keys in use and then the
+new ones (GN) with the Group Key Handshake. wpa_supplicant installs the
+keys of an FT Reassociation Response frame without noting them, but
+before installing keys from the Group Key Handshake it compares them with
+the ones it noted last. A STA that had completed the handshake of the
+rekey, roamed away and came back with FT while the rekey still waited for
+another STA got GN again in the handshake, logged "Not reinstalling
+already in-use GTK" and kept only the keys of the Reassociation Response.
+Once the rekey completed it could receive no group frame, and with beacon
+protection verify no Beacon frame, until the next group rekey.
+
+FT gives GN again, as before, and no handshake is started for it: such a
+STA cannot receive group frames or verify Beacon frames only until the
+rekey completes. EAPOL-Key msg 3/4, FILS and the Key Delivery element are
+not affected, since wpa_supplicant notes the keys it installs from them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/ap/wpa_auth.c          |  5 ++--
+ src/ap/wpa_auth_ft.c       | 11 +++++---
+ tests/hwsim/test_ap_pmf.py | 57 ++++++++++++++++++++++++++++++++++----
+ 3 files changed, 61 insertions(+), 12 deletions(-)
+
+diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
+index e473f9eb9..8314ab698 100644
+--- a/src/ap/wpa_auth.c
++++ b/src/ap/wpa_auth.c
+@@ -162,8 +162,8 @@ static bool wpa_auth_group_msg1_retries(const struct wpa_auth_config *conf)
+ 
+ 
+ /*
+- * The group keys that a STA gets when it joins (EAPOL-Key msg 3/4, FT, FILS,
+- * EPPKE, IEEE 802.1X in Authentication frames) are the ones in use, i.e.,
++ * The group keys that a STA gets when it joins (EAPOL-Key msg 3/4, FILS, EPPKE,
++ * IEEE 802.1X in Authentication frames) are the ones in use, i.e.,
+  * configured to the driver. While a group rekey waits for other STAs, those
+  * are not the new ones (GN), which the STA then gets with the Group Key
+  * Handshake once it is in PTKINITDONE.
+@@ -173,6 +173,7 @@ static bool wpa_auth_group_msg1_retries(const struct wpa_auth_config *conf)
+  * STA gets the keys with GN, and no handshake is started when it joins.
+  *
+  * This does not cover MLO: an MLD STA gets the keys with GN of all its links.
++ * Nor FT, which gives GN (see wpa_ft_gtk_subelem()).
+  */
+ static bool wpa_auth_join_keys_in_use(const struct wpa_state_machine *sm)
+ {
+diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
+index 1f2fc5a1f..de4c8d072 100644
+--- a/src/ap/wpa_auth_ft.c
++++ b/src/ap/wpa_auth_ft.c
+@@ -2436,7 +2436,10 @@ static u8 * wpa_ft_gtk_subelem(struct wpa_state_machine *sm, size_t *len,
+ 	if (reassoc && vlan_id)
+ 		gsm = wpa_select_vlan_wpa_group(gsm, vlan_id);
+ #endif /* CONFIG_IEEE80211BE */
+-	idx = wpa_auth_join_gtk_idx(sm, gsm);
++	/* The new keys (GN), not the ones in use: wpa_supplicant installs the
++	 * keys of FT without noting them, so it would not install new keys of
++	 * the Group Key Handshake that it had got before it roamed away. */
++	idx = gsm->GN;
+ 
+ 	if (wpa_key_mgmt_fils(sm->wpa_key_mgmt)) {
+ 		kek = sm->PTK.kek2;
+@@ -2510,7 +2513,7 @@ static u8 * wpa_ft_gtk_subelem(struct wpa_state_machine *sm, size_t *len,
+ 	}
+ 
+ 	forced_memzero(keybuf, sizeof(keybuf));
+-	wpa_auth_group_keys_sent(sm, gsm, true);
++	wpa_auth_group_keys_sent(sm, gsm, false);
+ 	*len = subelem_len;
+ 	return subelem;
+ }
+@@ -2521,7 +2524,7 @@ static u8 * wpa_ft_igtk_subelem(struct wpa_state_machine *sm, size_t *len)
+ 	u8 *subelem, *pos;
+ 	struct wpa_auth_config *conf = &sm->wpa_auth->conf;
+ 	struct wpa_group *gsm = sm->group;
+-	int idx = wpa_auth_join_igtk_idx(sm, gsm);
++	int idx = gsm->GN_igtk;
+ 	size_t subelem_len;
+ 	const u8 *kek, *igtk;
+ 	size_t kek_len;
+@@ -2592,7 +2595,7 @@ static u8 * wpa_ft_bigtk_subelem(struct wpa_state_machine *sm, size_t *len)
+ 	if (wpa_auth->conf.tx_bss_auth)
+ 		wpa_auth = wpa_auth->conf.tx_bss_auth;
+ 	gsm = wpa_auth->group;
+-	idx = wpa_auth_join_bigtk_idx(sm, gsm);
++	idx = gsm->GN_bigtk;
+ 
+ 	if (wpa_key_mgmt_fils(sm->wpa_key_mgmt)) {
+ 		kek = sm->PTK.kek2;
+diff --git a/tests/hwsim/test_ap_pmf.py b/tests/hwsim/test_ap_pmf.py
+index 353f42dab..556efd5d8 100644
+--- a/tests/hwsim/test_ap_pmf.py
++++ b/tests/hwsim/test_ap_pmf.py
+@@ -1725,21 +1725,66 @@ def test_ap_pmf_beacon_protection_ft_during_rekey(dev, apdev):
+     if dev[1].wait_event(["EAPOL-RX"], timeout=5) is None:
+         raise Exception("Group Key Handshake not started")
+ 
++    # With FT, the roaming STA gets the new keys and no Group Key Handshake.
+     dev[0].scan_for_bss(bssid0, freq="2412")
+     dev[0].roam(bssid0)
+-    ev = dev[0].wait_event(["CTRL-EVENT-UNPROT-BEACON",
+-                            "Group rekeying completed"], timeout=5)
+-    if ev is None or "UNPROT-BEACON" in ev:
+-        raise Exception("Roaming STA did not get the keys in use and then the new ones: " + str(ev))
++    finish_rekey_after_ft(dev, aps[0])
+ 
++def finish_rekey_after_ft(dev, hapd):
++    """dev[1] completes the rekey of hapd; dev[0], which came by FT during it,
++    has the keys in use afterwards without a Group Key Handshake"""
+     dev[1].set("ext_eapol_frame_io", "0")
+     if dev[1].wait_event(["Group rekeying completed"], timeout=5) is None:
+         raise Exception("Group rekey not completed")
++    handshake = dev[0].wait_event(["Group rekeying completed"], timeout=1)
++    dev[0].dump_monitor()
+     ev = dev[0].wait_event(["CTRL-EVENT-UNPROT-BEACON"], timeout=1)
+     if ev is not None:
+         raise Exception("Beacon not verified after the rekey: " + ev)
+-    hwsim_utils.test_connectivity(dev[0], aps[0])
+-    hwsim_utils.test_connectivity(dev[1], aps[0])
++    hwsim_utils.test_connectivity(dev[0], hapd)
++    hwsim_utils.test_connectivity(dev[1], hapd)
++    if handshake is not None:
++        raise Exception("Group Key Handshake after FT")
++
++def test_ap_pmf_beacon_protection_ft_return_during_rekey(dev, apdev):
++    """Beacon protection and an FT roam away and back during a group rekey"""
++    ssid = "test-ft"
++    passphrase = "12345678"
++    aps = []
++    for i, ft_params in enumerate((ft_params1, ft_params2)):
++        params = ft_params(ssid=ssid, passphrase=passphrase)
++        params["ieee80211w"] = "2"
++        params["beacon_prot"] = "1"
++        params["wpa_group_update_count"] = "10"
++        try:
++            aps.append(hostapd.add_ap(apdev[i], params))
++        except Exception as e:
++            if "Failed to enable hostapd interface" in str(e):
++                raise HwsimSkip("Beacon protection not supported")
++            raise
++    bssid0 = apdev[0]['bssid']
++    bssid1 = apdev[1]['bssid']
++
++    for i in range(2):
++        dev[i].connect(ssid, psk=passphrase, key_mgmt="FT-PSK", proto="WPA2",
++                       ieee80211w="2", beacon_prot="1", scan_freq="2412",
++                       bssid=bssid0)
++    dev[0].set_network(0, "bssid", "any")
++    dev[0].scan_for_bss(bssid1, freq="2412")
++
++    # dev[0] completes the Group Key Handshake, dev[1] holds it, so the rekey
++    # stays in progress while dev[0] roams away and back.
++    dev[1].set("ext_eapol_frame_io", "1")
++    dev[0].dump_monitor()
++    if "OK" not in aps[0].request("REKEY_GTK"):
++        raise Exception("REKEY_GTK failed")
++    if dev[1].wait_event(["EAPOL-RX"], timeout=5) is None:
++        raise Exception("Group Key Handshake not started")
++    if dev[0].wait_event(["Group rekeying completed"], timeout=5) is None:
++        raise Exception("Group Key Handshake of dev[0] not completed")
++    dev[0].roam(bssid1)
++    dev[0].roam(bssid0)
++    finish_rekey_after_ft(dev, aps[0])
+ 
+ def test_ap_pmf_beacon_protection_second_rekey(dev, apdev):
+     """Beacon protection and a second group rekey during the first one"""
+-- 
+2.47.3
+
