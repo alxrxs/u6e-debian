@@ -123,7 +123,7 @@ sudo FORCE=1 ./deploy.sh ap1      # boot ap1 again even though it already runs t
 
 - **One-shot boots by default.** Each boot into Debian is armed once by the staging tooling; the next reboot returns to stock. With `U6E_PERSIST=1` (persistent mode) the image re-arms its own boot once the management network is reachable, so reboots and power cuts come back into Debian. See [Persistent mode](docs/booting.md#persistent-mode).
 - **Automatic fallback.** An image that cannot reach its gateway disarms its boot and reboots into stock rather than staying unreachable. See [Fallback to stock](docs/booting.md#fallback-to-stock).
-- **Experimental options.** `NSS_SHAPERS` and `U6E_PCC` change what an image does and are off unless set. See [Experimental settings](docs/configuration.md#experimental-settings).
+- **Experimental options.** `NSS_SHAPERS`, `U6E_PCC` and `ATH11K_ATF` change what an image does and are off unless set. See [Experimental settings](docs/configuration.md#experimental-settings).
 - **The proprietary files are not here.** Wi-Fi and Bluetooth firmware and board data come from a separate private repository named by `BLOBS`. See [The proprietary files](docs/getting-started.md#the-proprietary-files-blobs).
 
 ## Documentation
