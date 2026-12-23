@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 23 Dec 2026 15:52:31 +0200
+Subject: [PATCH] FT: Remove the keys of a STA that the RADIUS server refuses
+
+An Access-Reject message ends the association of the STA, but its PMKSA
+cache entry (12 hours) and its PMK-R0 and PMK-R1 (14 days by default)
+stay. A STA that was accepted once and is refused at a later EAP
+reauthentication can use them to return, with PMKSA caching or with the
+FT protocol, and the RADIUS server is not asked again.
+
+Remove these entries when the server refuses the STA. This covers all the
+BSSs of the same SSID and mobility domain in the hostapd process, since
+each BSS has caches of its own and is an R0KH and an R1KH to the others.
+Keys that the STA has at other APs are not affected.
+
+Do this only in a BSS that has an FT AKM enabled. A server that does not
+answer is not a refusal and removes nothing.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/ap/ieee802_1x.c       |  5 +++
+ src/ap/wpa_auth.h         |  2 +
+ src/ap/wpa_auth_ft.c      | 69 ++++++++++++++++++++++++++++
+ tests/hwsim/test_ap_ft.py | 95 +++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 171 insertions(+)
+
+diff --git a/src/ap/ieee802_1x.c b/src/ap/ieee802_1x.c
+index af397c6f7..d3ef085b6 100644
+--- a/src/ap/ieee802_1x.c
++++ b/src/ap/ieee802_1x.c
+@@ -2152,6 +2152,11 @@ ieee802_1x_receive_auth(struct radius_msg *msg, struct radius_msg *req,
+ 				   MACSTR, reason_code, MAC2STR(sta->addr));
+ 			sta->disconnect_reason_code = reason_code;
+ 		}
++#ifdef CONFIG_IEEE80211R_AP
++		/* The STA is not to return with the keys from an earlier,
++		 * accepted authentication. */
++		wpa_ft_remove_sta_keys(hapd->wpa_auth, sta->addr);
++#endif /* CONFIG_IEEE80211R_AP */
+ 		break;
+ 	case RADIUS_CODE_ACCESS_CHALLENGE:
+ 		sm->eap_if->aaaEapReq = true;
+diff --git a/src/ap/wpa_auth.h b/src/ap/wpa_auth.h
+index b1b6de09b..66c6af557 100644
+--- a/src/ap/wpa_auth.h
++++ b/src/ap/wpa_auth.h
+@@ -600,6 +600,8 @@ void wpa_ft_rrb_oui_rx(struct wpa_authenticator *wpa_auth, const u8 *src_addr,
+ 		       const u8 *dst_addr, u8 oui_suffix, const u8 *data,
+ 		       size_t data_len);
+ void wpa_ft_push_pmk_r1(struct wpa_authenticator *wpa_auth, const u8 *addr);
++void wpa_ft_remove_sta_keys(struct wpa_authenticator *wpa_auth,
++			    const u8 *addr);
+ void wpa_ft_deinit(struct wpa_authenticator *wpa_auth);
+ void wpa_ft_sta_deinit(struct wpa_state_machine *sm);
+ int wpa_ft_fetch_pmk_r1(struct wpa_authenticator *wpa_auth,
+diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
+index 5df47fb6b..e648a27d3 100644
+--- a/src/ap/wpa_auth_ft.c
++++ b/src/ap/wpa_auth_ft.c
+@@ -1543,6 +1543,75 @@ void wpa_ft_del_superseded_pmk(struct wpa_state_machine *sm)
+ }
+ 
+ 
++struct wpa_ft_sta_iter_data {
++	struct wpa_authenticator *wpa_auth;
++	const u8 *addr;
++};
++
++
++static bool wpa_ft_same_ess(struct wpa_authenticator *a,
++			    struct wpa_authenticator *b)
++{
++	return wpa_key_mgmt_ft(a->conf.wpa_key_mgmt) &&
++		wpa_key_mgmt_ft(b->conf.wpa_key_mgmt) &&
++		a->conf.ssid_len == b->conf.ssid_len &&
++		os_memcmp(a->conf.ssid, b->conf.ssid, a->conf.ssid_len) == 0 &&
++		os_memcmp(a->conf.mobility_domain, b->conf.mobility_domain,
++			  MOBILITY_DOMAIN_ID_LEN) == 0;
++}
++
++
++static int wpa_ft_remove_sta_keys_iter(struct wpa_authenticator *a, void *ctx)
++{
++	struct wpa_ft_sta_iter_data *data = ctx;
++	struct wpa_ft_pmk_r0_sa *r0, *r0prev;
++	struct wpa_ft_pmk_r1_sa *r1, *r1prev;
++
++	if (!wpa_ft_same_ess(a, data->wpa_auth))
++		return 0;
++
++	wpa_auth_pmksa_remove(a, data->addr);
++
++	dl_list_for_each_safe(r0, r0prev, &a->ft_pmk_cache->pmk_r0,
++			      struct wpa_ft_pmk_r0_sa, list) {
++		if (ether_addr_equal(r0->spa, data->addr))
++			wpa_ft_free_pmk_r0(r0);
++	}
++
++	dl_list_for_each_safe(r1, r1prev, &a->ft_pmk_cache->pmk_r1,
++			      struct wpa_ft_pmk_r1_sa, list) {
++		if (ether_addr_equal(r1->spa, data->addr))
++			wpa_ft_free_pmk_r1(r1);
++	}
++
++	return 0;
++}
++
++
++/**
++ * wpa_ft_remove_sta_keys - Remove the keys a STA could return with without EAP
++ * @wpa_auth: Pointer to WPA authenticator data from wpa_init()
++ * @addr: STA address
++ *
++ * This function removes the PMKSA, PMK-R0, and PMK-R1 entries of the STA from
++ * all the BSSs of this ESS and mobility domain that this process controls. Keys
++ * in other APs are not removed. This does nothing if the BSS does not use FT.
++ */
++void wpa_ft_remove_sta_keys(struct wpa_authenticator *wpa_auth, const u8 *addr)
++{
++	struct wpa_ft_sta_iter_data data;
++
++	if (!wpa_auth || !wpa_key_mgmt_ft(wpa_auth->conf.wpa_key_mgmt))
++		return;
++
++	wpa_printf(MSG_DEBUG, "FT: Remove PMKSA, PMK-R0, and PMK-R1 of " MACSTR,
++		   MAC2STR(addr));
++	data.wpa_auth = wpa_auth;
++	data.addr = addr;
++	wpa_auth_for_each_auth(wpa_auth, wpa_ft_remove_sta_keys_iter, &data);
++}
++
++
+ int wpa_ft_fetch_pmk_r1(struct wpa_authenticator *wpa_auth,
+ 			const u8 *spa, const u8 *pmk_r1_name,
+ 			u8 *pmk_r1, size_t *pmk_r1_len, int *pairwise,
+diff --git a/tests/hwsim/test_ap_ft.py b/tests/hwsim/test_ap_ft.py
+index 6d936ab25..299a8ee3b 100644
+--- a/tests/hwsim/test_ap_ft.py
++++ b/tests/hwsim/test_ap_ft.py
+@@ -1967,6 +1967,101 @@ def test_ap_ft_eap(dev, apdev):
+     """WPA2-EAP-FT AP"""
+     generic_ap_ft_eap(dev, apdev)
+ 
++def start_ft_eap(apdev, reauth=(None, None)):
++    """Two APs of a mobility domain with FT-EAP, PMF, and the given
++    eap_reauth_period values"""
++    aps = []
++    for i, ft_params_func in enumerate((ft_params1, ft_params2)):
++        params = hostapd.radius_params()
++        params.update(ft_params_func(ssid="test-ft"))
++        params.update({"wpa_key_mgmt": "FT-EAP", "ieee8021x": "1",
++                       "ieee80211w": "2"})
++        if reauth[i]:
++            params["eap_reauth_period"] = str(reauth[i])
++            # Also a STA entry from before a roam is to be tested
++            params["skip_prune_assoc"] = "1"
++        aps.append(hostapd.add_ap(apdev[i], params))
++    return aps
++
++def connect_ft_eap(dev, hapd):
++    """FT initial mobility domain association with EAP"""
++    dev.flush_scan_cache()
++    dev.scan_for_bss(hapd.own_addr(), freq="2412")
++    hapd.dump_monitor()
++    id = dev.connect("test-ft", key_mgmt="FT-EAP", eap="GPSK",
++                     identity="gpsk user",
++                     password="abcdefghijklmnop0123456789abcdef",
++                     bssid=hapd.own_addr(), scan_freq="2412", ieee80211w="2",
++                     ft_eap_pmksa_caching="1")
++    hapd.wait_sta(addr=dev.own_addr(), wait_4way_hs=True)
++    return id
++
++def wait_eap_connection(dev, hapd):
++    """Wait for a connection that is not made with cached keys"""
++    ev = dev.wait_event(["CTRL-EVENT-EAP-STARTED", "CTRL-EVENT-CONNECTED"],
++                        timeout=20)
++    if ev is None:
++        raise Exception("No new connection")
++    if "CTRL-EVENT-EAP-STARTED" not in ev:
++        raise Exception("Connected without EAP")
++    dev.wait_connected()
++    if dev.get_status_field('bssid') != hapd.own_addr():
++        raise Exception("Connected to an unexpected AP")
++
++def test_ap_ft_eap_refused(dev, apdev):
++    """FT-EAP and keys of a STA that the RADIUS server refuses"""
++    hapd0, hapd1 = start_ft_eap(apdev)
++    addr = dev[0].own_addr()
++    connect_ft_eap(dev[1], hapd0)
++    id = connect_ft_eap(dev[0], hapd0)
++    pmksa = dev[0].request("PMKSA_GET %d" % id)
++    if "UNKNOWN COMMAND" in pmksa:
++        raise HwsimSkip("PMKSA_GET not supported in the build")
++    if hapd0.own_addr() not in pmksa or not hapd0.get_pmksa(addr):
++        raise Exception("No PMKSA after the initial association")
++
++    dev[0].set_network(id, "bssid", "any")
++    dev[0].scan_for_bss(hapd1.own_addr(), freq="2412")
++    auth = ft_roam_capture_auth(dev[0], hapd1)
++    status = ft_replay_auth(hapd0, auth)
++    if status != 0:
++        raise Exception("FT keys not accepted: status=%d" % status)
++    if not hapd0.get_pmksa(addr):
++        raise Exception("PMKSA removed by roaming")
++
++    # The STA is refused at the AP that it joined with the FT protocol
++    dev[0].set_network_quoted(id, "password",
++                              "ponmlkjihgfedcba0123456789abcdef")
++    dev[0].dump_monitor()
++    hapd1.request("EAPOL_REAUTH " + addr)
++    ev = dev[0].wait_event(["CTRL-EVENT-EAP-FAILURE"], timeout=10)
++    if ev is None:
++        raise Exception("EAP failure not reported")
++    dev[0].request("DISCONNECT")
++    dev[0].wait_disconnected()
++
++    if hapd0.get_pmksa(addr):
++        raise Exception("PMKSA of the refused STA not removed")
++    if not hapd0.get_pmksa(dev[1].own_addr()):
++        raise Exception("PMKSA of another STA removed")
++    for hapd in [hapd0, hapd1]:
++        status = ft_replay_auth(hapd, auth)
++        if status != 53:
++            raise Exception("FT keys of the refused STA used: status=%d" % status)
++
++    # The STA has its PMKSA from before the refusal, but cannot use it
++    for entry in pmksa.splitlines():
++        if "OK" not in dev[0].request("PMKSA_ADD %d %s" % (id, entry)):
++            raise Exception("PMKSA_ADD failed")
++    dev[0].set_network(id, "bssid", hapd0.own_addr())
++    dev[0].dump_monitor()
++    dev[0].select_network(id, freq="2412")
++    ev = dev[0].wait_event(["CTRL-EVENT-EAP-FAILURE", "CTRL-EVENT-CONNECTED"],
++                           timeout=20)
++    if ev is None or "CTRL-EVENT-CONNECTED" in ev:
++        raise Exception("Refused STA was not authenticated anew: " + str(ev))
++    dev[0].request("DISCONNECT")
++
+ def test_ap_ft_eap_cui(dev, apdev):
+     """WPA2-EAP-FT AP with CUI"""
+     generic_ap_ft_eap(dev, apdev, vlan=False, cui=True)
+-- 
+2.47.3
+

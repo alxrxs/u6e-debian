@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 23 Dec 2026 17:31:59 +0200
+Subject: [PATCH] Reauthenticate a STA that joined with cached keys before they
+ expire
+
+The EAP reauthentication timer starts when the port is authorized, so a
+STA that joins with keys from an earlier EAP authentication, with the FT
+protocol or PMKSA caching, is reauthenticated a whole period after it
+joined. Its keys expire before that: at the end of the reauthentication
+period of the earlier authentication, or of a Session-Timeout from the
+RADIUS server, which the FT protocol gives the PMK-R1 as its session
+timeout. Until then, a STA that roams or returns often enough is not
+reauthenticated at all; then, at an AP that it joined with the FT
+protocol, its session ends instead of being renewed in place, even at
+its R0KH.
+
+When the port of such a STA is authorized, have the first
+reauthentication come before the keys expire, with the same time left
+to complete it as after an EAP authentication. A STA that has an FT AKM
+is then reauthenticated in place if it returned to its R0KH, and has to
+associate anew with EAP otherwise.
+
+After PMKSA caching, take the expiration of the cache entry as the
+session timeout when EAP reauthentication is enabled, so that the first
+reauthentication comes before it and a PMK-R0 that the FT protocol
+derives from the cached PMK does not outlive it. Do not use a cache
+entry that would need a reauthentication right away, but authenticate
+the STA with EAP at once: a STA that a reauthentication disconnects
+without EAP, e.g., with wpa_deny_ptk0_rekey, would otherwise return with
+the same entry and be disconnected again until the entry expires.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hostapd/hostapd.conf |  5 ++--
+ src/ap/ieee802_1x.c  | 60 ++++++++++++++++++++++++++++++++++++++++++++
+ src/ap/sta_info.h    |  2 ++
+ 3 files changed, 65 insertions(+), 2 deletions(-)
+
+diff --git a/hostapd/hostapd.conf b/hostapd/hostapd.conf
+index dc904d201..dbbcdc80b 100644
+--- a/hostapd/hostapd.conf
++++ b/hostapd/hostapd.conf
+@@ -1298,8 +1298,9 @@ eapol_key_index_workaround=0
+ # Unless the RADIUS server sends Session-Timeout for the end of the session, the
+ # PMKSA cache entry, PMK-R0, and PMK-R1s from an authentication expire this
+ # period plus 30 seconds (half the period if it is shorter than a minute)
+-# after it. With Session-Timeout and Termination-Action RADIUS-Request, the
+-# Session-Timeout value is the period.
++# after it. A station that joins with such keys, with PMKSA caching or the FT
++# protocol, is reauthenticated before they expire. With Session-Timeout and
++# Termination-Action RADIUS-Request, the Session-Timeout value is the period.
+ #eap_reauth_period=3600
+ 
+ # Use PAE group address (01:80:c2:00:00:03) instead of individual target
+diff --git a/src/ap/ieee802_1x.c b/src/ap/ieee802_1x.c
+index acb1f506e..c81558ea1 100644
+--- a/src/ap/ieee802_1x.c
++++ b/src/ap/ieee802_1x.c
+@@ -82,6 +82,21 @@ static void ieee802_1x_limit_keys_to_reauth(struct hostapd_data *hapd,
+ }
+ 
+ 
++/* Whether a PMKSA cache entry is too close to expiration to be used, since the
++ * STA would need a reauthentication right away */
++static bool ieee802_1x_pmksa_expires_soon(struct eapol_state_machine *sm,
++					  struct rsn_pmksa_cache_entry *pmksa)
++{
++	struct os_reltime now;
++
++	if (!sm->reAuthEnabled)
++		return false;
++	os_get_reltime(&now);
++	return pmksa->expiration - now.sec <
++		(os_time_t) ieee802_1x_reauth_slack(sm);
++}
++
++
+ static void ieee802_1x_send(struct hostapd_data *hapd, struct sta_info *sta,
+ 			    u8 type, const u8 *data, size_t datalen)
+ {
+@@ -1474,6 +1489,7 @@ void ieee802_1x_new_station(struct hostapd_data *hapd, struct sta_info *sta)
+ #endif /* CONFIG_WPS */
+ 
+ 	sta->eapol_sm->eap_if->portEnabled = true;
++	sta->reauth_before_key_expiry = 0;
+ 
+ #ifdef CONFIG_IEEE80211R_AP
+ 	if (sta->auth_alg == WLAN_AUTH_FT) {
+@@ -1495,6 +1511,8 @@ void ieee802_1x_new_station(struct hostapd_data *hapd, struct sta_info *sta)
+ 		if (sta->eapol_sm->eap)
+ 			eap_sm_notify_cached(sta->eapol_sm->eap);
+ 		ap_sta_bind_vlan(hapd, sta);
++		/* The session timeout is that of the PMK-R1 */
++		sta->reauth_before_key_expiry = 1;
+ 		return;
+ 	}
+ #endif /* CONFIG_IEEE80211R_AP */
+@@ -1523,6 +1541,13 @@ void ieee802_1x_new_station(struct hostapd_data *hapd, struct sta_info *sta)
+ #endif /* CONFIG_FILS */
+ 
+ 	pmksa = wpa_auth_sta_get_pmksa(sta->wpa_sm);
++	if (pmksa && ieee802_1x_pmksa_expires_soon(sta->eapol_sm, pmksa)) {
++		hostapd_logger(hapd, sta->addr, HOSTAPD_MODULE_IEEE8021X,
++			       HOSTAPD_LEVEL_DEBUG,
++			       "PMKSA cache entry about to expire - use IEEE 802.1X/EAP");
++		wpa_auth_sta_clear_pmksa(sta->wpa_sm, pmksa);
++		pmksa = NULL;
++	}
+ 	if (pmksa) {
+ 		hostapd_logger(hapd, sta->addr, HOSTAPD_MODULE_IEEE8021X,
+ 			       HOSTAPD_LEVEL_DEBUG,
+@@ -1539,6 +1564,14 @@ void ieee802_1x_new_station(struct hostapd_data *hapd, struct sta_info *sta)
+ 			eap_sm_notify_cached(sta->eapol_sm->eap);
+ 		pmksa_cache_to_eapol_data(hapd, pmksa, sta->eapol_sm);
+ 		ap_sta_bind_vlan(hapd, sta);
++		if (sta->eapol_sm->reAuthEnabled) {
++			/* Keys derived from the cached PMK, a PMK-R0 included,
++			 * are not to be used after the entry expires. */
++			sta->session_timeout_set = 1;
++			sta->session_timeout.sec = pmksa->expiration;
++			sta->session_timeout.usec = 0;
++			sta->reauth_before_key_expiry = 1;
++		}
+ 	} else {
+ 		if (reassoc) {
+ 			/*
+@@ -2522,6 +2555,31 @@ static void ieee802_1x_logger(void *ctx, const u8 *addr,
+ }
+ 
+ 
++/*
++ * A STA that joined with keys from an earlier EAP authentication, with the FT
++ * protocol or PMKSA caching, is reauthenticated before these keys expire and
++ * not a whole period after it joined.
++ */
++static void ieee802_1x_reauth_before_key_expiry(struct sta_info *sta)
++{
++	struct eapol_state_machine *sm = sta->eapol_sm;
++	struct os_reltime now, left;
++
++	sta->reauth_before_key_expiry = 0;
++	if (!sm->reAuthEnabled || !sta->session_timeout_set)
++		return;
++
++	os_get_reltime(&now);
++	os_reltime_sub(&sta->session_timeout, &now, &left);
++	left.sec -= ieee802_1x_reauth_slack(sm);
++	if (left.sec < 1)
++		left.sec = 1;
++	/* The timer runs from now on, since the port is authorized */
++	if (left.sec < sm->reAuthWhen)
++		sm->reAuthWhen = left.sec;
++}
++
++
+ static void ieee802_1x_set_port_authorized(void *ctx, void *sta_ctx,
+ 					   int authorized)
+ {
+@@ -2529,6 +2587,8 @@ static void ieee802_1x_set_port_authorized(void *ctx, void *sta_ctx,
+ 	struct sta_info *sta = sta_ctx;
+ 
+ 	ieee802_1x_set_sta_authorized(hapd, sta, authorized);
++	if (authorized && sta->reauth_before_key_expiry)
++		ieee802_1x_reauth_before_key_expiry(sta);
+ }
+ 
+ 
+diff --git a/src/ap/sta_info.h b/src/ap/sta_info.h
+index 2628f6a9a..228fb0b63 100644
+--- a/src/ap/sta_info.h
++++ b/src/ap/sta_info.h
+@@ -177,6 +177,8 @@ struct sta_info {
+ 	unsigned int ft_over_ds:1;
+ 	unsigned int external_dh_updated:1;
+ 	unsigned int post_csa_sa_query:1;
++	/* joined with keys from an earlier EAP authentication */
++	unsigned int reauth_before_key_expiry:1;
+ 
+ 	u16 auth_alg;
+ 
+-- 
+2.47.3
+

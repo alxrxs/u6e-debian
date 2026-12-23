@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 23 Dec 2026 17:27:04 +0200
+Subject: [PATCH] tests: Key lifetimes with FT-EAP and EAP reauthentication
+
+Check that the PMKSA cache entry, PMK-R0, and PMK-R1s from an EAP
+authentication expire with the reauthentication period at both APs and
+that the STA is told this lifetime; that a STA that roamed or returned
+with PMKSA caching is reauthenticated when these keys need it and not a
+period after it joined; that a STA reauthenticated in place keeps using
+FT and is not disconnected when older keys expire; and that a
+Session-Timeout from the RADIUS server takes precedence, with a cache
+entry about to expire not used.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/hwsim/test_ap_ft.py | 157 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 155 insertions(+), 2 deletions(-)
+
+diff --git a/tests/hwsim/test_ap_ft.py b/tests/hwsim/test_ap_ft.py
+index 2485288fc..736757ae6 100644
+--- a/tests/hwsim/test_ap_ft.py
++++ b/tests/hwsim/test_ap_ft.py
+@@ -1983,13 +1983,13 @@ def start_ft_eap(apdev, reauth=(None, None)):
+         aps.append(hostapd.add_ap(apdev[i], params))
+     return aps
+ 
+-def connect_ft_eap(dev, hapd):
++def connect_ft_eap(dev, hapd, identity="gpsk user"):
+     """FT initial mobility domain association with EAP"""
+     dev.flush_scan_cache()
+     dev.scan_for_bss(hapd.own_addr(), freq="2412")
+     hapd.dump_monitor()
+     id = dev.connect("test-ft", key_mgmt="FT-EAP", eap="GPSK",
+-                     identity="gpsk user",
++                     identity=identity,
+                      password="abcdefghijklmnop0123456789abcdef",
+                      bssid=hapd.own_addr(), scan_freq="2412", ieee80211w="2",
+                      ft_eap_pmksa_caching="1")
+@@ -2222,6 +2222,159 @@ def test_ap_ft_eap_reauth_no_msg4(dev, apdev):
+     for i in range(2):
+         check_reauth_new_association(dev[0], hapd)
+ 
++def check_key_lifetime(dev, params, low, high):
++    """Check TIE[KeyLifetime] in the last EAPOL-Key msg 3/4 of dev[0]"""
++    dev.relog()
++    lifetime = None
++    with open(os.path.join(params['logdir'], 'log0'), 'r') as f:
++        for l in f:
++            if "WPA: KeyLifetime in EAPOL-Key - hexdump" in l:
++                tie = binascii.unhexlify(l.split('): ')[1].strip().replace(' ', ''))
++                lifetime = struct.unpack('<I', tie[3:7])[0]
++    if lifetime is None or lifetime < low or lifetime > high:
++        raise Exception("Key lifetime %s, expected %d..%d" % (lifetime, low,
++                                                               high))
++
++def test_ap_ft_eap_reauth_key_lifetime(dev, apdev, params):
++    """FT-EAP and keys that expire with the EAP reauthentication period"""
++    hapd0, hapd1 = start_ft_eap(apdev, reauth=(6, 6))
++    for hapd in [hapd0, hapd1]:
++        hapd.set("skip_prune_assoc", "0")
++    addr = dev[0].own_addr()
++    id = connect_ft_eap(dev[0], hapd0)
++    start = time.time()
++    # The period of 6 seconds and 3 seconds to complete a reauthentication
++    check_key_lifetime(dev[0], params, 7, 9)
++    expiration = int(hapd0.get_pmksa(addr)['expiration'])
++    if expiration < 7 or expiration > 9:
++        raise Exception("Unexpected PMKSA lifetime %d" % expiration)
++
++    dev[0].set_network(id, "bssid", "any")
++    dev[0].scan_for_bss(hapd1.own_addr(), freq="2412")
++    auth = ft_roam_capture_auth(dev[0], hapd1)
++    # The STA leaves before a reauthentication can replace the keys
++    dev[0].request("DISCONNECT")
++    dev[0].wait_disconnected()
++    for hapd in [hapd0, hapd1]:
++        status = ft_replay_auth(hapd, auth)
++        if status != 0:
++            raise Exception("FT keys not accepted: status=%d" % status)
++
++    time.sleep(max(0, start + 12 - time.time()))
++    if hapd0.get_pmksa(addr):
++        raise Exception("PMKSA did not expire")
++    for hapd in [hapd0, hapd1]:
++        status = ft_replay_auth(hapd, auth)
++        if status != 53:
++            raise Exception("Expired FT keys used: status=%d" % status)
++
++    # The STA cannot use its own PMKSA either
++    if not dev[0].get_pmksa(hapd0.own_addr()):
++        raise Exception("No PMKSA in the STA")
++    dev[0].set_network(id, "bssid", hapd0.own_addr())
++    dev[0].dump_monitor()
++    dev[0].select_network(id, freq="2412")
++    wait_eap_connection(dev[0], hapd0)
++
++def test_ap_ft_eap_reauth_refused_after_ft(dev, apdev):
++    """FT-EAP and STA refused when the keys it roamed with need reauthentication"""
++    hapd0, hapd1 = start_ft_eap(apdev, reauth=(8, 8))
++    for hapd in [hapd0, hapd1]:
++        hapd.set("skip_prune_assoc", "0")
++    id = connect_ft_eap(dev[0], hapd0)
++    start = time.time()
++    time.sleep(4)
++    roam_ft_eap(dev[0], hapd1)
++    dev[0].set_network_quoted(id, "password",
++                              "ponmlkjihgfedcba0123456789abcdef")
++
++    # Reauthentication 8 seconds after the EAP authentication, not the roam
++    ev = dev[0].wait_event(["CTRL-EVENT-DISCONNECTED"],
++                           timeout=start + 10.5 - time.time())
++    if ev is None:
++        raise Exception("No reauthentication when the keys needed it")
++    if "reason=2" not in ev.split(' '):
++        raise Exception("STA not told to associate anew: " + ev)
++    ev = dev[0].wait_event(["CTRL-EVENT-EAP-FAILURE", "CTRL-EVENT-CONNECTED"],
++                           timeout=20)
++    if ev is None or "CTRL-EVENT-CONNECTED" in ev:
++        raise Exception("Refused STA connected: " + str(ev))
++    dev[0].request("DISCONNECT")
++
++def test_ap_ft_eap_reauth_key_lifetime_in_place(dev, apdev, params):
++    """FT-EAP, key lifetime, and EAP reauthentication in place"""
++    hapd0, hapd1 = start_ft_eap(apdev, reauth=(6, 6))
++    for hapd in [hapd0, hapd1]:
++        hapd.set("skip_prune_assoc", "0")
++    connect_ft_eap(dev[0], hapd0)
++    start = time.time()
++    # The PTK outlives the next reauthentication, which gives a new one
++    check_key_lifetime(dev[0], params, 7, 9)
++    for i in range(2):
++        check_reauth_in_place(dev[0], hapd0)
++        check_key_lifetime(dev[0], params, 7, 9)
++    if time.time() - start < 10:
++        raise Exception("Reauthentications too early")
++
++    # FT with keys from the last reauthentication, beyond the first ones
++    roam_ft_eap(dev[0], hapd1)
++    hwsim_utils.test_connectivity(dev[0], hapd1)
++    # Back at the R0KH, reauthenticated in place before the keys expire and
++    # not disconnected when the PMK-R1 used for the roam does
++    roam_ft_eap(dev[0], hapd0)
++    for i in range(2):
++        check_reauth_in_place(dev[0], hapd0)
++
++def test_ap_ft_eap_reauth_session_timeout(dev, apdev, params):
++    """FT-EAP, EAP reauthentication, and Session-Timeout"""
++    hapd = start_ft_eap(apdev, reauth=(10, None))[0]
++    hapd.set("skip_prune_assoc", "0")
++    addr = dev[0].own_addr()
++    connect_ft_eap(dev[0], hapd, identity="gpsk-user-session-timeout")
++    # Session-Timeout of 3 seconds, not the period of 10 seconds plus 5
++    check_key_lifetime(dev[0], params, 1, 3)
++    expiration = int(hapd.get_pmksa(addr)['expiration'])
++    if expiration > 3:
++        raise Exception("Unexpected PMKSA lifetime %d" % expiration)
++
++    # A STA that returns with PMKSA caching is authenticated anew, since the
++    # entry expires before a reauthentication could complete
++    dev[0].request("DISCONNECT")
++    dev[0].wait_disconnected()
++    dev[0].dump_monitor()
++    dev[0].request("RECONNECT")
++    wait_eap_connection(dev[0], hapd)
++    dev[0].request("DISCONNECT")
++
++def test_ap_ft_eap_reauth_after_pmksa_caching(dev, apdev):
++    """FT-EAP and EAP reauthentication after PMKSA caching"""
++    hapd = start_ft_eap(apdev, reauth=(10, None))[0]
++    hapd.set("skip_prune_assoc", "0")
++    connect_ft_eap(dev[0], hapd)
++    start = time.time()
++    dev[0].request("DISCONNECT")
++    dev[0].wait_disconnected()
++    time.sleep(4)
++    dev[0].dump_monitor()
++    dev[0].request("RECONNECT")
++    ev = dev[0].wait_event(["CTRL-EVENT-EAP-STARTED", "CTRL-EVENT-CONNECTED"],
++                           timeout=15)
++    if ev is None or "CTRL-EVENT-CONNECTED" not in ev:
++        raise Exception("PMKSA caching not used: " + str(ev))
++
++    # Reauthentication 10 seconds after the EAP authentication, not the return
++    ev = dev[0].wait_event(["CTRL-EVENT-EAP-STARTED",
++                            "CTRL-EVENT-DISCONNECTED"],
++                           timeout=start + 12 - time.time())
++    if ev is None or "CTRL-EVENT-EAP-STARTED" not in ev:
++        raise Exception("No reauthentication when the keys needed it: " +
++                        str(ev))
++    for event in ["CTRL-EVENT-EAP-SUCCESS", "WPA: Key negotiation completed"]:
++        ev = dev[0].wait_event([event, "CTRL-EVENT-DISCONNECTED"], timeout=5)
++        if ev is None or event not in ev:
++            raise Exception("Reauthentication failed, no %s: %s" % (event, ev))
++    hwsim_utils.test_connectivity(dev[0], hapd)
++
+ def test_ap_ft_eap_cui(dev, apdev):
+     """WPA2-EAP-FT AP with CUI"""
+     generic_ap_ft_eap(dev, apdev, vlan=False, cui=True)
+-- 
+2.47.3
+

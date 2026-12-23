@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 REV=5b156e272a0266ca6be0f394192bad42b0ff176c  # hostap main, 2026-10-01
-UP=2.13~git20261001 DEBVER=2.11-2 VER=2:2.13~git20261001-0+u6e38
+UP=2.13~git20261001 DEBVER=2.11-2 VER=2:2.13~git20261001-0+u6e39
 [ ! -e work ] || { echo "work exists; remove it first" >&2; exit 1; }
 mkdir work; mkdir -p out
 git clone -q https://w1.fi/hostap.git work/src
@@ -39,7 +39,10 @@ for p in no-pri-sec-switch-option rnr-6ghz-psd \
 	nr-ftm-responder fils-discovery-mbssid-present esp-probe-resp-only default-vlanid vlan-fdb-unpin \
 	eapol-logoff-restart nl80211-get-tsf time-adv-tsf mscs-scs vlan-file-keep \
 	dscp-policy-length sa-query-disassoc ft-delete-superseded-keys \
-	ft-first-sta-group-init ft-first-sta-group-init-test vlan-first-sta-group-init ft-mbssid-bigtk; do
+	ft-first-sta-group-init ft-first-sta-group-init-test vlan-first-sta-group-init ft-mbssid-bigtk \
+	ft-refused-sta-keys ft-eap-reauth-new-assoc ft-eap-rekey-failed ft-eap-reauth-r0kh ft-rrb-lifetime-cap \
+	ft-key-lifetime-remaining eap-reauth-key-lifetime eap-reauth-cached-keys eap-reauth-key-lifetime-test \
+	ft-eap-reauth-test-wait; do
 	cp $p.patch $D/patches/
 	echo $p.patch >> $D/patches/series
 done

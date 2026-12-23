@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 23 Dec 2026 17:19:15 +0200
+Subject: [PATCH] FT: Do not wrap a long PMK-R1 lifetime in RRB messages
+
+The remaining lifetime of a PMK-R1 that an R0KH sends to an R1KH is in a
+16-bit field, while the PMK-R0 lifetime is 1209600 seconds (14 days) by
+default. A longer lifetime was sent modulo 65536, so the R1KH used a
+shorter one it was not asked for, and a remaining lifetime that is an
+exact multiple of 65536 seconds arrived as 0, i.e., as no expiration.
+
+Send a lifetime that does not fit in the field as 65535 seconds.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/ap/wpa_auth_ft.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
+index 6d5c8f8b1..270275c02 100644
+--- a/src/ap/wpa_auth_ft.c
++++ b/src/ap/wpa_auth_ft.c
+@@ -4161,6 +4161,11 @@ static int wpa_ft_rrb_build_r0(const u8 *key, const size_t key_len,
+ 		expires_in = 1;
+ 	else
+ 		expires_in = 0;
++	/* The field has 16 bits: send a longer lifetime as the longest one
++	 * that fits, not as what remains after a wrap, which can be 0 for no
++	 * expiration. */
++	if (expires_in > 0xffff)
++		expires_in = 0xffff;
+ 	WPA_PUT_LE16(f_expires_in, expires_in);
+ 
+ 	if (pmk_r0->session_timeout > now.sec)
+-- 
+2.47.3
+
