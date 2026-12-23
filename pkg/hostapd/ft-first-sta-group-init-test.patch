@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pyry Kontio <pyry.kontio@drasa.eu>
+Date: Tue, 22 Dec 2026 20:41:45 -0800
+Subject: [PATCH] tests: Check group traffic after FT as the first STA
+
+Add an hwsim test: Roam to an unused BSS and verify connectivity
+before and after a second STA completes a full handshake there.
+
+Signed-off-by: Pyry Kontio <pyry.kontio@drasa.eu>
+---
+ tests/hwsim/test_ap_ft.py | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/tests/hwsim/test_ap_ft.py b/tests/hwsim/test_ap_ft.py
+index 5c35bf1e4..63933b80f 100644
+--- a/tests/hwsim/test_ap_ft.py
++++ b/tests/hwsim/test_ap_ft.py
+@@ -1606,6 +1606,37 @@ def test_ap_ft_sae_with_both_akms(dev, apdev):
+     run_roams(dev[0], apdev, hapd0, hapd, ssid, passphrase, sae=True,
+               sae_and_psk=True)
+ 
++def test_ap_ft_sae_first_sta(dev, apdev):
++    """Group traffic when the first STA joins a BSS using FT-SAE"""
++    check_sae_capab(dev[0])
++    check_sae_capab(dev[1])
++    ssid = "test-ft"
++    passphrase = "12345678"
++
++    params = ft_params1(ssid=ssid, passphrase=passphrase)
++    params['wpa_key_mgmt'] = "FT-SAE SAE"
++    hapd0 = hostapd.add_ap(apdev[0], params)
++    params = ft_params2(ssid=ssid, passphrase=passphrase)
++    params['wpa_key_mgmt'] = "FT-SAE SAE"
++    hapd1 = hostapd.add_ap(apdev[1], params)
++
++    netw = dev[0].connect(ssid, key_mgmt="FT-SAE", sae_password=passphrase,
++                          scan_freq="2412", bssid=hapd0.own_addr())
++    dev[0].set_network(netw, "bssid", "any")
++    if dev[0].get_status_field("bssid") != hapd0.own_addr():
++        raise Exception("Unexpected initial BSS")
++    dev[0].scan_for_bss(hapd1.own_addr(), freq=2412)
++    dev[0].roam(hapd1.own_addr())
++    hapd1.wait_sta()
++    if hapd1.get_sta(dev[0].own_addr())["auth_alg"] != "2":
++        raise Exception("Expected FT authentication")
++    hwsim_utils.test_connectivity(dev[0], hapd1)
++
++    dev[1].connect(ssid, key_mgmt="SAE", sae_password=passphrase,
++                   scan_freq="2412", bssid=hapd1.own_addr())
++    hwsim_utils.test_connectivity(dev[1], hapd1)
++    hwsim_utils.test_connectivity(dev[0], hapd1)
++
+ def test_ap_ft_sae_pmksa_caching(dev, apdev):
+     """WPA2-FT-SAE AP and PMKSA caching for initial mobility domain association"""
+     check_sae_capab(dev[0])
+-- 
+2.47.3
+

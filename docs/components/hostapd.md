@@ -10,7 +10,7 @@ The hostapd package the images run: a pinned upstream development snapshot, buil
 |---|---|
 | Upstream source | hostap `main` at commit `5b156e272a0266ca6be0f394192bad42b0ff176c` (newer than the 2.12 release: AP-side Wi-Fi QoS Management) |
 | Packaging | Debian's `wpa` 2.11-2 (experimental), fetched from snapshot.debian.org and checked against its SHA-256 |
-| Package version | `2:2.13~git20261001-0+u6e37` |
+| Package version | `2:2.13~git20261001-0+u6e38` |
 | Build profile | `pkg.wpa.nogui noudeb nodoc`, `nocheck`, without hostapd's testing options |
 | Extra features | `pkg/hostapd/hostapd.config`: RADIUS over TLS, proxy ARP, `prune_roamed_sta`, PASN, DPP 3, EAP-TEAP, PMKSA privacy, taxonomy, encrypted association, 802.11be, NAN USD, SQLite, epoll, syslog debug, robust AV |
 | Features of Debian's configuration | OWE, SAE-PK, Hotspot 2.0 and Interworking, among others |
@@ -24,7 +24,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 
 ## The patches
 
-47 patches in `pkg/hostapd/`, applied in the order `build.sh` lists them. 46 are ours, written for upstream submission; each patch's message says what and why. One is an upstream commit newer than the pinned snapshot.
+51 patches in `pkg/hostapd/`, applied in the order `build.sh` lists them. 48 are ours, written for upstream submission; each patch's message says what and why. One is an upstream commit newer than the pinned snapshot, and two (`ft-first-sta-group-init` and its test) are Pyry Kontio's from the hostap list.
 
 **Radio and discovery**
 
@@ -53,6 +53,9 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 | `anqp-neighbor-report` | The Neighbor Report ANQP-element: the network's BSSs, each with a preference, and on 2.4 and 5 GHz every 6 GHz BSS of the access point, whatever its SSID, with its SSID |
 | `ft-pmksa-xxkey` | An FT 4-way handshake keeps the key it took from a PMKSA cache entry, which a client returning to a stale association would otherwise replace mid-handshake |
 | `ft-delete-superseded-keys` | A client's fast transition keys from before its latest full authentication are deleted once it has shown that it has the new ones, instead of staying usable until they expire |
+| `ft-first-sta-group-init`, `ft-first-sta-group-init-test` | The group keys are made anew before the first client of a BSS gets them by fast transition, not after, when the next client joins and the first one would lose group frames |
+| `vlan-first-sta-group-init` | The same for each VLAN's group keys, as its first client is put in it: with 802.1X the VLAN is known only after the point where hostapd did this. The beacon key, which all VLANs share, is no longer replaced under them |
+| `ft-mbssid-bigtk` | A client that comes by fast transition to a nontransmitted BSS of a Multiple BSSID set gets the beacon key of the transmitting BSS, whose beacons it receives |
 | `sa-query-replace-assoc` | A client returning after the SA Query timed out starts a new association instead of being refused or disconnected |
 | `sa-query-disassoc` | When that new association is accepted, a protected Disassociation frame within the old one tells a client that still has the old keys, whose name someone else used, that the association has ended |
 

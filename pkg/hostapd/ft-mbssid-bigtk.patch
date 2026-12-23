@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Wed, 23 Dec 2026 12:57:46 +0200
+Subject: [PATCH] FT: BIGTK of the transmitting BSS for a STA in a
+ nontransmitting BSS
+
+The Beacon frames of a Multiple BSSID set are protected with the BIGTK of the
+transmitting BSS. The 4-way handshake gives a STA that one, but the FT
+Reassociation Response frame had the BIGTK of the nontransmitting BSS's own
+group, which is not used for anything: a STA that roamed to such a BSS with
+FT could not verify any Beacon frame.
+
+Use the group of the transmitting BSS, as ieee80211w_kde_add() does.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ src/ap/wpa_auth_ft.c          |  9 +++-
+ tests/hwsim/test_he_mbssid.py | 87 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 94 insertions(+), 2 deletions(-)
+
+diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
+index 81a8346c8..5df47fb6b 100644
+--- a/src/ap/wpa_auth_ft.c
++++ b/src/ap/wpa_auth_ft.c
+@@ -2416,13 +2416,18 @@ static u8 * wpa_ft_bigtk_subelem(struct wpa_state_machine *sm, size_t *len)
+ {
+ 	u8 *subelem, *pos;
+ 	struct wpa_authenticator *wpa_auth = sm->wpa_auth;
+-	struct wpa_group *gsm = wpa_auth->group;
+-	int idx = wpa_auth_join_bigtk_idx(sm, gsm);
++	struct wpa_group *gsm;
++	int idx;
+ 	size_t subelem_len;
+ 	const u8 *kek, *bigtk;
+ 	size_t kek_len;
+ 	size_t bigtk_len;
+ 
++	if (wpa_auth->conf.tx_bss_auth)
++		wpa_auth = wpa_auth->conf.tx_bss_auth;
++	gsm = wpa_auth->group;
++	idx = wpa_auth_join_bigtk_idx(sm, gsm);
++
+ 	if (wpa_key_mgmt_fils(sm->wpa_key_mgmt)) {
+ 		kek = sm->PTK.kek2;
+ 		kek_len = sm->PTK.kek2_len;
+diff --git a/tests/hwsim/test_he_mbssid.py b/tests/hwsim/test_he_mbssid.py
+index 386b84bbc..220777371 100644
+--- a/tests/hwsim/test_he_mbssid.py
++++ b/tests/hwsim/test_he_mbssid.py
+@@ -11,6 +11,7 @@ logger = logging.getLogger()
+ import hwsim_utils, hostapd
+ from wpasupplicant import WpaSupplicant
+ from utils import *
++from test_ap_ft import check_bigtk, ft_params1a, ft_params2a
+ 
+ def mbssid_create_cfg_file(apdev, params, mbssid=1):
+     hapd = hostapd.add_ap(apdev[0], {"ssid": "open"})
+@@ -424,6 +425,92 @@ def test_mbssid_beacon_prot_non_tx_then_tx(dev, apdev, params):
+     """HE AP MBSSID beacon protection with Association on non-Tx BSS followed by Tx BSS"""
+     run_mbssid_beacon_prot(dev, apdev, params, True)
+ 
++def test_he_ap_mbssid_ft_first_sta(dev, apdev, params):
++    """HE AP MBSSID and group keys when the first STA uses FT"""
++    run_mbssid_first_sta(dev, apdev, params, ft=True)
++
++def test_he_ap_mbssid_ft_vlan_first_sta(dev, apdev, params):
++    """HE AP MBSSID and group keys when the first STA uses FT and has a VLAN"""
++    run_mbssid_first_sta(dev, apdev, params, ft=True, vlan=True)
++
++def test_he_ap_mbssid_vlan_first_sta(dev, apdev, params):
++    """HE AP MBSSID and group keys when the first STA has a VLAN"""
++    run_mbssid_first_sta(dev, apdev, params, vlan=True)
++
++def run_mbssid_first_sta(dev, apdev, params, ft=False, vlan=False):
++    dev[0].flush_scan_cache()
++    accept = os.path.join(params['logdir'], 'first_sta.accept')
++    with open(accept, 'w') as acl:
++        acl.write(dev[0].own_addr() + " 1\n")
++    ft_conf = {"ft_psk_generate_local": "1", "ieee80211w": "2",
++               "beacon_prot": "1"}
++    if vlan:
++        ft_conf.update({"dynamic_vlan": "1", "accept_mac_file": accept})
++    conn = {"psk": "12345678", "key_mgmt": "FT-PSK", "ieee80211w": "2",
++            "beacon_prot": "1", "scan_freq": "2412"}
++    bssid = "00:03:7f:12:2a:01"
++
++    f, fname, ifname = mbssid_create_cfg_file(apdev, params)
++    psk_params = {"wpa": "2", "wpa_passphrase": "12345678",
++                  "wpa_pairwise": "CCMP", "wpa_key_mgmt": "WPA-PSK-SHA256",
++                  "ieee80211w": "2", "beacon_prot": "1"}
++    mbssid_write_bss_params(f, ifname, 0, psk_params)
++    mbssid_write_bss_params(f, ifname, 1)
++    conf = ft_params1a(passphrase="12345678")
++    conf.update(ft_conf)
++    for name, val in conf.items():
++        f.write("%s=%s\n" % (name, val))
++    f.close()
++    mbssid_dump_config(fname)
++
++    try:
++        if ft:
++            conf = ft_params2a(ssid="bss-1", passphrase="12345678")
++            conf.update(ft_conf)
++            hapd2 = hostapd.add_ap(apdev[1], conf)
++            dev[0].connect("bss-1", bssid=hapd2.own_addr(), **conn)
++            dev[0].set_network(0, "bssid", "any")
++        hapd, pid = mbssid_start_ap(dev, apdev, params, fname, ifname, None,
++                                    only_start_ap=True)
++        hapd1 = hostapd.Hostapd(ifname + "-1", bssidx=1)
++        subprocess.call(['ip', 'link', 'set', 'dev', 'br-lan', 'up'])
++
++        # The first STA in the set, in a nontransmitting BSS
++        if ft:
++            dev[0].scan_for_bss(bssid, freq=2412)
++            dev[0].roam(bssid)
++        else:
++            dev[0].connect("bss-1", **conn)
++        hapd1.wait_sta()
++        if hapd1.get_sta(dev[0].own_addr())["auth_alg"] != ("2" if ft else "0"):
++            raise Exception("Unexpected authentication algorithm")
++        check_bigtk(dev[0], hapd)
++
++        # The 4-way handshake in the same BSS and in the transmitting one
++        dev[1].connect("bss-1", **conn)
++        dev[2].connect("bss-0", psk="12345678", key_mgmt="WPA-PSK-SHA256",
++                       ieee80211w="2", beacon_prot="1", scan_freq="2412")
++        for i in range(3):
++            check_bigtk(dev[i], hapd)
++        iface = "brvlan1" if vlan else "br-lan"
++        hwsim_utils.test_connectivity(dev[0], hapd1, ifname2=iface)
++
++        # A rekey of the nontransmitting BSS does not replace the BIGTK
++        dev[1].dump_monitor()
++        if "OK" not in hapd1.request("REKEY_GTK"):
++            raise Exception("REKEY_GTK failed")
++        if dev[1].wait_event(["Group rekeying completed"], timeout=5) is None:
++            raise Exception("Group rekey not completed")
++        for i in range(3):
++            check_bigtk(dev[i], hapd)
++        hwsim_utils.test_connectivity(dev[0], hapd1, ifname2=iface)
++
++        hapd1.close_ctrl()
++        mbssid_stop_ap(hapd, pid)
++    finally:
++        subprocess.call(['ip', 'link', 'set', 'dev', apdev[0]['ifname'],
++                         'address', apdev[0]['bssid']])
++
+ def run_mbssid_beacon_prot(dev, apdev, params, non_tx_first):
+     check_sae_capab(dev[0])
+     check_sae_capab(dev[1])
+-- 
+2.47.3
+

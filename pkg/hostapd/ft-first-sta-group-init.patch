@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pyry Kontio <pyry.kontio@drasa.eu>
+Date: Tue, 22 Dec 2026 20:41:44 -0800
+Subject: [PATCH] FT: Initialize group keys before including the GTK in the FT
+ response
+
+If the first STA on a BSS arrives via FT, it receives the startup GTK
+without going through AUTHENTICATION2. A subsequent STA using the
+4-way handshake can then trigger the delayed first-station group key
+initialization and replace that GTK without distributing the
+new key to the first STA. As that happens, the first STA stops
+receiving group-addressed frames while unicast still works.
+
+Use the existing association helper to ensure group initialization
+before building the FT GTK subelement. Make it available
+independently of CONFIG_ENC_ASSOC since FT can be enabled without
+encrypted association support.
+
+Signed-off-by: Pyry Kontio <pyry.kontio@drasa.eu>
+---
+ src/ap/wpa_auth.c    | 40 ++++++++++++++++++++--------------------
+ src/ap/wpa_auth_ft.c |  6 ++++++
+ 2 files changed, 26 insertions(+), 20 deletions(-)
+
+diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
+index e54277124..5b78eb8d4 100644
+--- a/src/ap/wpa_auth.c
++++ b/src/ap/wpa_auth.c
+@@ -2911,6 +2911,26 @@ static void wpa_group_ensure_init(struct wpa_authenticator *wpa_auth,
+ }
+ 
+ 
++void wpa_auth_ensure_group_init(struct wpa_state_machine *sm)
++{
++#ifdef CONFIG_IEEE80211BE
++	int link_id;
++#endif /* CONFIG_IEEE80211BE */
++
++	if (!sm)
++		return;
++
++	wpa_group_ensure_init(sm->wpa_auth, sm->group);
++#ifdef CONFIG_IEEE80211BE
++	for_each_sm_auth(sm, link_id)
++		wpa_group_ensure_init(sm->mld_links[link_id].wpa_auth,
++				      sm->mld_links[link_id].wpa_auth->group);
++#endif /* CONFIG_IEEE80211BE */
++
++	return;
++}
++
++
+ SM_STATE(WPA_PTK, AUTHENTICATION2)
+ {
+ #ifdef CONFIG_IEEE80211BE
+@@ -8406,26 +8426,6 @@ bool wpa_auth_ap_sta_support_assoc_enc(struct wpa_state_machine *sm)
+ }
+ 
+ 
+-void wpa_auth_ensure_group_init(struct wpa_state_machine *sm)
+-{
+-#ifdef CONFIG_IEEE80211BE
+-	int link_id;
+-#endif /* CONFIG_IEEE80211BE */
+-
+-	if (!sm)
+-		return;
+-
+-	wpa_group_ensure_init(sm->wpa_auth, sm->group);
+-#ifdef CONFIG_IEEE80211BE
+-	for_each_sm_auth(sm, link_id)
+-		wpa_group_ensure_init(sm->mld_links[link_id].wpa_auth,
+-				      sm->mld_links[link_id].wpa_auth->group);
+-#endif /* CONFIG_IEEE80211BE */
+-
+-	return;
+-}
+-
+-
+ u8 * wpa_auth_write_assoc_resp_eppke(struct wpa_state_machine *sm,
+ 				     u8 *pos, size_t max_len, bool is_ml)
+ {
+diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
+index 5b3b0eef2..81a8346c8 100644
+--- a/src/ap/wpa_auth_ft.c
++++ b/src/ap/wpa_auth_ft.c
+@@ -2668,6 +2668,12 @@ u8 * wpa_sm_write_assoc_resp_ies(struct wpa_state_machine *sm, u8 *pos,
+ 
+ 	/* Fast BSS Transition Information */
+ 	if (auth_alg == WLAN_AUTH_FT) {
++		/*
++		 * FT skips AUTHENTICATION2. Initialize the group keys before
++		 * delivering the GTK so that a subsequent 4-way handshake does
++		 * not replace it without notifying this STA.
++		 */
++		wpa_auth_ensure_group_init(sm);
+ 		subelem = wpa_ft_gtk_subelem(sm, &subelem_len, reassoc,
+ 					     vlan_id);
+ 		if (!subelem) {
+-- 
+2.47.3
+
