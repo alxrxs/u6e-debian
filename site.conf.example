@@ -43,9 +43,11 @@ BT_POWERED=1
 # host RAM the NSS firmware takes for its shapers at boot, for good; unset,
 # none. U6E_PCC=1: load u6e-pcc and create its mirror device mirror.0;
 # registering it keeps every DNS connection on the CPU, and it stays loaded
-# until the next boot.
+# until the next boot. ATH11K_ATF=0: the radios' firmware without airtime
+# fairness.
 #NSS_SHAPERS=4
 #U6E_PCC=1
+#ATH11K_ATF=0
 # Optional: the Wi-Fi controller u6e-agent streams the AP's Wi-Fi state to
 # (host:port), and the controller's Ed25519 public key (64 hex digits), which
 # the agent pins: a plain value, not a secret; it also makes the OCE IP subnet

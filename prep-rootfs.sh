@@ -1113,12 +1113,19 @@ rm -rf modstage
 # come from a pool that holds one interface shaper and about 410 classes on
 # its own; NSS_SHAPERS (site.conf, experimental) gives it that many MB of
 # host RAM more, for good, through qos_mem_size. Unset, it gets none.
+# ATH11K_ATF (site.conf, experimental) sets ath11k's atf, which the radios'
+# firmware reads when it starts: 0 turns its airtime fairness off.
 shapers=
 if [ -n "${NSS_SHAPERS:-}" ]; then
 	[[ $NSS_SHAPERS =~ ^[1-9][0-9]*$ ]] || { echo "NSS_SHAPERS must be a whole number of MB, 1 or more" >&2; exit 1; }
 	shapers="options qca-nss-drv qos_mem_size=$NSS_SHAPERS"
 fi
-printf '%s\n' 'options ath11k nss_offload=1 frame_mode=2' 'options qca-dwmac-nss ifname=lan fw_if=1 fw_csum=1' \
+atf=
+if [ -n "${ATH11K_ATF:-}" ]; then
+	[[ $ATH11K_ATF =~ ^[01]$ ]] || { echo "ATH11K_ATF must be 0 or 1" >&2; exit 1; }
+	atf=" atf=$ATH11K_ATF"
+fi
+printf '%s\n' "options ath11k nss_offload=1 frame_mode=2$atf" 'options qca-dwmac-nss ifname=lan fw_if=1 fw_csum=1' \
 	${shapers:+"$shapers"} 'blacklist ath11k_ahb' 'blacklist ath11k_pci' > $RF/etc/modprobe.d/u6e-nss.conf
 # The OpenWrt wireless stack makes no default interface (a station vif
 # taken through NSS offload hangs the NSS core); add each radio's as an AP.

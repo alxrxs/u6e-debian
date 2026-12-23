@@ -243,16 +243,19 @@ The tools in `test/` drive a separate Linux machine with a Wi-Fi card. See [Test
 
 ## Experimental settings
 
-These are under test. They change what an image does, so an image built without them does none of this. Both are off unless set.
+These are under test. They change what an image does, so an image built without them does none of this. Each is off unless set.
 
 | Setting | What it does |
 |---|---|
 | `NSS_SHAPERS=<MB>` | Gives the NSS firmware that many MB of host RAM for its shapers at boot (`qca-nss-drv qos_mem_size`), kept until the next boot. A whole number, 1 or more. |
 | `U6E_PCC=1` | Has `u6e-nss` create the NSS mirror device `mirror.0` and load `u6e-pcc`, so a client capture can copy a client's offloaded traffic without taking it off the offload. |
+| `ATH11K_ATF=0` | Loads `ath11k` with `atf=0`, so the radios' firmware runs without airtime fairness. `1` sets it on explicitly; unset, the driver's default (on) applies. |
 
 **`NSS_SHAPERS`.** On its own, the firmware's shaper pool holds one interface shaper and about 410 classes, and refuses a second shaper tree. A client limited in both directions needs two trees (its BSS's and the uplink's), so per-client limits in both directions need `NSS_SHAPERS`. Every MB comes out of the access point's own RAM. Unset, the firmware gets no host RAM for its shapers. See [u6e-shaper](../pkg/u6e-shaper/README.md).
 
 **`U6E_PCC`.** Loading the module costs every access point something, whether a capture runs or not: while it is registered, ECM keeps every DNS (port 53) connection on the CPU; registering drops every connection from the hardware once; and it cannot be unloaded, because ECM holds it until the next boot. Unset, the module is in the image but nothing loads it and no mirror device is created. See [u6e-capture](../pkg/u6e-capture/README.md).
+
+**`ATH11K_ATF`.** A BSS on the QCN9074 with a sleeping client holds its group frames and sends them in bursts, seconds late, so broadcasts reach sleeping clients late or not at all. Airtime fairness is one suspect: the firmware reads `atf` when it starts, so only an image that sets it can test it. See [NSS](components/nss.md).
 
 ## Applying changes
 
