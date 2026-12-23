@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Thu, 24 Dec 2026 01:56:49 +0200
+Subject: [PATCH] wifi: mac80211: convert group frames to unicast only within
+ their VLAN
+
+multicast_to_unicast sends a group frame to each station of the interface.
+On an AP_VLAN interface those are the stations of the VLAN. With
+NL80211_EXT_FEATURE_VLAN_OFFLOAD, all VLANs' group frames are sent on the
+AP interface, tagged, and every station of the BSS is on it, so each frame
+went to the stations of all VLANs: the device sends a unicast frame to its
+station whatever the tag. It also does so for a station that is not yet
+authorized, which the path with software encapsulation would not.
+
+Convert a frame only for the authorized stations of its VLAN.
+
+This makes the conversion usable on ath11k with NSS offload, where it is
+needed: the QCN9074's firmware sends exactly one group frame after a DTIM
+beacon while a station of the BSS sleeps and discards those that have waited
+for 5 seconds. A station's unicast frames are not affected.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ net/mac80211/tx.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/net/mac80211/tx.c b/net/mac80211/tx.c
+index 5a5bc7d..d72b7a8 100644
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -4571,8 +4571,17 @@ ieee80211_convert_to_unicast(struct sk_buff *skb, struct net_device *dev,
+ 	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
+ 	struct ieee80211_local *local = sdata->local;
+ 	const struct ethhdr *eth = (struct ethhdr *)skb->data;
++	const struct vlan_ethhdr *veth = (void *)skb->data;
++	bool vlan_offload = sdata->vif.type == NL80211_IFTYPE_AP &&
++			    wiphy_ext_feature_isset(local->hw.wiphy,
++						    NL80211_EXT_FEATURE_VLAN_OFFLOAD);
+ 	struct sta_info *sta, *first = NULL;
+ 	struct sk_buff *cloned_skb;
++	u16 vlan_id = 0;
++
++	if (vlan_offload && veth->h_vlan_proto == htons(ETH_P_8021Q) &&
++	    skb->len >= VLAN_ETH_HLEN)
++		vlan_id = ntohs(veth->h_vlan_TCI) & VLAN_VID_MASK;
+ 
+ 	rcu_read_lock();
+ 
+@@ -4580,6 +4589,14 @@ ieee80211_convert_to_unicast(struct sk_buff *skb, struct net_device *dev,
+ 		if (sdata != sta->sdata)
+ 			/* AP-VLAN mismatch */
+ 			continue;
++		/* With VLAN offload the VLANs share the AP interface, and the
++		 * device sends a unicast frame to its station whatever the
++		 * tag and whether or not the station is authorized.
++		 */
++		if (vlan_offload &&
++		    (sta->sta.vlan_id != vlan_id ||
++		     !test_sta_flag(sta, WLAN_STA_AUTHORIZED)))
++			continue;
+ 		if (unlikely(ether_addr_equal(eth->h_source, sta->sta.addr)))
+ 			/* do not send back to source */
+ 			continue;
+-- 
+2.47.3
+

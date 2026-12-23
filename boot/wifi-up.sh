@@ -73,9 +73,7 @@ qos_map_set=8,1,18,3,20,3,22,3,24,4,26,4,28,4,30,4,32,4,34,4,36,4,38,4,40,5,44,6
 # values, no available airtime among them (pkg/hostapd/esp-probe-resp-only.patch).
 # qos_map_set: RFC 8325's DSCP to user priority mapping (CS6/CS7 stay best
 # effort), so clients mark their uplink the way the network does.
-# Each VLAN's group frames reach its clients under that VLAN's group key; no
-# multicast_to_unicast, which copies a frame to every client of the BSS,
-# whatever its VLAN. bridge_hairpin: the bridge sends a client's group frames
+# bridge_hairpin: the bridge sends a client's group frames
 # back out its own interface to the other clients there, so clients on one BSS
 # find each other (no ap_isolate). No proxy_arp: it needs ap_isolate. No wpa_strict_rekey: a group rekey on every
 # departure (dozens an hour) has to wake every client, and sleeping phones
@@ -359,6 +357,9 @@ radio_lines() { # <band>
 # requests and u6e-qos (pkg/u6e-qos), on qos_mgmt_socket, gives its matching
 # downlink frames, offloaded ones too, the DSCP the radio's DSCP-to-TID table
 # (backports/patches/0187, 0207) maps to the user priority asked for.
+# multicast_to_unicast, on the QCN9074's bands: its firmware sends one group
+# frame per DTIM beacon while a client sleeps and drops what waits 5 s. Each
+# client gets its own VLAN's frames (backports/patches/0212).
 bss_extra() { # <band> <kind> <BSS number on the radio>
 	echo wpa_deny_ptk0_rekey=1
 	if [ "$1" != 24 ]; then
@@ -372,9 +373,9 @@ bss_extra() { # <band> <kind> <BSS number on the radio>
 		printf 'rnr=1\ndtim_period=1\n'
 		[ "$2" = psk-mab ] ||
 			printf 'supported_rates=60 90 120 180 240 360 480 540\nbasic_rates=60 120 240\n' ;;
-	5) printf 'rnr=1\ndtim_period=3\n' ;;
+	5) printf 'rnr=1\ndtim_period=3\nmulticast_to_unicast=1\n' ;;
 	6)
-		printf 'dtim_period=3\nmember_of_colocated_6ghz_ess=1\n'
+		printf 'dtim_period=3\nmulticast_to_unicast=1\nmember_of_colocated_6ghz_ess=1\n'
 		# In a Multiple BSSID set only the transmitted BSS sends FILS Discovery.
 		[ "${WIFI_6_MBSSID:-0}" != 1 ] || [ "$3" = 0 ] &&
 			echo fils_discovery_max_interval=20 ;;

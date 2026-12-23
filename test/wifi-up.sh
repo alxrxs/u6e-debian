@@ -53,6 +53,14 @@ for b in 24 5 6; do
 		grep -E '^(ieee80211[dh]|local_pwr_constraint|spectrum_mgmt_required)=' | sort | xargs)"
 done
 
+# Only the QCN9074's bands: its firmware holds group frames for sleeping clients.
+for b in 24 5 6; do
+	bss=$(conf $b <<<"$example" | grep -cE '^(interface|bss)=')
+	[ $b != 24 ] || bss=0
+	check "multicast_to_unicast on every BSS of wlan$b" "$bss" \
+		"$(conf $b <<<"$example" | grep -c '^multicast_to_unicast=1')"
+done
+
 # td <kind> [<options>]: that SSID's transition disable setting on 5 GHz.
 td() {
 	render "WIFI_SSIDS=('ssid-a|$1|5|42|${2:-}')" 'WIFI_HS20_DOMAINS=example.org' \
