@@ -122,7 +122,7 @@ Further BSSs get locally administered BSSIDs derived from the radio's address. A
 
 Multicast and broadcast (mDNS, SSDP, ARP, IPv6 neighbor discovery) reach every client of a VLAN, and a client's broadcasts reach the other clients on its network. Nothing is isolated, proxied or snooped, so AirPlay and HomeKit devices find each other.
 
-- **Group frames go per VLAN.** Each VLAN's group frames reach its clients under that VLAN's own group key. On 5 and 6 GHz, ARP, IPv4 and IPv6 group frames go to each client of the VLAN as unicast instead (`multicast_to_unicast`): the QCN9074's firmware sends one group frame per DTIM beacon while a client of the BSS sleeps and drops those that have waited 5 seconds, so sleeping clients would miss most broadcasts.
+- **Group frames go per VLAN.** Each VLAN's group frames reach its clients under that VLAN's own group key. ARP, IPv4 and IPv6 group frames go to each client of the VLAN as unicast instead (`multicast_to_unicast`). On 5 and 6 GHz the QCN9074's firmware sends one group frame per DTIM beacon while a client of the BSS sleeps and drops those that have waited 5 seconds, so sleeping clients would miss most broadcasts. On every band a group frame is sent once and never retried, so clients with a weak signal would miss some.
 - **Clients on one BSS hear each other.** `bridge_hairpin` has the bridge send a client's group frames back out of its own interface to the other clients there. There is no `ap_isolate` and no proxy ARP.
 - **The bridges do not snoop.** See [Configuration](configuration.md#client-vlans).
 
