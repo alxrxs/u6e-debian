@@ -101,7 +101,7 @@ Since no BSS interface is in a bridge, fast roaming needs one more setting: host
 - A `sae` client's password carries its SSID's VLAN (`sae_password=…|vlanid=<id>`), so it is tagged like a RADIUS-assigned one.
 - An `owe` client, which has no password, gets its SSID's VLAN from `default_vlanid=<id>` (our `pkg/hostapd/default-vlanid.patch`): the VLAN of every station that gets none from RADIUS or a password. It is tagged the same way.
 - `ent` and `psk-mab` SSIDs require a VLAN from RADIUS (`dynamic_vlan=2`); a client without one is refused.
-- Group frames go out per VLAN under the VLAN's group key. On 5 and 6 GHz `multicast_to_unicast` has mac80211 send the ARP, IPv4 and IPv6 ones to each authorized client of the VLAN as unicast.
+- Group frames go out per VLAN under the VLAN's group key. `multicast_to_unicast` has mac80211 send the ARP, IPv4 and IPv6 ones to each authorized client of the VLAN as unicast.
 - `bridge_hairpin` lets a client's group frames reach the other clients of its own BSS and VLAN.
 
 ## What it means for the rest of the system
@@ -128,4 +128,4 @@ Since no BSS interface is in a bridge, fast roaming needs one more setting: host
 | `backports/patches/0212-wifi-mac80211-convert-group-frames-to-unicast-only-w.patch` | mac80211 converts a group frame to unicast only for the authorized stations of its VLAN |
 | `pkg/hostapd/vlan-offload-8021q.patch` | 802.1Q interfaces, binding by VLAN ID, per-VLAN group keys, no unicast flooding, static FDB entries |
 | `pkg/hostapd/default-vlanid.patch` | `default_vlanid`: the VLAN of a station that gets none from RADIUS or a password |
-| `boot/wifi-up.sh` | VLAN files, `sae` VLAN passwords, `owe` default VLANs, `dynamic_vlan`, multicast-to-unicast on 5 and 6 GHz, hairpin |
+| `boot/wifi-up.sh` | VLAN files, `sae` VLAN passwords, `owe` default VLANs, `dynamic_vlan`, multicast-to-unicast, hairpin |
