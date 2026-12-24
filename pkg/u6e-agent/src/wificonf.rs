@@ -89,7 +89,8 @@ const FILE_KEYS: [&str; 28] = [
 /// BSS settings hostapd reads from its configuration at each use, so a `SET`
 /// takes effect with no other step than rebuilding the beacon: bss_load.c
 /// rereads the period and the averaging at every update, beacon.c the DTIM
-/// period and the FILS Discovery intervals at every beacon build,
+/// period, the FILS Discovery intervals and `multicast_to_unicast` at every
+/// beacon build,
 /// ieee802_11.c `rnr` and `max_listen_interval` per frame, ieee802_11_shared.c
 /// the time zone per Probe Response frame, and sta_info.c and
 /// drv_callbacks.c the inactivity and low-ACK settings per station (hostapd
@@ -97,12 +98,13 @@ const FILE_KEYS: [&str; 28] = [
 /// them: both deauthenticate every station, or re-key the group without
 /// telling the stations (see apply.rs). `time_advertisement` is not one: its
 /// refresh starts with the BSS.
-const IN_PLACE: [&str; 10] = [
+const IN_PLACE: [&str; 11] = [
     "bss_load_update_period",
     "chan_util_avg_period",
     "dtim_period",
     "fils_discovery_max_interval",
     "fils_discovery_min_interval",
+    "multicast_to_unicast",
     "rnr",
     "max_listen_interval",
     "ap_max_inactivity",
@@ -796,6 +798,21 @@ pub mod tests {
                 ("wlan5", "dtim_period", "1", "3"),
                 ("wlan5-1", "bss_load_update_period", "60", "50"),
             ]
+        );
+    }
+
+    /// Whether a BSS's group frames go out as unicast changes in place.
+    #[test]
+    fn multicast_to_unicast_is_set_in_place() {
+        let off = edit(WLAN5, "multicast_to_unicast=1", "multicast_to_unicast=0");
+        assert_eq!(
+            verdict5(&off),
+            Class::InPlace(vec![Set {
+                iface: "wlan5".into(),
+                key: "multicast_to_unicast".into(),
+                value: "0".into(),
+                old: "1".into(),
+            }])
         );
     }
 

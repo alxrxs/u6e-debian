@@ -94,7 +94,7 @@ With `CONFIG_KEY` set and a controller with `[configs]`, the controller can chan
 
 | Change | How it is applied |
 |---|---|
-| BSS settings hostapd rereads at each use (BSS load period, DTIM, FILS Discovery, RNR, inactivity and low-ACK limits) | Set in place on the running hostapd, then the beacons are rebuilt |
+| BSS settings hostapd rereads at each use (BSS load period, DTIM, FILS Discovery, multicast-to-unicast, RNR, inactivity and low-ACK limits) | Set in place on the running hostapd, then the beacons are rebuilt |
 | A new channel or width | A channel switch announced over 5 beacons |
 | A DFS channel that needs a radar check first | A restart of `u6e-wifi`, whose hostapd runs the check off the air (a minute, ten on weather-radar channels) |
 | A new power alone | Set through nl80211 |
