@@ -14,22 +14,20 @@ Use the group of the transmitting BSS, as ieee80211w_kde_add() does.
 
 Assisted-by: Claude:claude-opus-5-6
 ---
- src/ap/wpa_auth_ft.c          |  9 +++-
+ src/ap/wpa_auth_ft.c          |  6 ++-
  tests/hwsim/test_he_mbssid.py | 87 +++++++++++++++++++++++++++++++++++
- 2 files changed, 94 insertions(+), 2 deletions(-)
+ 2 files changed, 92 insertions(+), 1 deletion(-)
 
 diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
-index 81a8346c8..5df47fb6b 100644
+index 30a179dd1..0be25568d 100644
 --- a/src/ap/wpa_auth_ft.c
 +++ b/src/ap/wpa_auth_ft.c
-@@ -2416,13 +2416,18 @@ static u8 * wpa_ft_bigtk_subelem(struct wpa_state_machine *sm, size_t *len)
+@@ -2412,12 +2412,16 @@ static u8 * wpa_ft_bigtk_subelem(struct wpa_state_machine *sm, size_t *len)
  {
  	u8 *subelem, *pos;
  	struct wpa_authenticator *wpa_auth = sm->wpa_auth;
 -	struct wpa_group *gsm = wpa_auth->group;
--	int idx = wpa_auth_join_bigtk_idx(sm, gsm);
 +	struct wpa_group *gsm;
-+	int idx;
  	size_t subelem_len;
  	const u8 *kek, *bigtk;
  	size_t kek_len;
@@ -38,7 +36,6 @@ index 81a8346c8..5df47fb6b 100644
 +	if (wpa_auth->conf.tx_bss_auth)
 +		wpa_auth = wpa_auth->conf.tx_bss_auth;
 +	gsm = wpa_auth->group;
-+	idx = wpa_auth_join_bigtk_idx(sm, gsm);
 +
  	if (wpa_key_mgmt_fils(sm->wpa_key_mgmt)) {
  		kek = sm->PTK.kek2;

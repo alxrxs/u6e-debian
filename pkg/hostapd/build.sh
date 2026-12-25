@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 REV=5b156e272a0266ca6be0f394192bad42b0ff176c  # hostap main, 2026-10-01
-UP=2.13~git20261001 DEBVER=2.11-2 VER=2:2.13~git20261001-0+u6e41
+UP=2.13~git20261001 DEBVER=2.11-2 VER=2:2.13~git20261001-0+u6e42
 [ ! -e work ] || { echo "work exists; remove it first" >&2; exit 1; }
 mkdir work; mkdir -p out
 git clone -q https://w1.fi/hostap.git work/src
@@ -23,9 +23,9 @@ sed -i '/^Bump-DEFAULT_BSS_MAX_COUNT-to-1000.patch$/d; /^CVE-2024-5290-lib_engin
 	/^upstream-fixes\/0001-nl80211-add-extra-ies-only-if-allowed-by-driver.patch$/d;
 	/^0014-sae_pk_gen-needs-random_get_bytes-wpa_key_mgmt_txt-w.patch$/d;
 	/^systemd-add-reload-support.patch$/d; /^wpa_service_netdev.patch$/d' $D/patches/series
-# Our patches, in the order they apply; docs/components/hostapd.md says what each does, its message also why. Three are
-# upstream's, newer than REV: eapol-logoff-restart (77d1229c5), ft-pmf-separate-sm (2c5e9972e) and
-# ft-pmf-sa-query (8254a37a0).
+# Our patches, in the order they apply; docs/components/hostapd.md says what each does, its message also why. Four are
+# upstream's, newer than REV: eapol-logoff-restart (77d1229c5), ft-pmf-separate-sm (2c5e9972e),
+# ft-pmf-sa-query (8254a37a0) and gtk-rekey-defer (6be3d1e31).
 for p in no-pri-sec-switch-option rnr-6ghz-psd \
 	btm-query-candidates rrm-link-measurement-responder dscp-policy-fixes \
 	nr-mobility-domain esp-element anqp-neighbor-report fils-req-params-length \
@@ -34,7 +34,7 @@ for p in no-pri-sec-switch-option rnr-6ghz-psd \
 	mbo-cell-pref-optional wmm-downlink-medium-time \
 	openssl-keep-pending-tls-data radius-tls-stream-framing \
 	rnr-member-colocated-6ghz-ess mbssid-nontx-mde vlan-br-port-attrs \
-	sa-query-replace-assoc nl80211-sta-dump-mac gtk-rekey-join bss-load-unchanged nl80211-sta-vlan-get \
+	sa-query-replace-assoc nl80211-sta-dump-mac bss-load-unchanged nl80211-sta-vlan-get \
 	nl80211-spurious-link-id assoc-resp-implicit-ack ft-pmksa-xxkey openssl-pkcs11-on-demand \
 	roam-prune wpa-deny-ptk0-ptk-valid mbssid-aid-pool vlan-offload-8021q ft-iface \
 	nr-ftm-responder fils-discovery-mbssid-present esp-probe-resp-only default-vlanid vlan-fdb-unpin \
@@ -43,9 +43,9 @@ for p in no-pri-sec-switch-option rnr-6ghz-psd \
 	ft-first-sta-group-init ft-first-sta-group-init-test vlan-first-sta-group-init ft-mbssid-bigtk \
 	ft-refused-sta-keys ft-eap-reauth-new-assoc ft-eap-rekey-failed ft-eap-reauth-r0kh ft-rrb-lifetime-cap \
 	ft-key-lifetime-remaining eap-reauth-key-lifetime eap-reauth-cached-keys eap-reauth-key-lifetime-test \
-	ft-eap-reauth-test-wait gtk-rekey-join-ft \
+	ft-eap-reauth-test-wait \
 	group-key-link-up group-key-link-up-test group-rekey-sta-freed group-rekey-sta-freed-test \
-	ft-pmf-separate-sm ft-pmf-sa-query; do
+	ft-pmf-separate-sm ft-pmf-sa-query gtk-rekey-defer; do
 	cp $p.patch $D/patches/
 	echo $p.patch >> $D/patches/series
 done

@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fabrice Derepas <fabrice.derepas@canonical.com>
+Date: Fri, 4 Dec 2026 17:39:25 +0100
+Subject: [PATCH] AP: Defer GTK rekey triggered by EAPOL-Key Request
+
+When an associated station sends an EAPOL-Key Request frame asking for
+GTK rekeying, wpa_receive() calls wpa_rekey_gtk() synchronously and then
+continues to touch the station's state machine (sm):
+
+	wpa_rekey_gtk(wpa_get_primary_auth(wpa_auth), NULL);
+	...
+	os_free(sm->last_rx_eapol_key);
+	sm->last_rx_eapol_key = os_memdup(data, data_len);
+	...
+	wpa_sm_step(sm);
+
+If the receiving station already has sm->Disconnect set when it sends the
+request, the synchronous rekey frees that very sm before wpa_receive()
+returns:
+
+  wpa_rekey_gtk() -> wpa_rekey_all_groups() -> wpa_group_sm_step() ->
+  wpa_group_setkeys() -> wpa_group_update_sta() -> wpa_sm_step(sm) ->
+  SM_STATE(WPA_PTK, DISCONNECT) -> wpa_sta_disconnect() -> (driver glue)
+  ap_sta_disconnect() -> ap_sta_disconnect_common() ->
+  wpa_auth_sta_deinit() -> pending_deinit -> wpa_free_sta_sm()
+
+wpa_free_sta_sm() releases sm with bin_clear_free(). After
+wpa_rekey_gtk() returns, wpa_receive() still dereferences the freed sm:
+it passes sm->last_rx_eapol_key to os_free(), writes the new value and
+other fields back into sm, and runs wpa_sm_step(sm) on it. This is a
+use-after-free of sm. Because bin_clear_free() zeroes sm before freeing
+it, the re-read sm->last_rx_eapol_key is normally NULL (so the os_free()
+is a no-op), but it becomes a double free if the freed chunk has already
+been reused; either way the state machine is used after it is released.
+
+The precondition -- a still-associated station whose sm->Disconnect is
+already set -- is reachable, but only through a specific sequence, and
+this part is established by source analysis, not reproduced:
+wpa_group_fatal_failure() (entered when the driver rejects the group key
+in wpa_group_setkeysdone()) marks every associated station with
+Disconnect = true via wpa_group_disconnect_cb() without stepping them.
+While the group stays in WPA_GROUP_FATAL_FAILURE, wpa_group_sm_step()
+does nothing, so no sm is freed yet. If the operator then reloads the
+configuration with an unchanged, explicit config_id -- which retains the
+existing stations instead of flushing them and re-runs group
+initialization via wpa_reconfig() -- the group is revived while such a
+station survives with Disconnect still set. A GTK-rekey EAPOL-Key
+Request from that station (with no rekey already in process) then runs
+the free chain above under wpa_receive().
+
+This cannot be triggered purely over the air on a healthy AP: it
+requires the prior driver group-key install failure and
+config_id-preserving reload above, after which an associated station
+holding a valid PTK can trigger the free with an authenticated
+EAPOL-Key Request.
+
+Fix this by deferring the GTK rekey to the eloop instead of running it
+synchronously from wpa_receive(), mirroring wpa_auth_rekey_gtk(). The
+rekey (and any resulting station teardown) then runs from a clean eloop
+context that does not hold a pointer to sm. The eloop_cancel_timeout()
+already present just above this branch de-duplicates the deferred rekey
+(same handler and data), so repeated requests within one eloop iteration
+do not stack, and wpa_deinit() cancels the same timeout on teardown so
+the callback cannot outlive wpa_auth.
+
+Found with AWP (https://github.com/canonical/awp).
+
+Fixes: b37c3fbad4a4 ("hostapd: Add config_id parameter")
+Assisted-by: Claude:Opus5.5 Frama-C
+Signed-off-by: Fabrice Derepas <fabrice.derepas@canonical.com>
+(cherry picked from commit 6be3d1e31aae493a02cb88ea59f021a45d7f8a00)
+---
+ src/ap/wpa_auth.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
+index fdc7d15e8..bbd25eb8b 100644
+--- a/src/ap/wpa_auth.c
++++ b/src/ap/wpa_auth.c
+@@ -2023,8 +2023,10 @@ void wpa_receive(struct wpa_authenticator *wpa_auth,
+ 				wpa_auth_logger(wpa_auth, NULL, LOGGER_DEBUG,
+ 						"skip new GTK rekey - already in process");
+ 			else
+-				wpa_rekey_gtk(wpa_get_primary_auth(wpa_auth),
+-					      NULL);
++				eloop_register_timeout(
++					0, 0, wpa_rekey_gtk,
++					wpa_get_primary_auth(wpa_auth),
++					NULL);
+ 		}
+ 	} else {
+ 		/* Do not allow the same key replay counter to be reused. */
+-- 
+2.47.3
+

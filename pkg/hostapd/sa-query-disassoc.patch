@@ -28,8 +28,8 @@ from the driver.
 Assisted-by: Claude:claude-opus-5-6
 ---
  src/ap/ieee802_11.c        | 25 ++++++++++----
- tests/hwsim/test_ap_pmf.py | 69 ++++++++++++++++++++++++++++++++++++++
- 2 files changed, 88 insertions(+), 6 deletions(-)
+ tests/hwsim/test_ap_pmf.py | 70 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 89 insertions(+), 6 deletions(-)
 
 diff --git a/src/ap/ieee802_11.c b/src/ap/ieee802_11.c
 index 15e83194d..42d3574bb 100644
@@ -68,10 +68,18 @@ index 15e83194d..42d3574bb 100644
  		/* The STA no longer has the previous association, so end it
  		 * here: this association then gets a new driver STA entry and
 diff --git a/tests/hwsim/test_ap_pmf.py b/tests/hwsim/test_ap_pmf.py
-index 468f7a49f..f61885fe2 100644
+index 06e93d4d2..589f34807 100644
 --- a/tests/hwsim/test_ap_pmf.py
 +++ b/tests/hwsim/test_ap_pmf.py
-@@ -1347,6 +1347,75 @@ def test_ap_pmf_sa_query_timeout(dev, apdev):
+@@ -16,6 +16,7 @@ import hostapd
+ from utils import *
+ from wlantest import Wlantest
+ from wpasupplicant import WpaSupplicant
++from test_ap_ft import ft_params1, ft_params2
+ from test_eap_proto import rx_msg, tx_msg, proxy_msg
+ 
+ @remote_compatible
+@@ -1346,6 +1347,75 @@ def test_ap_pmf_sa_query_timeout(dev, apdev):
      if ev is not None:
          raise Exception("Unexpected disconnection after reconnection seen")
  
