@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Fri, 25 Dec 2026 11:13:07 +0200
+Subject: [PATCH] AP: Fix a group rekey that starts during a pending one
+
+When a group rekey was started while a Group Key Handshake for a previous
+one was pending, the reply of the STA to the older group msg 1/2 was taken
+as a confirmation of the new keys, which were not sent to the STA. Once
+taken into use, the STA could not decrypt group addressed frames until the
+next rekey. In addition, the new keys replaced the ones that were still in
+use, both in hostapd and in the STAs that had received them.
+
+Do not accept a reply to the older message and send the new keys in place
+of it. This does not count as another attempt. Replace the keys that are
+not yet in use.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ src/ap/wpa_auth.c          | 40 +++++++++++++++++---------
+ src/ap/wpa_auth_i.h        |  1 +
+ tests/hwsim/test_ap_psk.py | 58 ++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 86 insertions(+), 13 deletions(-)
+
+diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
+index bbd25eb8b..aa472a777 100644
+--- a/src/ap/wpa_auth.c
++++ b/src/ap/wpa_auth.c
+@@ -6123,6 +6123,7 @@ static void wpa_group_gtk_init(struct wpa_authenticator *wpa_auth,
+ 	group->GM_igtk = 5;
+ 	group->GN_bigtk = 6;
+ 	group->GM_bigtk = 7;
++	group->tx_gtk = 0;
+ 	/* GTK[GN] = CalcGTK() */
+ 	wpa_gtk_update(wpa_auth, group);
+ }
+@@ -6175,13 +6176,20 @@ static int wpa_group_update_sta(struct wpa_state_machine *sm, void *ctx)
+ 	}
+ 	if (sm->GUpdateStationKeys) {
+ 		/*
+-		 * This should not really happen, so add a debug log entry.
+-		 * Since we clear the GKeyDoneStations before the loop, the
+-		 * station needs to be counted here anyway.
++		 * Another rekey started while waiting for group msg 2/2. That
++		 * would not confirm the new keys, so do not accept it anymore
++		 * and send the new keys instead, within the same attempt. Since
++		 * we clear the GKeyDoneStations before the loop, the station
++		 * needs to be counted here anyway.
+ 		 */
+ 		wpa_auth_logger(wpa_auth, wpa_auth_get_spa(sm),
+ 				LOGGER_DEBUG,
+-				"GUpdateStationKeys was already set when marking station for GTK rekeying");
++				"GTK rekeying started during a pending Group Key Handshake");
++		wpa_replay_counter_mark_invalid(sm->key_replay, NULL);
++		eloop_cancel_timeout(wpa_send_eapol_timeout, ELOOP_ALL_CTX, sm);
++		if (sm->GTimeoutCtr > 0)
++			sm->GTimeoutCtr--;
++		sm->TimeoutEvt = true;
+ 	}
+ 
+ 	/* Do not rekey GTK/IGTK when STA is in WNM-Sleep Mode */
+@@ -6342,15 +6350,19 @@ static int wpa_group_update_gtk(struct wpa_authenticator *wpa_auth,
+ {
+ 	int tmp;
+ 
+-	tmp = group->GM;
+-	group->GM = group->GN;
+-	group->GN = tmp;
+-	tmp = group->GM_igtk;
+-	group->GM_igtk = group->GN_igtk;
+-	group->GN_igtk = tmp;
+-	tmp = group->GM_bigtk;
+-	group->GM_bigtk = group->GN_bigtk;
+-	group->GN_bigtk = tmp;
++	/* If the keys with GN are not yet in use, replace them instead of the
++	 * ones that are */
++	if (group->tx_gtk == group->GN) {
++		tmp = group->GM;
++		group->GM = group->GN;
++		group->GN = tmp;
++		tmp = group->GM_igtk;
++		group->GM_igtk = group->GN_igtk;
++		group->GN_igtk = tmp;
++		tmp = group->GM_bigtk;
++		group->GM_bigtk = group->GN_bigtk;
++		group->GN_bigtk = tmp;
++	}
+ 	/* "GKeyDoneStations = GNoStations" is done in more robust way by
+ 	 * counting the STAs that are marked with GUpdateStationKeys instead of
+ 	 * including all STAs that could be in not-yet-completed state. */
+@@ -6405,6 +6417,8 @@ static int wpa_group_config_group_keys(struct wpa_authenticator *wpa_auth,
+ 			     group->GTK[group->GN - 1], group->GTK_len,
+ 			     KEY_FLAG_GROUP_TX_DEFAULT) < 0)
+ 		ret = -1;
++	else
++		group->tx_gtk = group->GN;
+ 
+ 	alg = wpa_cipher_to_alg(conf->group_mgmt_cipher);
+ 	len = wpa_cipher_key_len(conf->group_mgmt_cipher);
+diff --git a/src/ap/wpa_auth_i.h b/src/ap/wpa_auth_i.h
+index e552275ce..3f2d67d80 100644
+--- a/src/ap/wpa_auth_i.h
++++ b/src/ap/wpa_auth_i.h
+@@ -231,6 +231,7 @@ struct wpa_group {
+ 	u8 BIGTK[2][WPA_IGTK_MAX_LEN];
+ 	int GN_igtk, GM_igtk;
+ 	int GN_bigtk, GM_bigtk;
++	int tx_gtk; /* Key ID of the GTK in use, 0 = none */
+ 	bool bigtk_set;
+ 	bool bigtk_configured;
+ 	/* Number of references except those in struct wpa_group->next */
+diff --git a/tests/hwsim/test_ap_psk.py b/tests/hwsim/test_ap_psk.py
+index 0f69c0751..068dfd95a 100644
+--- a/tests/hwsim/test_ap_psk.py
++++ b/tests/hwsim/test_ap_psk.py
+@@ -547,6 +547,64 @@ def test_ap_wpa2_strict_rekey_interface_down(dev, apdev):
+     hapd.wait_sta()
+     hwsim_utils.test_connectivity(dev[0], hapd)
+ 
++def run_ap_wpa2_gtk_rekey_overlap(dev, apdev, extra=None):
++    ssid = "test-wpa2-psk"
++    passphrase = 'qwertyuiop'
++    params = hostapd.wpa2_params(ssid=ssid, passphrase=passphrase)
++    if extra:
++        params.update(extra)
++    hapd = hostapd.add_ap(apdev[0], params)
++    for i in range(2):
++        dev[i].connect(ssid, psk=passphrase, scan_freq="2412")
++        hapd.wait_sta(addr=dev[i].own_addr())
++    for count in range(2, 4):
++        # The replies to the first rekeys do not confirm the last one
++        for i in range(count):
++            if "OK" not in hapd.request("REKEY_GTK"):
++                raise Exception("REKEY_GTK failed")
++        for i in range(2):
++            ev = dev[i].wait_event(["CTRL-EVENT-DISCONNECTED"], timeout=0.5)
++            if ev is not None:
++                raise Exception("Unexpected disconnection")
++        if hapd.get_mib()["hostapdWPAGroupState"] != "2":
++            raise Exception("New GTK not taken into use")
++        for i in range(2):
++            hwsim_utils.test_connectivity(dev[i], hapd)
++
++def test_ap_wpa2_gtk_rekey_overlap(dev, apdev):
++    """WPA2-PSK AP and GTK rekeys during a pending one"""
++    run_ap_wpa2_gtk_rekey_overlap(dev, apdev)
++
++def test_ap_wpa2_gtk_rekey_overlap_no_retries(dev, apdev):
++    """WPA2-PSK AP and GTK rekeys during a pending one without retries"""
++    run_ap_wpa2_gtk_rekey_overlap(dev, apdev,
++                                  {"wpa_disable_eapol_key_retries": "1"})
++
++def test_ap_wpa2_gtk_rekey_overlap_key_in_use(dev, apdev):
++    """WPA2-PSK AP and the GTK in use with another rekey during a pending one"""
++    ssid = "test-wpa2-psk"
++    passphrase = 'qwertyuiop'
++    params = hostapd.wpa2_params(ssid=ssid, passphrase=passphrase)
++    hapd = hostapd.add_ap(apdev[0], params)
++    for i in range(2):
++        dev[i].connect(ssid, psk=passphrase, scan_freq="2412")
++        hapd.wait_sta(addr=dev[i].own_addr())
++    # dev[1] does not confirm the new keys
++    dev[1].set("disable_eapol_g2_tx", "1")
++    for i in range(2):
++        dev[0].dump_monitor()
++        if "OK" not in hapd.request("REKEY_GTK"):
++            raise Exception("REKEY_GTK failed")
++        ev = dev[0].wait_event(["Group rekeying completed"], timeout=2)
++        if ev is None:
++            raise Exception("GTK rekey timed out")
++        if hapd.get_mib()["hostapdWPAGroupState"] != "1":
++            raise Exception("GTK rekey not pending")
++        hwsim_utils.test_connectivity(dev[0], hapd)
++    dev[1].wait_disconnected(timeout=10)
++    dev[1].request("REMOVE_NETWORK all")
++    hwsim_utils.test_connectivity(dev[0], hapd)
++
+ def test_ap_wpa2_gtk_rekey_failure(dev, apdev):
+     """WPA2-PSK AP and GTK rekey failure"""
+     ssid = "test-wpa2-psk"
+-- 
+2.47.3
+
