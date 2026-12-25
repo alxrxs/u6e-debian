@@ -19,6 +19,11 @@ has deleted that PTK and discards the frame. Do not send it when there is
 no PTK or when the authentication (FT, EPPKE, IEEE 802.1X) has already
 replaced it, since the frame would then reach the new association.
 
+Send it only once: when the request is repeated before the STA has
+acknowledged the response to it, the driver no longer has the old PTK, and
+a second frame would be sent unprotected and disconnect the STA that is
+associating.
+
 Clear WLAN_STA_PENDING_DISASSOC_CB first. It can be left from a
 disassociation after which the STA came back (e.g., when it roamed to
 another BSS of the same hostapd process and back with FT), and the TX
@@ -27,15 +32,15 @@ from the driver.
 
 Assisted-by: Claude:claude-opus-5-6
 ---
- src/ap/ieee802_11.c        | 25 ++++++++++----
- tests/hwsim/test_ap_pmf.py | 70 ++++++++++++++++++++++++++++++++++++++
- 2 files changed, 89 insertions(+), 6 deletions(-)
+ src/ap/ieee802_11.c        |  28 ++++++--
+ tests/hwsim/test_ap_pmf.py | 127 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 149 insertions(+), 6 deletions(-)
 
 diff --git a/src/ap/ieee802_11.c b/src/ap/ieee802_11.c
-index 15e83194d..42d3574bb 100644
+index 15e83194d..c5db5ec88 100644
 --- a/src/ap/ieee802_11.c
 +++ b/src/ap/ieee802_11.c
-@@ -8373,12 +8373,25 @@ static void handle_assoc(struct hostapd_data *hapd,
+@@ -8373,12 +8373,28 @@ static void handle_assoc(struct hostapd_data *hapd,
  	if ((sta->flags & WLAN_STA_MFP) && sta->sa_query_timed_out) {
  		wpa_printf(MSG_DEBUG, "Allowing %sassociation after timed out "
  			   "SA Query procedure", reassoc ? "re" : "");
@@ -50,9 +55,12 @@ index 15e83194d..42d3574bb 100644
 +		 * association has ended (IEEE Std 802.11-2024, 11.3.5.3 k and
 +		 * 11.3.5.5 j). An unprotected frame would be received by the
 +		 * STA that is now trying to associate, so send this only while
-+		 * that PTK is in use; these authentication algorithms have
-+		 * replaced it before the association. */
-+		if (wpa_auth_pairwise_set(sta->wpa_sm) &&
++		 * that PTK is in use: not again if this request is repeated
++		 * before the response to it has been acknowledged, and not after
++		 * these authentication algorithms, which have replaced it before
++		 * the association. */
++		if ((sta->flags & WLAN_STA_ASSOC) &&
++		    wpa_auth_pairwise_set(sta->wpa_sm) &&
 +		    sta->auth_alg != WLAN_AUTH_FT &&
 +		    sta->auth_alg != WLAN_AUTH_EPPKE &&
 +		    sta->auth_alg != WLAN_AUTH_802_1X) {
@@ -68,7 +76,7 @@ index 15e83194d..42d3574bb 100644
  		/* The STA no longer has the previous association, so end it
  		 * here: this association then gets a new driver STA entry and
 diff --git a/tests/hwsim/test_ap_pmf.py b/tests/hwsim/test_ap_pmf.py
-index 06e93d4d2..589f34807 100644
+index 06e93d4d2..93c36c5c8 100644
 --- a/tests/hwsim/test_ap_pmf.py
 +++ b/tests/hwsim/test_ap_pmf.py
 @@ -16,6 +16,7 @@ import hostapd
@@ -79,7 +87,7 @@ index 06e93d4d2..589f34807 100644
  from test_eap_proto import rx_msg, tx_msg, proxy_msg
  
  @remote_compatible
-@@ -1346,6 +1347,75 @@ def test_ap_pmf_sa_query_timeout(dev, apdev):
+@@ -1346,6 +1347,132 @@ def test_ap_pmf_sa_query_timeout(dev, apdev):
      if ev is not None:
          raise Exception("Unexpected disconnection after reconnection seen")
  
@@ -150,6 +158,63 @@ index 06e93d4d2..589f34807 100644
 +
 +    dev[0].wait_connected()
 +    hapd.wait_sta(wait_4way_hs=True)
++    hwsim_utils.test_connectivity(dev[0], hapd)
++
++def test_ap_pmf_sa_query_timeout_repeated_req(dev, apdev):
++    """Association request repeated before the ACK after SA Query timeout"""
++    ssid = "test-pmf-required"
++    params = hostapd.wpa2_params(ssid=ssid, passphrase="12345678")
++    params["wpa_key_mgmt"] = "WPA-PSK-SHA256"
++    params["ieee80211w"] = "2"
++    params["assoc_sa_query_max_timeout"] = "100"
++    params["assoc_sa_query_retry_timeout"] = "50"
++    hapd = hostapd.add_ap(apdev[0], params)
++    dev[0].connect(ssid, psk="12345678", ieee80211w="2",
++                   key_mgmt="WPA-PSK-SHA256", proto="WPA2",
++                   scan_freq="2412")
++    hapd.wait_sta(wait_4way_hs=True)
++    if "OK" not in dev[0].request("DROP_SA"):
++        raise Exception("DROP_SA failed")
++    dev[0].dump_monitor()
++    hapd.dump_monitor()
++    hapd.set("ext_mgmt_frame_handling", "1")
++    dev[0].request("REASSOCIATE")
++
++    # Forward everything up to the response that accepts the association
++    rx = "MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame="
++    accepted = None
++    for i in range(60):
++        ev = hapd.wait_event(["MGMT-RX", "MGMT-TX-STATUS"], timeout=5)
++        if ev is None:
++            break
++        if "MGMT-TX-STATUS" in ev:
++            f = ev.split(' ')
++            buf = [x for x in f if x.startswith("buf=")][0][4:]
++            status = "MGMT_TX_STATUS_PROCESS " + " ".join(f[1:4])
++            if buf[0:2] in ["10", "30"] and buf[52:56] == "0000":
++                accepted = status
++                break
++            hapd.request(status)
++            continue
++        frame = ev.split(' ')[1]
++        if frame[0:2] in ["00", "20"]:
++            req = frame
++        hapd.request(rx + frame)
++    if accepted is None:
++        raise Exception("Association not accepted")
++
++    # The same request again before the response has been acknowledged
++    if "OK" not in hapd.request(rx + req):
++        raise Exception("MGMT_RX_PROCESS failed")
++    time.sleep(0.1)
++    hapd.request(accepted)
++    hapd.set("ext_mgmt_frame_handling", "0")
++    ev = dev[0].wait_event(["CTRL-EVENT-CONNECTED",
++                            "CTRL-EVENT-DISCONNECTED"], timeout=5)
++    if ev is None:
++        raise Exception("Timeout on connection")
++    if "CTRL-EVENT-DISCONNECTED" in ev:
++        raise Exception("Disconnected during the association: " + ev)
 +    hwsim_utils.test_connectivity(dev[0], hapd)
 +
  def mac80211_read_key(keydir):
