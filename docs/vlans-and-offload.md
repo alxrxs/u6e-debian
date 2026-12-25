@@ -65,7 +65,7 @@ A driver that advertises `NL80211_EXT_FEATURE_VLAN_OFFLOAD` keeps every station 
 
 It also keeps each VLAN's group keys apart. The group keys of a BSS and of all its VLANs are installed on the BSS interface and all use Key IDs 1 and 2, so a new key replaces only the key of the same VLAN with the same Key ID. A BSS with two VLANs therefore holds up to six group keys, and all of them are installed again after a firmware recovery. (`backports/patches/0210`)
 
-The key for group-addressed management frames (IGTK) is not kept per VLAN: hostapd gives each VLAN its own, but mac80211 sends such a frame once, under the IGTK installed last, so only that VLAN's clients can verify it.
+The keys for group-addressed management frames (IGTK) and for Beacon frames (BIGTK) are not kept per VLAN: such a frame is sent once for the whole BSS, so hostapd gives all its VLANs the same ones (`vlan-igtk` and `mgmt-group-keys-delay` in [hostapd](components/hostapd.md#the-patches)). A client can therefore forge a group-addressed management frame, such as a Deauthentication, to clients in other VLANs of its BSS.
 
 The Layer 2 Update frame mac80211 sends when a station is authorized, which tells the wired network where the station now is, carries the station's VLAN tag, so it reaches the VLAN's 802.1Q interface and from there the VLAN's bridge and the uplink; untagged on the BSS interface, it reached no bridge, and the access point the station left never learned that it had roamed. (`backports/patches/0208`)
 

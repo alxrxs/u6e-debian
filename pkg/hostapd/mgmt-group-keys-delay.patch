@@ -1,0 +1,618 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Fri, 25 Dec 2026 10:47:18 +0200
+Subject: [PATCH] AP: Use a new IGTK and BIGTK only after all STAs have them
+
+A new IGTK and BIGTK were taken into use once the default VLAN had
+completed its group rekey. If all STAs are in other VLANs, that was before
+any of them had the keys, and they had to discard Beacon frames until they
+had completed the Group Key Handshake. The STAs in the nontransmitted BSSs
+of a Multiple BSSID set did not get a new BIGTK of the transmitted BSS at
+all before the next rekey of their own BSS.
+
+Take the new keys into use five seconds after having started to send them.
+By then, each STA has either completed the Group Key Handshake or been
+disconnected with the default number of attempts, so there is no need to
+keep track of the STAs and none of them can delay this. Rekey the
+nontransmitted BSSs together with the transmitted BSS.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ src/ap/wpa_auth.c             | 177 ++++++++++++++++++++++------------
+ src/ap/wpa_auth_ft.c          |   6 +-
+ src/ap/wpa_auth_i.h           |   8 +-
+ tests/hwsim/test_ap_vlan.py   |  94 +++++++++++++++++-
+ tests/hwsim/test_he_mbssid.py |  93 ++++++++++++++++++
+ 5 files changed, 312 insertions(+), 66 deletions(-)
+
+diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
+index 66fcf0eca..6ff3a2c6c 100644
+--- a/src/ap/wpa_auth.c
++++ b/src/ap/wpa_auth.c
+@@ -54,6 +54,7 @@ static void wpa_sm_call_step(void *eloop_ctx, void *timeout_ctx);
+ static void wpa_group_sm_step(struct wpa_authenticator *wpa_auth,
+ 			      struct wpa_group *group);
+ static void wpa_group_sm_step_links(struct wpa_state_machine *sm);
++static void wpa_use_mgmt_group_keys(void *eloop_ctx, void *timeout_ctx);
+ static void wpa_request_new_ptk(struct wpa_state_machine *sm);
+ static int wpa_group_config_group_keys(struct wpa_authenticator *wpa_auth,
+ 				       struct wpa_group *group);
+@@ -531,11 +532,26 @@ static void wpa_rekey_gmk(void *eloop_ctx, void *timeout_ctx)
+ }
+ 
+ 
++/* The BSS that sends the Beacon frames for the STAs of a BSS, i.e., the
++ * transmitted BSS in case of a Multiple BSSID set */
++static struct wpa_authenticator *
++wpa_auth_beacon_auth(struct wpa_authenticator *wpa_auth)
++{
++	if (wpa_auth->conf.tx_bss_auth && wpa_auth->conf.beacon_prot)
++		return wpa_auth->conf.tx_bss_auth;
++	return wpa_auth;
++}
++
++
+ static void wpa_rekey_all_groups(struct wpa_authenticator *wpa_auth)
+ {
+ 	struct wpa_group *group, *next;
+ 
+ 	wpa_auth_logger(wpa_auth, NULL, LOGGER_DEBUG, "rekeying GTK");
++	if (!eloop_is_timeout_registered(wpa_use_mgmt_group_keys, wpa_auth,
++					 NULL))
++		eloop_register_timeout(WPA_MGMT_GROUP_KEYS_DELAY, 0,
++				       wpa_use_mgmt_group_keys, wpa_auth, NULL);
+ 	group = wpa_auth->group;
+ 	while (group) {
+ 		wpa_printf(MSG_DEBUG, "GTK rekey start for authenticator ("
+@@ -601,6 +617,15 @@ static int wpa_rekey_all_groups_cb(struct wpa_authenticator *wpa_auth,
+ #endif /* CONFIG_IEEE80211BE */
+ 
+ 
++static int wpa_rekey_nontx_bss_cb(struct wpa_authenticator *wpa_auth, void *ctx)
++{
++	if (wpa_auth != ctx && wpa_auth_beacon_auth(wpa_auth) == ctx &&
++	    wpa_auth->group->wpa_group_state != WPA_GROUP_GTK_INIT)
++		wpa_rekey_all_groups(wpa_auth);
++	return 0;
++}
++
++
+ static void wpa_rekey_gtk(void *eloop_ctx, void *timeout_ctx)
+ {
+ 	struct wpa_authenticator *wpa_auth = eloop_ctx;
+@@ -624,12 +649,15 @@ static void wpa_rekey_gtk(void *eloop_ctx, void *timeout_ctx)
+ 		 * with group key handshake. */
+ 		wpa_auth_for_each_auth(wpa_auth, wpa_rekey_all_groups_cb,
+ 				       wpa_auth->mld_addr);
+-	} else {
++	} else
++#endif /* CONFIG_IEEE80211BE */
++	{
+ 		wpa_rekey_all_groups(wpa_auth);
++		/* The STAs in the nontransmitted BSSs need the new BIGTK */
++		if (wpa_auth->non_tx_beacon_prot)
++			wpa_auth_for_each_auth(wpa_auth, wpa_rekey_nontx_bss_cb,
++					       wpa_auth);
+ 	}
+-#else /* CONFIG_IEEE80211BE */
+-	wpa_rekey_all_groups(wpa_auth);
+-#endif /* CONFIG_IEEE80211BE */
+ 
+ 	if (wpa_auth->conf.wpa_group_rekey) {
+ 		eloop_register_timeout(wpa_auth->conf.wpa_group_rekey,
+@@ -971,6 +999,7 @@ void wpa_deinit(struct wpa_authenticator *wpa_auth)
+ #endif /* CONFIG_IEEE80211BE */
+ 
+ 	eloop_cancel_timeout(wpa_rekey_gmk, wpa_auth, NULL);
++	eloop_cancel_timeout(wpa_use_mgmt_group_keys, wpa_auth, NULL);
+ 	eloop_cancel_timeout(wpa_rekey_gtk, wpa_auth, NULL);
+ 
+ 	pmksa_cache_auth_deinit(wpa_auth->pmksa);
+@@ -2781,7 +2810,7 @@ static void wpa_group_ensure_init(struct wpa_authenticator *wpa_auth,
+ 		struct wpa_group *tx_group =
+ 			wpa_auth->conf.tx_bss_auth->group;
+ 		tx_group->bigtk_set = false;
+-		tx_group->bigtk_configured = false;
++		tx_group->tx_bigtk = 0;
+ 	}
+ 
+ 	/*
+@@ -2802,6 +2831,10 @@ static void wpa_group_ensure_init(struct wpa_authenticator *wpa_auth,
+ 		group->reject_4way_hs_for_entropy = false;
+ 	}
+ 
++	/* No STA has the previous keys, so use the new ones immediately */
++	if (!group->vlan_id)
++		eloop_cancel_timeout(wpa_use_mgmt_group_keys, wpa_auth, NULL);
++
+ 	if (wpa_group_init_gmk_and_counter(wpa_auth, group) < 0 ||
+ 	    wpa_group_update_gtk(wpa_auth, group) < 0 ||
+ 	    wpa_group_config_group_keys(wpa_auth, group) < 0) {
+@@ -4395,7 +4428,7 @@ static u8 * ieee80211w_kde_add(struct wpa_state_machine *sm, u8 *pos)
+ 
+ 	igtk.keyid[0] = gsm->GN_igtk;
+ 	igtk.keyid[1] = 0;
+-	if (gsm->wpa_group_state != WPA_GROUP_SETKEYSDONE ||
++	if (gsm->tx_igtk != gsm->GN_igtk ||
+ 	    wpa_auth_get_seqnum(sm->wpa_auth, NULL, gsm->GN_igtk, rsc) < 0)
+ 		os_memset(igtk.pn, 0, sizeof(igtk.pn));
+ 	else
+@@ -4426,7 +4459,7 @@ static u8 * ieee80211w_kde_add(struct wpa_state_machine *sm, u8 *pos)
+ 
+ 	bigtk.keyid[0] = gsm->GN_bigtk;
+ 	bigtk.keyid[1] = 0;
+-	if (gsm->wpa_group_state != WPA_GROUP_SETKEYSDONE ||
++	if (gsm->tx_bigtk != gsm->GN_bigtk ||
+ 	    wpa_auth_get_seqnum(wpa_auth, NULL, gsm->GN_bigtk, rsc) < 0)
+ 		os_memset(bigtk.pn, 0, sizeof(bigtk.pn));
+ 	else
+@@ -4548,7 +4581,8 @@ void wpa_auth_ml_get_key_info(struct wpa_authenticator *a,
+ 	info->igtk = gsm->IGTK[gsm->GN_igtk - 4];
+ 	info->igtk_len = wpa_cipher_key_len(a->conf.group_mgmt_cipher);
+ 
+-	if (rekey || wpa_auth_get_seqnum(a, NULL, gsm->GN_igtk, rsc) < 0)
++	if (gsm->tx_igtk != gsm->GN_igtk ||
++	    wpa_auth_get_seqnum(a, NULL, gsm->GN_igtk, rsc) < 0)
+ 		os_memset(info->ipn, 0, sizeof(info->ipn));
+ 	else
+ 		os_memcpy(info->ipn, rsc, sizeof(info->ipn));
+@@ -4564,7 +4598,8 @@ void wpa_auth_ml_get_key_info(struct wpa_authenticator *a,
+ 	info->bigtkidx = gsm->GN_bigtk;
+ 	info->bigtk = gsm->BIGTK[gsm->GN_bigtk - 6];
+ 
+-	if (rekey || wpa_auth_get_seqnum(a, NULL, gsm->GN_bigtk, rsc) < 0)
++	if (gsm->tx_bigtk != gsm->GN_bigtk ||
++	    wpa_auth_get_seqnum(a, NULL, gsm->GN_bigtk, rsc) < 0)
+ 		os_memset(info->bipn, 0, sizeof(info->bipn));
+ 	else
+ 		os_memcpy(info->bipn, rsc, sizeof(info->bipn));
+@@ -6117,7 +6152,7 @@ static void wpa_group_gtk_init(struct wpa_authenticator *wpa_auth,
+ 	group->GM_igtk = 5;
+ 	group->GN_bigtk = 6;
+ 	group->GM_bigtk = 7;
+-	group->tx_gtk = 0;
++	group->tx_gtk = group->tx_igtk = group->tx_bigtk = 0;
+ 	/* GTK[GN] = CalcGTK() */
+ 	wpa_gtk_update(wpa_auth, group);
+ }
+@@ -6282,7 +6317,10 @@ int wpa_wnmsleep_igtk_subelem(struct wpa_state_machine *sm, u8 *pos)
+ 	*pos++ = 2 + 6 + len;
+ 	WPA_PUT_LE16(pos, gsm->GN_igtk);
+ 	pos += 2;
+-	if (wpa_auth_get_seqnum(sm->wpa_auth, NULL, gsm->GN_igtk, pos) != 0)
++	if (gsm->tx_igtk != gsm->GN_igtk)
++		os_memset(pos, 0, 6);
++	else if (wpa_auth_get_seqnum(sm->wpa_auth, NULL, gsm->GN_igtk, pos) !=
++		 0)
+ 		return 0;
+ 	pos += 6;
+ 
+@@ -6321,7 +6359,9 @@ int wpa_wnmsleep_bigtk_subelem(struct wpa_state_machine *sm, u8 *pos)
+ 	*pos++ = 2 + 6 + len;
+ 	WPA_PUT_LE16(pos, gsm->GN_bigtk);
+ 	pos += 2;
+-	if (wpa_auth_get_seqnum(wpa_auth, NULL, gsm->GN_bigtk, pos) != 0)
++	if (gsm->tx_bigtk != gsm->GN_bigtk)
++		os_memset(pos, 0, 6);
++	else if (wpa_auth_get_seqnum(wpa_auth, NULL, gsm->GN_bigtk, pos) != 0)
+ 		return 0;
+ 	pos += 6;
+ 
+@@ -6344,15 +6384,19 @@ static int wpa_group_update_gtk(struct wpa_authenticator *wpa_auth,
+ {
+ 	int tmp;
+ 
+-	/* If the keys with GN are not yet in use, replace them instead of the
+-	 * ones that are */
++	/* If a key with GN is not yet in use, replace it instead of the one that
++	 * is */
+ 	if (group->tx_gtk == group->GN) {
+ 		tmp = group->GM;
+ 		group->GM = group->GN;
+ 		group->GN = tmp;
++	}
++	if (group->tx_igtk == group->GN_igtk) {
+ 		tmp = group->GM_igtk;
+ 		group->GM_igtk = group->GN_igtk;
+ 		group->GN_igtk = tmp;
++	}
++	if (group->tx_bigtk == group->GN_bigtk) {
+ 		tmp = group->GM_bigtk;
+ 		group->GM_bigtk = group->GN_bigtk;
+ 		group->GN_bigtk = tmp;
+@@ -6397,64 +6441,73 @@ skip_update:
+ }
+ 
+ 
+-static int wpa_group_config_group_keys(struct wpa_authenticator *wpa_auth,
+-				       struct wpa_group *group)
++/* Configure the current IGTK and, if this BSS sends Beacon frames, BIGTK to the
++ * driver if they are not yet in use */
++static int wpa_auth_config_mgmt_group_keys(struct wpa_authenticator *wpa_auth)
+ {
+ 	struct wpa_auth_config *conf = &wpa_auth->conf;
+-	int ret = 0;
+-	enum wpa_alg alg;
+-	size_t len;
++	struct wpa_group *group = wpa_auth->group;
++	enum wpa_alg alg = wpa_cipher_to_alg(conf->group_mgmt_cipher);
++	size_t len = wpa_cipher_key_len(conf->group_mgmt_cipher);
+ 
+-	if (wpa_auth_set_key(wpa_auth, group->vlan_id,
+-			     wpa_cipher_to_alg(conf->wpa_group),
+-			     broadcast_ether_addr, group->GN,
+-			     group->GTK[group->GN - 1], group->GTK_len,
+-			     KEY_FLAG_GROUP_TX_DEFAULT) < 0)
+-		ret = -1;
+-	else
+-		group->tx_gtk = group->GN;
++	if (wpa_auth_pmf_enabled(conf) && group->tx_igtk != group->GN_igtk) {
++		if (wpa_auth_set_key(wpa_auth, 0, alg, broadcast_ether_addr,
++				     group->GN_igtk,
++				     group->IGTK[group->GN_igtk - 4], len,
++				     KEY_FLAG_GROUP_TX_DEFAULT) < 0)
++			return -1;
++		group->tx_igtk = group->GN_igtk;
++	}
+ 
+-	/* All VLANs use the IGTK and BIGTK of the default VLAN */
+-	if (group->vlan_id)
+-		return ret;
++	if (!conf->tx_bss_auth && group->bigtk_set &&
++	    group->tx_bigtk != group->GN_bigtk) {
++		if (wpa_auth_set_key(wpa_auth, 0, alg, broadcast_ether_addr,
++				     group->GN_bigtk,
++				     group->BIGTK[group->GN_bigtk - 6], len,
++				     KEY_FLAG_GROUP_TX_DEFAULT) < 0)
++			return -1;
++		group->tx_bigtk = group->GN_bigtk;
++	}
+ 
+-	alg = wpa_cipher_to_alg(conf->group_mgmt_cipher);
+-	len = wpa_cipher_key_len(conf->group_mgmt_cipher);
++	return 0;
++}
+ 
+-	if (wpa_auth_pmf_enabled(conf) && ret == 0 &&
+-	    wpa_auth_set_key(wpa_auth, group->vlan_id, alg,
+-			     broadcast_ether_addr, group->GN_igtk,
+-			     group->IGTK[group->GN_igtk - 4], len,
+-			     KEY_FLAG_GROUP_TX_DEFAULT) < 0)
+-		ret = -1;
+ 
+-	/* Skip setting of BIGTK in following cases:
+-	 * PMF is not enabled and no beacon protection requirement for any of
+-	 * the non TX BSSs in the MBSSID set.
+-	 * If beacon protection is enabled neither in the TX BSS nor in any of
+-	 * the non-TX BSS.
+-	 */
+-	if (!wpa_auth->non_tx_beacon_prot && !wpa_auth_pmf_enabled(conf))
+-		return ret;
++/* All the VLANs in a BSS share the IGTK, and all the BSSs in a Multiple BSSID
++ * set the BIGTK. New ones are taken into use a fixed time after they have been
++ * sent. By then, each STA has either completed the Group Key Handshake or been
++ * disconnected. */
++static void wpa_use_mgmt_group_keys(void *eloop_ctx, void *timeout_ctx)
++{
++	struct wpa_authenticator *wpa_auth = eloop_ctx;
+ 
+-	if (ret || (!conf->beacon_prot && !wpa_auth->non_tx_beacon_prot))
+-		return ret;
++	if (wpa_auth_config_mgmt_group_keys(wpa_auth) < 0)
++		wpa_printf(MSG_DEBUG, "WPA: Could not configure IGTK/BIGTK");
++}
+ 
+-	if (wpa_auth->conf.tx_bss_auth) {
+-		wpa_auth = wpa_auth->conf.tx_bss_auth;
+-		group = wpa_auth->group;
+-		if (!group->bigtk_set || group->bigtk_configured)
+-			return ret;
+-	}
+-	if (wpa_auth_set_key(wpa_auth, group->vlan_id, alg,
+-			     broadcast_ether_addr, group->GN_bigtk,
+-			     group->BIGTK[group->GN_bigtk - 6], len,
++
++static int wpa_group_config_group_keys(struct wpa_authenticator *wpa_auth,
++				       struct wpa_group *group)
++{
++	struct wpa_authenticator *beacon_auth = wpa_auth_beacon_auth(wpa_auth);
++
++	if (wpa_auth_set_key(wpa_auth, group->vlan_id,
++			     wpa_cipher_to_alg(wpa_auth->conf.wpa_group),
++			     broadcast_ether_addr, group->GN,
++			     group->GTK[group->GN - 1], group->GTK_len,
+ 			     KEY_FLAG_GROUP_TX_DEFAULT) < 0)
+-		ret = -1;
+-	else
+-		group->bigtk_configured = true;
++		return -1;
++	group->tx_gtk = group->GN;
+ 
+-	return ret;
++	/* During a rekey, wpa_use_mgmt_group_keys() configures the rest */
++	if (group->vlan_id ||
++	    eloop_is_timeout_registered(wpa_use_mgmt_group_keys, wpa_auth,
++					NULL))
++		return 0;
++	if (beacon_auth != wpa_auth && !beacon_auth->group->tx_bigtk &&
++	    wpa_auth_config_mgmt_group_keys(beacon_auth) < 0)
++		return -1;
++	return wpa_auth_config_mgmt_group_keys(wpa_auth);
+ }
+ 
+ 
+@@ -7563,6 +7616,8 @@ void wpa_auth_reconfig_group_keys(struct wpa_authenticator *wpa_auth)
+ 
+ 	if (!wpa_auth)
+ 		return;
++	eloop_cancel_timeout(wpa_use_mgmt_group_keys, wpa_auth, NULL);
++	wpa_auth->group->tx_igtk = wpa_auth->group->tx_bigtk = 0;
+ 	for (group = wpa_auth->group; group; group = group->next) {
+ 		if (wpa_group_config_group_keys(wpa_auth, group) == 0 &&
+ 		    group->wpa_group_state == WPA_GROUP_FATAL_FAILURE) {
+diff --git a/src/ap/wpa_auth_ft.c b/src/ap/wpa_auth_ft.c
+index 77ad67731..2834834dd 100644
+--- a/src/ap/wpa_auth_ft.c
++++ b/src/ap/wpa_auth_ft.c
+@@ -2546,7 +2546,8 @@ static u8 * wpa_ft_igtk_subelem(struct wpa_state_machine *sm, size_t *len)
+ 	*pos++ = subelem_len - 2;
+ 	WPA_PUT_LE16(pos, gsm->GN_igtk);
+ 	pos += 2;
+-	wpa_auth_get_seqnum(sm->wpa_auth, NULL, gsm->GN_igtk, pos);
++	if (gsm->tx_igtk == gsm->GN_igtk)
++		wpa_auth_get_seqnum(sm->wpa_auth, NULL, gsm->GN_igtk, pos);
+ 	pos += 6;
+ 	*pos++ = igtk_len;
+ 	igtk = gsm->IGTK[gsm->GN_igtk - 4];
+@@ -2610,7 +2611,8 @@ static u8 * wpa_ft_bigtk_subelem(struct wpa_state_machine *sm, size_t *len)
+ 	*pos++ = subelem_len - 2;
+ 	WPA_PUT_LE16(pos, gsm->GN_bigtk);
+ 	pos += 2;
+-	wpa_auth_get_seqnum(wpa_auth, NULL, gsm->GN_bigtk, pos);
++	if (gsm->tx_bigtk == gsm->GN_bigtk)
++		wpa_auth_get_seqnum(wpa_auth, NULL, gsm->GN_bigtk, pos);
+ 	pos += 6;
+ 	*pos++ = bigtk_len;
+ 	bigtk = gsm->BIGTK[gsm->GN_bigtk - 6];
+diff --git a/src/ap/wpa_auth_i.h b/src/ap/wpa_auth_i.h
+index 3f2d67d80..eeec59531 100644
+--- a/src/ap/wpa_auth_i.h
++++ b/src/ap/wpa_auth_i.h
+@@ -231,15 +231,19 @@ struct wpa_group {
+ 	u8 BIGTK[2][WPA_IGTK_MAX_LEN];
+ 	int GN_igtk, GM_igtk;
+ 	int GN_bigtk, GM_bigtk;
+-	int tx_gtk; /* Key ID of the GTK in use, 0 = none */
+ 	bool bigtk_set;
+-	bool bigtk_configured;
++	int tx_gtk, tx_igtk, tx_bigtk; /* Key ID in use, 0 = none */
+ 	/* Number of references except those in struct wpa_group->next */
+ 	unsigned int references;
+ 	unsigned int num_setup_iface;
+ };
+ 
+ 
++/* Time in seconds from sending a new IGTK and BIGTK to the STAs until using it;
++ * the Group Key Handshake takes at most 3.5 with the default number of attempts
++ */
++#define WPA_MGMT_GROUP_KEYS_DELAY 5
++
+ struct wpa_ft_pmk_cache;
+ 
+ #define FT_REKEY_FAILED_MAX 32
+diff --git a/tests/hwsim/test_ap_vlan.py b/tests/hwsim/test_ap_vlan.py
+index bc7e06e05..33ad6fb49 100644
+--- a/tests/hwsim/test_ap_vlan.py
++++ b/tests/hwsim/test_ap_vlan.py
+@@ -22,7 +22,7 @@ import hwsim_utils
+ import hostapd
+ from utils import *
+ import os
+-from test_ap_ft import check_bigtk
++from test_ap_ft import check_bigtk, get_bigtks
+ from tshark import run_tshark
+ 
+ def test_ap_vlan_open(dev, apdev):
+@@ -962,3 +962,95 @@ def test_ap_vlan_igtk(dev, apdev):
+                 raise Exception("Unexpected locally generated disconnection")
+     finally:
+         os.unlink(filename)
++
++def vlan_mgmt_keys_rekey(dev, hapd):
++    """Start a group rekey that only dev[0] completes: nothing that hostapd
++    sends to dev[1] gets there until ext_eapol_frame_io is cleared"""
++    hapd.set("ext_eapol_frame_io", "1")
++    hapd.dump_monitor()
++    dev[0].dump_monitor()
++    if "OK" not in hapd.request("REKEY_GTK"):
++        raise Exception("REKEY_GTK failed")
++    addr0 = dev[0].own_addr()
++    while True:
++        ev = hapd.wait_event(["EAPOL-TX"], timeout=5)
++        if ev is None:
++            raise Exception("No group message 1/2 for dev0")
++        if ev.split(' ')[1] == addr0:
++            break
++    res = dev[0].request("EAPOL_RX " + hapd.own_addr() + " " +
++                         ev.split(' ')[2])
++    if "OK" not in res:
++        raise Exception("EAPOL_RX to wpa_supplicant failed")
++    ev = dev[0].wait_event(["Group rekeying completed"], timeout=5)
++    if ev is None:
++        raise Exception("Group rekey not completed on dev0")
++    time.sleep(0.1)
++
++def bigtk_in_use(hapd):
++    before = get_bigtks(hapd)
++    time.sleep(0.3)
++    return [k for k, tx in get_bigtks(hapd).items() if before.get(k) != tx]
++
++def run_ap_vlan_bigtk_rekey(dev, apdev, rekeys=1, confirm=True, join=False):
++    filename = hostapd.acl_file(dev, apdev, 'hostapd.accept')
++    try:
++        hapd = vlan_mgmt_keys_connect(dev, apdev, filename, "30")
++        bigtk = bigtk_in_use(hapd)
++        t0 = time.time()
++        for i in range(rekeys):
++            # Nothing gets to dev[1] for now; the AP uses the previous BIGTK
++            vlan_mgmt_keys_rekey(dev, hapd)
++            for d in dev[0:2]:
++                check_bigtk(d, hapd)
++        devs = dev[0:2]
++        if confirm:
++            hapd.set("ext_eapol_frame_io", "0")
++            if dev[1].wait_event(["Group rekeying completed"],
++                                 timeout=3) is None:
++                raise Exception("Group rekey not completed on dev1")
++        if join:
++            dev[2].connect("test-vlan", psk="12345678", ieee80211w="2",
++                           key_mgmt="WPA-PSK-SHA256", beacon_prot="1",
++                           scan_freq="2412")
++            devs = dev[0:3]
++        if bigtk_in_use(hapd) != bigtk:
++            raise Exception("New BIGTK in use too early")
++        time.sleep(max(0, t0 + 5.5 - time.time()))
++        # The new BIGTK is used now, whether or not dev[1] has it
++        if bigtk_in_use(hapd) == bigtk:
++            raise Exception("The previous BIGTK is still in use")
++        check_bigtk(dev[0], hapd)
++        if not confirm:
++            hapd.set("ext_eapol_frame_io", "0")
++            if dev[1].wait_event(["Group rekeying completed"],
++                                 timeout=3) is None:
++                raise Exception("Group rekey not completed on dev1 (2)")
++        for d in devs:
++            ev = d.wait_event(["CTRL-EVENT-DISCONNECTED"], timeout=1)
++            if ev is not None:
++                raise Exception(d.ifname + " disconnected: " + ev)
++            check_bigtk(d, hapd)
++        for i in range(2):
++            hwsim_utils.test_connectivity_iface(dev[i], hapd,
++                                                "brvlan%d" % (i + 1))
++        if join:
++            hwsim_utils.test_connectivity(dev[2], hapd)
++    finally:
++        os.unlink(filename)
++
++def test_ap_vlan_bigtk_rekey(dev, apdev):
++    """AP VLAN and new BIGTK used once the STAs in all VLANs have it"""
++    run_ap_vlan_bigtk_rekey(dev, apdev)
++
++def test_ap_vlan_bigtk_rekey_twice(dev, apdev):
++    """AP VLAN and BIGTK with another group rekey during a pending one"""
++    run_ap_vlan_bigtk_rekey(dev, apdev, rekeys=2)
++
++def test_ap_vlan_bigtk_rekey_no_response(dev, apdev):
++    """AP VLAN and new BIGTK used even if a STA does not complete the rekey"""
++    run_ap_vlan_bigtk_rekey(dev, apdev, rekeys=2, confirm=False)
++
++def test_ap_vlan_bigtk_rekey_join(dev, apdev):
++    """AP VLAN and a STA that joins before the new BIGTK is used"""
++    run_ap_vlan_bigtk_rekey(dev, apdev, join=True)
+diff --git a/tests/hwsim/test_he_mbssid.py b/tests/hwsim/test_he_mbssid.py
+index 220777371..e80855e19 100644
+--- a/tests/hwsim/test_he_mbssid.py
++++ b/tests/hwsim/test_he_mbssid.py
+@@ -511,6 +511,99 @@ def run_mbssid_first_sta(dev, apdev, params, ft=False, vlan=False):
+         subprocess.call(['ip', 'link', 'set', 'dev', apdev[0]['ifname'],
+                          'address', apdev[0]['bssid']])
+ 
++def test_he_ap_mbssid_beacon_prot_rekey(dev, apdev, params):
++    """HE AP MBSSID and BIGTK rekey for STAs in all the BSSs"""
++    f, fname, ifname = mbssid_create_cfg_file(apdev, params)
++    psk_params = {"wpa": "2", "wpa_passphrase": "12345678",
++                  "wpa_pairwise": "CCMP", "wpa_key_mgmt": "WPA-PSK-SHA256",
++                  "ieee80211w": "2", "beacon_prot": "1"}
++    for i in range(2):
++        mbssid_write_bss_params(f, ifname, i, psk_params)
++    f.close()
++    mbssid_dump_config(fname)
++
++    try:
++        hapd, pid = mbssid_start_ap(dev, apdev, params, fname, ifname, None,
++                                    only_start_ap=True)
++        hapd1 = hostapd.Hostapd(ifname + "-1", bssidx=1)
++        for i in range(2):
++            dev[i].connect("bss-%d" % i, psk="12345678", ieee80211w="2",
++                           key_mgmt="WPA-PSK-SHA256", beacon_prot="1",
++                           scan_freq="2412")
++            check_bigtk(dev[i], hapd)
++
++        # The BIGTK of the transmitted BSS is replaced
++        for ap in [hapd, hapd1, hapd]:
++            for d in dev[0:2]:
++                d.dump_monitor()
++            if "OK" not in ap.request("REKEY_GTK"):
++                raise Exception("REKEY_GTK failed")
++            for i in range(2):
++                if ap == hapd1 and i == 0:
++                    continue
++                ev = dev[i].wait_event(["Group rekeying completed"], timeout=5)
++                if ev is None:
++                    raise Exception("Group rekey not completed on dev%d" % i)
++            for i in range(2):
++                ev = dev[i].wait_event(["CTRL-EVENT-UNPROT-BEACON",
++                                        "CTRL-EVENT-BEACON-LOSS",
++                                        "CTRL-EVENT-DISCONNECTED"], timeout=1)
++                if ev is not None:
++                    raise Exception("Unexpected event on dev%d: %s" % (i, ev))
++                check_bigtk(dev[i], hapd)
++            time.sleep(5)
++            for i in range(2):
++                check_bigtk(dev[i], hapd)
++        hapd1.close_ctrl()
++        mbssid_stop_ap(hapd, pid)
++    finally:
++        subprocess.call(['ip', 'link', 'set', 'dev', apdev[0]['ifname'],
++                         'address', apdev[0]['bssid']])
++
++def test_he_ap_mbssid_group_rekey_timers(dev, apdev, params):
++    """HE AP MBSSID and group rekey timers of all the BSSs"""
++    f, fname, ifname = mbssid_create_cfg_file(apdev, params)
++    psk_params = {"wpa": "2", "wpa_passphrase": "12345678",
++                  "wpa_pairwise": "CCMP", "wpa_key_mgmt": "WPA-PSK-SHA256",
++                  "ieee80211w": "2", "beacon_prot": "1"}
++    for i in range(2):
++        mbssid_write_bss_params(f, ifname, i, psk_params)
++        f.write("wpa_group_rekey=15\n")
++    f.close()
++    mbssid_dump_config(fname)
++
++    try:
++        hapd, pid = mbssid_start_ap(dev, apdev, params, fname, ifname, None,
++                                    only_start_ap=True)
++        start = time.time()
++        hapd1 = hostapd.Hostapd(ifname + "-1", bssidx=1)
++        subprocess.call(['ip', 'link', 'set', 'dev', 'br-lan', 'up'])
++        for i in range(3):
++            dev[i].connect("bss-%d" % (i % 2), psk="12345678", ieee80211w="2",
++                           key_mgmt="WPA-PSK-SHA256", beacon_prot="1",
++                           scan_freq="2412")
++        for rekey in range(1, 3):
++            for d in dev[0:3]:
++                d.dump_monitor()
++            time.sleep(max(0, start + rekey * 15 + 6 - time.time()))
++            for i in range(3):
++                ev = dev[i].wait_event(["Group rekeying completed"],
++                                       timeout=0.1)
++                if ev is None:
++                    raise Exception("No group rekey on dev%d" % i)
++                ev = dev[i].wait_event(["CTRL-EVENT-DISCONNECTED"],
++                                       timeout=0.1)
++                if ev is not None:
++                    raise Exception("dev%d disconnected" % i)
++                check_bigtk(dev[i], hapd)
++                hwsim_utils.test_connectivity(dev[i], hapd1 if i % 2 else hapd,
++                                              ifname2="br-lan")
++        hapd1.close_ctrl()
++        mbssid_stop_ap(hapd, pid)
++    finally:
++        subprocess.call(['ip', 'link', 'set', 'dev', apdev[0]['ifname'],
++                         'address', apdev[0]['bssid']])
++
+ def run_mbssid_beacon_prot(dev, apdev, params, non_tx_first):
+     check_sae_capab(dev[0])
+     check_sae_capab(dev[1])
+-- 
+2.47.3
+
