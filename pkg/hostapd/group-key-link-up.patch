@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Fri, 25 Dec 2026 00:09:51 +0200
+Subject: [PATCH] AP: Allow group keys to recover from the interface having
+ been down
+
+The group state machine goes to FATAL_FAILURE when the group keys cannot
+be configured to the driver. This happens if the GTK is rekeyed while the
+interface is down. There is no way out of that state, so
+wpa_auth_sta_init() refuses all STAs even after the interface has come
+back up.
+
+This is easy to hit with wpa_strict_rekey=1: all STAs are removed when the
+interface goes down and that results in a rekey half a second later, i.e.,
+the BSS becomes unusable if the interface remains down longer than that.
+The same happens if the wpa_group_rekey timer expires while the interface
+is down.
+
+wpa_auth_reconfig_group_keys() already configures the current group keys
+again when the interface is re-enabled. Leave the FATAL_FAILURE state if
+that succeeds.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ src/ap/wpa_auth.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
+index 8314ab698..9c3fa6f12 100644
+--- a/src/ap/wpa_auth.c
++++ b/src/ap/wpa_auth.c
+@@ -7740,8 +7740,14 @@ void wpa_auth_reconfig_group_keys(struct wpa_authenticator *wpa_auth)
+ 
+ 	if (!wpa_auth)
+ 		return;
+-	for (group = wpa_auth->group; group; group = group->next)
+-		wpa_group_config_group_keys(wpa_auth, group);
++	for (group = wpa_auth->group; group; group = group->next) {
++		if (wpa_group_config_group_keys(wpa_auth, group) == 0 &&
++		    group->wpa_group_state == WPA_GROUP_FATAL_FAILURE) {
++			/* The keys could not be configured while the interface
++			 * was down. */
++			group->wpa_group_state = WPA_GROUP_SETKEYSDONE;
++		}
++	}
+ }
+ 
+ 
+-- 
+2.47.3
+

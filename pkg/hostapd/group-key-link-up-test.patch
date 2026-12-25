@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Fri, 25 Dec 2026 00:09:51 +0200
+Subject: [PATCH] tests: GTK rekey while the AP interface is down
+
+Verify that a STA can connect after the interface has come back up. The
+rekey is requested explicitly in the first test and caused by
+wpa_strict_rekey=1 when the STAs are removed in the second one.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ tests/hwsim/test_ap_psk.py | 44 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+
+diff --git a/tests/hwsim/test_ap_psk.py b/tests/hwsim/test_ap_psk.py
+index 9af98f771..0f69c0751 100644
+--- a/tests/hwsim/test_ap_psk.py
++++ b/tests/hwsim/test_ap_psk.py
+@@ -503,6 +503,50 @@ def test_ap_wpa2_gtk_rekey_request(dev, apdev):
+         raise Exception("GTK rekey timed out")
+     hwsim_utils.test_connectivity(dev[0], hapd)
+ 
++def test_ap_wpa2_gtk_rekey_interface_down(dev, apdev):
++    """WPA2-PSK AP and GTK rekey while the interface is down"""
++    ssid = "test-wpa2-psk"
++    passphrase = 'qwertyuiop'
++    params = hostapd.wpa2_params(ssid=ssid, passphrase=passphrase)
++    hapd = hostapd.add_ap(apdev[0], params)
++    hapd.cmd_execute(['ip', 'link', 'set', 'dev', apdev[0]['ifname'], 'down'])
++    ev = hapd.wait_event(["INTERFACE-DISABLED"], timeout=10)
++    if ev is None:
++        raise Exception("No INTERFACE-DISABLED event")
++    if "OK" not in hapd.request("REKEY_GTK"):
++        raise Exception("REKEY_GTK failed")
++    hapd.cmd_execute(['ip', 'link', 'set', 'dev', apdev[0]['ifname'], 'up'])
++    ev = hapd.wait_event(["INTERFACE-ENABLED"], timeout=10)
++    if ev is None:
++        raise Exception("No INTERFACE-ENABLED event")
++    dev[0].connect(ssid, psk=passphrase, scan_freq="2412")
++    hapd.wait_sta()
++    hwsim_utils.test_connectivity(dev[0], hapd)
++
++def test_ap_wpa2_strict_rekey_interface_down(dev, apdev):
++    """WPA2-PSK AP and strict GTK rekey due to the interface going down"""
++    ssid = "test-wpa2-psk"
++    passphrase = 'qwertyuiop'
++    params = hostapd.wpa2_params(ssid=ssid, passphrase=passphrase)
++    params['wpa_strict_rekey'] = '1'
++    hapd = hostapd.add_ap(apdev[0], params)
++    dev[0].connect(ssid, psk=passphrase, scan_freq="2412")
++    hapd.wait_sta()
++    hapd.cmd_execute(['ip', 'link', 'set', 'dev', apdev[0]['ifname'], 'down'])
++    ev = hapd.wait_event(["INTERFACE-DISABLED"], timeout=10)
++    if ev is None:
++        raise Exception("No INTERFACE-DISABLED event")
++    dev[0].wait_disconnected()
++    # The GTK is rekeyed 0.5 seconds after the STA was removed
++    time.sleep(1)
++    hapd.cmd_execute(['ip', 'link', 'set', 'dev', apdev[0]['ifname'], 'up'])
++    ev = hapd.wait_event(["INTERFACE-ENABLED"], timeout=10)
++    if ev is None:
++        raise Exception("No INTERFACE-ENABLED event")
++    dev[0].wait_connected(timeout=20)
++    hapd.wait_sta()
++    hwsim_utils.test_connectivity(dev[0], hapd)
++
+ def test_ap_wpa2_gtk_rekey_failure(dev, apdev):
+     """WPA2-PSK AP and GTK rekey failure"""
+     ssid = "test-wpa2-psk"
+-- 
+2.47.3
+

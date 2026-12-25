@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Thu, 24 Dec 2026 23:46:28 +0200
+Subject: [PATCH] tests: FT STA returning with its Group Key Handshake pending
+
+The rekey waits only for the STA that roams away and comes back using FT.
+Verify that the STA receives group addressed frames after that and that
+the next group rekey is completed. Use skip_prune_assoc=1 since the first
+AP would otherwise remove the STA as soon as it associates with the other
+one, which does not happen with APs on separate devices.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ tests/hwsim/test_ap_ft.py | 55 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 55 insertions(+)
+
+diff --git a/tests/hwsim/test_ap_ft.py b/tests/hwsim/test_ap_ft.py
+index 3ac29aa10..67fb98b31 100644
+--- a/tests/hwsim/test_ap_ft.py
++++ b/tests/hwsim/test_ap_ft.py
+@@ -3758,6 +3758,61 @@ def check_ptk_rekey(dev, hapd0=None, hapd1=None):
+     time.sleep(0.1)
+     hwsim_utils.test_connectivity(dev, hapd)
+ 
++def test_ap_ft_return_during_group_rekey(dev, apdev):
++    """WPA2-PSK-FT AP and STA returning with its Group Key Handshake pending"""
++    run_ap_ft_return_during_group_rekey(dev, apdev, "0")
++
++def test_ap_ft_return_during_group_rekey_pmf(dev, apdev):
++    """WPA2-PSK-FT AP and STA returning with its Group Key Handshake pending (PMF)"""
++    run_ap_ft_return_during_group_rekey(dev, apdev, "2")
++
++def run_ap_ft_return_during_group_rekey(dev, apdev, pmf):
++    ssid = "test-ft"
++    passphrase = "12345678"
++    aps = []
++    for i, ft_params in enumerate((ft_params1, ft_params2)):
++        params = ft_params(ssid=ssid, passphrase=passphrase)
++        params["wpa_group_update_count"] = "2"
++        params["ieee80211w"] = pmf
++        # Behave like APs that do not share a hostapd process
++        params["skip_prune_assoc"] = "1"
++        aps.append(hostapd.add_ap(apdev[i], params))
++
++    dev[0].connect(ssid, psk=passphrase, key_mgmt="FT-PSK", proto="WPA2",
++                   ieee80211w=pmf, scan_freq="2412", bssid=aps[0].own_addr())
++    aps[0].wait_sta()
++    dev[0].set_network(0, "bssid", "any")
++    dev[0].scan_for_bss(aps[1].own_addr(), freq=2412)
++
++    # Leave after the last message 1/2 and return before its timeout
++    dev[0].set("ext_eapol_frame_io", "1")
++    dev[0].dump_monitor()
++    if "OK" not in aps[0].request("REKEY_GTK"):
++        raise Exception("REKEY_GTK failed")
++    for i in range(2):
++        if dev[0].wait_event(["EAPOL-RX"], timeout=5) is None:
++            raise Exception("Group message 1/2 not received")
++    dev[0].roam(aps[1].own_addr())
++    dev[0].set("ext_eapol_frame_io", "0")
++    if "[ASSOC]" not in aps[0].get_sta(dev[0].own_addr())["flags"]:
++        raise Exception("The first AP removed the STA")
++    dev[0].roam(aps[0].own_addr())
++    if aps[0].get_sta(dev[0].own_addr())["auth_alg"] != "2":
++        raise Exception("Expected FT authentication")
++
++    ev = dev[0].wait_event(["CTRL-EVENT-DISCONNECTED"], timeout=2)
++    if ev is not None:
++        raise Exception("STA disconnected after its return: " + ev)
++    hwsim_utils.test_connectivity(dev[0], aps[0])
++
++    # The group key update still works in the new association
++    dev[0].dump_monitor()
++    if "OK" not in aps[0].request("REKEY_GTK"):
++        raise Exception("REKEY_GTK failed (2)")
++    if dev[0].wait_event(["Group rekeying completed"], timeout=5) is None:
++        raise Exception("Group rekey not completed")
++    hwsim_utils.test_connectivity(dev[0], aps[0])
++
+ def test_ap_ft_ptk_rekey(dev, apdev):
+     """WPA2-PSK-FT PTK rekeying triggered by station after roam"""
+     hapd0, hapd1 = start_ft(apdev)
+-- 
+2.47.3
+
