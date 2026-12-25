@@ -50,6 +50,8 @@ pub struct Skipped {
     pub lost: u64,
     /// A sample cut short at the end of the stream.
     pub truncated: u64,
+    /// A sample whose every bin is 0: its power, but no spectrum.
+    pub empty: u64,
 }
 
 /// Reads a relay file and cuts it into samples.
@@ -128,6 +130,9 @@ impl Decoder {
                 break;
             };
             match (kind, parse(tlv)) {
+                (TYPE_ATH11K, Some(s)) if s.bins.iter().all(|&b| b == 0) => {
+                    self.skipped.empty += 1;
+                }
                 (TYPE_ATH11K, Some(s)) => {
                     self.samples += 1;
                     each(&s);
@@ -245,6 +250,26 @@ pub mod tests {
         let want = Skipped {
             unknown: 1,
             malformed: 4,
+            ..Skipped::default()
+        };
+        assert_eq!(d.skipped, want);
+    }
+
+    /// A sample with power but every bin 0 has no spectrum: it is no sample
+    /// to draw, and is counted. One bin above 0 is enough.
+    #[test]
+    fn a_sample_of_zero_bins_is_skipped_and_counted() {
+        let mut one = [0; 128];
+        one[7] = 1;
+        let bytes = [
+            sample(20, 2472, 50, -101, &[0; 128]),
+            sample(20, 2472, 50, -101, &one),
+        ]
+        .concat();
+        let (got, d) = decode(&bytes);
+        assert_eq!(got, [(2472, 128)]);
+        let want = Skipped {
+            empty: 1,
             ..Skipped::default()
         };
         assert_eq!(d.skipped, want);

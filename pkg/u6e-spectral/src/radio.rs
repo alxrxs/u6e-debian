@@ -29,11 +29,15 @@ pub use u6e_proto::msg::{RADIOS, radio};
 /// Where the radios' debugfs directories are.
 pub const DEBUGFS: &str = "/sys/kernel/debug/ieee80211";
 
-/// The FFT size: 512 points, of which the in-band 256 are reported, 285 B
-/// a frame on the wire.
-pub const FFT_BINS: u32 = 512;
+/// The FFT size: 256 points, of which the in-band 128 are reported, 157 B
+/// a frame on the wire. At 512 the IPQ5018's radio (2.4 GHz, 20 MHz) reports
+/// every bin 0, whatever it hears.
+pub const FFT_BINS: u32 = 256;
 /// Samples per trigger, one trigger per frame: 64 samples a second.
 pub const COUNT: u32 = 8;
+/// Periods in a row, 2 s of them, in which every sample was empty: past them
+/// the scan ends, as the radio gives no spectrum.
+const EMPTY_MAX: u32 = 16;
 /// Reads of what a relay file holds from an earlier scan: 4 MiB, far more
 /// than its buffers do.
 const DRAIN_MAX: usize = 64;
@@ -45,6 +49,8 @@ pub struct Scan {
     relay: File,
     pub decoder: Decoder,
     hold: Hold,
+    /// Periods in a row that brought empty samples and no other.
+    empty: u32,
 }
 
 impl Scan {
@@ -67,6 +73,7 @@ impl Scan {
             relay,
             decoder: Decoder::default(),
             hold: Hold::default(),
+            empty: 0,
         };
         write(&mut scan.ctl, "manual")?;
         scan.trigger()?;
@@ -76,18 +83,31 @@ impl Scan {
     /// One period of the scan: the frame of what the radio wrote since the
     /// last, if it wrote anything, and its next samples triggered. The bytes
     /// read go to `raw` too, and each sample to `each`, for a recording. A
-    /// scan that failed still gives the frame of what came before.
+    /// scan that failed still gives the frame of what came before. One whose
+    /// samples stay empty for [`EMPTY_MAX`] periods fails too: there is
+    /// nothing to draw, and its reader is told so.
     pub fn period(
         &mut self,
         raw: &mut impl FnMut(&[u8]),
         each: &mut impl FnMut(&Sample),
     ) -> (Option<SpectrumFrame>, io::Result<()>) {
         let hold = &mut self.hold;
+        let (samples, empty) = (self.decoder.samples, self.decoder.skipped.empty);
         let read = self.decoder.read(&mut self.relay, raw, &mut |s| {
             hold.add(s);
             each(s);
         });
-        let done = read.and_then(|_| self.trigger());
+        if self.decoder.samples > samples {
+            self.empty = 0;
+        } else if self.decoder.skipped.empty > empty {
+            self.empty += 1;
+        }
+        let done = read.and_then(|_| {
+            if self.empty >= EMPTY_MAX {
+                return Err(io::Error::other("no data, the radio reports every bin 0"));
+            }
+            self.trigger()
+        });
         let at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
@@ -180,6 +200,7 @@ fn drain(relay: &mut File) -> io::Result<()> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::sample::tests::sample;
     use std::fs;
 
     const FILES: [&str; 4] = [
@@ -234,16 +255,40 @@ pub mod tests {
         let relay = t.path().join("radio5/ath11k/spectral_scan0");
         fs::write(&relay, [1; 100]).unwrap();
         let mut scan = Scan::start(t.path(), "radio5").unwrap();
-        assert_eq!(writes(t.path(), "radio5"), "512\n8\nmanual\ntrigger\n");
+        assert_eq!(writes(t.path(), "radio5"), "256\n8\nmanual\ntrigger\n");
         // What was there before the scan is read away.
         assert_eq!(scan.relay.read(&mut [0; 10]).unwrap(), 0);
         scan.trigger().unwrap();
         drop(scan);
         assert_eq!(
             writes(t.path(), "radio5"),
-            "512\n8\nmanual\ntrigger\ntrigger\ndisable\n"
+            "256\n8\nmanual\ntrigger\ntrigger\ndisable\n"
         );
         assert_eq!(writes(t.path(), "radio24"), "");
+    }
+
+    /// Empty samples give no frame, and [`EMPTY_MAX`] periods of nothing else
+    /// end the scan; one good sample among them starts the count again.
+    #[test]
+    fn a_scan_of_empty_samples_gives_no_frame_and_ends() {
+        let t = u6e_proto::testing::TestDir::new();
+        tree(t.path());
+        let mut scan = Scan::start(t.path(), "radio24").unwrap();
+        let mut period = |bins: &[u8]| {
+            let relay = t.path().join("radio24/ath11k/spectral_scan0");
+            let mut f = OpenOptions::new().append(true).open(relay).unwrap();
+            f.write_all(&sample(20, 2472, 30, -101, bins)).unwrap();
+            let (frame, done) = scan.period(&mut |_| {}, &mut |_| {});
+            (frame.is_some(), done.is_ok())
+        };
+        for _ in 1..EMPTY_MAX {
+            assert_eq!(period(&[0; 128]), (false, true));
+        }
+        assert_eq!(period(&[1; 128]), (true, true));
+        for _ in 1..EMPTY_MAX {
+            assert_eq!(period(&[0; 128]), (false, true));
+        }
+        assert_eq!(period(&[0; 128]), (false, false));
     }
 
     #[test]

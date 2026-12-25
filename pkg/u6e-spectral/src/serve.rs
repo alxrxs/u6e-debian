@@ -9,8 +9,8 @@
 //! [`BURST`] requests at once and one a second after, and a radio scans for
 //! one client at a time; anything else is refused before any debugfs file is
 //! touched. A scan stops when its client asks, disconnects or misbehaves,
-//! when the radio's driver stops it, and when the helper ends. One thread,
-//! one `poll`: nothing here blocks.
+//! when the radio's driver stops it or the radio gives only empty samples,
+//! and when the helper ends. One thread, one `poll`: nothing here blocks.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -440,7 +440,7 @@ mod tests {
         expect_state(&mut c, "radio5", false, "stopped");
         // Triggered at every tick, disabled at the end.
         let w = h.writes("radio5");
-        assert!(w.starts_with("512\n8\nmanual\ntrigger\ntrigger\n"), "{w}");
+        assert!(w.starts_with("256\n8\nmanual\ntrigger\ntrigger\n"), "{w}");
         assert!(w.ends_with("trigger\ndisable\n"), "{w}");
         ask(&mut c, "stop radio5");
         expect_state(&mut c, "radio5", false, "not running");

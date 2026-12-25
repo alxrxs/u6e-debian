@@ -32,7 +32,7 @@ Every other sandbox setting is at its most restrictive (`ProtectSystem=strict`, 
 
 - **On the radio's own channel**, while it serves clients. ath11k's files live under the radio's stable name (`/sys/kernel/debug/ieee80211/<radio>/ath11k/`). The helper writes only these files, and only with its own values.
 - **Bounded rate.** ath11k's `background` mode samples without end (about 2300 samples a second on a busy 5 GHz radio), which costs the kernel a third of a core. The helper uses `manual` mode instead, triggering 8 samples per frame, so it chooses the rate: 64 samples a second.
-- **FFT.** 512 points, of which the 256 in-band bins are reported, about 285 bytes a frame on the wire.
+- **FFT.** 256 points, of which the 128 in-band bins are reported, about 157 bytes a frame on the wire: a bin is 156 kHz of a 20 MHz channel, 625 kHz of 80 MHz and 1.25 MHz of 160 MHz. At 512 points the 2.4 GHz radio (IPQ5018, 20 MHz) reports every bin 0, whatever it hears.
 - **Decoding.** Each sample states the in-band power (`noise + rssi`, dBm) and each bin's magnitude. A bin's power is its share of the total, as the driver's `FFT_eval` tool computes it:
 
   ```text
@@ -40,6 +40,7 @@ Every other sandbox setting is at its most restrictive (`ProtectSystem=strict`, 
   ```
 
 - **Peak hold.** Each frame period (125 ms) holds every bin at the highest power it saw.
+- **Empty samples**, with every bin 0, hold a power but no spectrum: they are skipped and counted, never drawn as a flat line.
 - **Malformed samples** are skipped and counted, never trusted; the journal says how many when the scan ends. One of another type, or malformed, is skipped by the length it states; when that length is beyond any sample, the rest of the read is dropped, since the stream's framing is lost. The buffer never holds more than one read and one sample.
 
 ## Protocol
@@ -68,4 +69,4 @@ The agent adds its own bounds (10 frames a second, 600 bytes each, 10 minutes pe
 
 ## Failure behaviour
 
-A scan stops when its client asks, disconnects or misbehaves, when the radio's driver stops it, and when the helper ends. `disable-all` runs as the unit's last step whatever ended it, so no radio is left scanning.
+A scan stops when its client asks, disconnects or misbehaves, when the radio's driver stops it, when the radio gives only empty samples for 2 s (`stopped: no data, the radio reports every bin 0`, which the controller's page shows), and when the helper ends. `disable-all` runs as the unit's last step whatever ended it, so no radio is left scanning.
