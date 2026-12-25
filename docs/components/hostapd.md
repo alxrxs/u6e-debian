@@ -10,7 +10,7 @@ The hostapd package the images run: a pinned upstream development snapshot, buil
 |---|---|
 | Upstream source | hostap `main` at commit `5b156e272a0266ca6be0f394192bad42b0ff176c` (newer than the 2.12 release: AP-side Wi-Fi QoS Management) |
 | Packaging | Debian's `wpa` 2.11-2 (experimental), fetched from snapshot.debian.org and checked against its SHA-256 |
-| Package version | `2:2.13~git20261001-0+u6e43` |
+| Package version | `2:2.13~git20261001-0+u6e45` |
 | Build profile | `pkg.wpa.nogui noudeb nodoc`, `nocheck`, without hostapd's testing options |
 | Extra features | `pkg/hostapd/hostapd.config`: RADIUS over TLS, proxy ARP, `prune_roamed_sta`, PASN, DPP 3, EAP-TEAP, PMKSA privacy, taxonomy, encrypted association, 802.11be, NAN USD, SQLite, epoll, syslog debug, robust AV |
 | Features of Debian's configuration | OWE, SAE-PK, Hotspot 2.0 and Interworking, among others |
@@ -66,7 +66,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 | `eap-reauth-cached-keys` | A client that joined with cached keys is reauthenticated before they expire, not an hour after it joined |
 | `eap-reauth-key-lifetime-test`, `ft-eap-reauth-test-wait` | Tests of the above, and their wait for the access point's events in either order |
 | `sa-query-replace-assoc` | A client returning after the SA Query timed out starts a new association instead of being refused or disconnected |
-| `sa-query-disassoc` | When that new association is accepted, a protected Disassociation frame within the old one tells a client that still has the old keys, whose name someone else used, that the association has ended |
+| `sa-query-disassoc` | When that new association is accepted, a protected Disassociation frame within the old one tells a client that still has the old keys, whose name someone else used, that the association has ended. It is sent once: a repeated request must not cause a second one, which would be unprotected and disconnect the client that is associating |
 
 **Optimized Connectivity, Agile Multiband and QoS**
 
