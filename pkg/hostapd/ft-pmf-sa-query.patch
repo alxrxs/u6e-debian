@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Laurenz Kruty <oss-security@proofnet.de>
+Date: Wed, 16 Dec 2026 15:12:10 +0000
+Subject: [PATCH] FT: Skip SA Query only for a validated FT Reassociation
+ Request frame
+
+check_sa_query() skipped the SA Query procedure for a Reassociation
+Request frame whenever sta->auth_alg was WLAN_AUTH_FT. handle_auth() set
+that value when an FT Authentication frame was received, before the
+frame had been processed, and the value also remained in place after a
+STA had used FT protocol to associate. An unprotected Reassociation
+Request frame with the address of an associated STA that uses PMF was
+thus processed without SA Query if it was preceded by any FT
+Authentication frame (even one without any elements) or if the STA had
+used FT protocol to get to this AP. Any device in radio range can send
+such frames without knowing any key.
+
+Such a frame was rejected, but only after it had modified the existing
+association: the error path of __check_assoc_ies() freed the RSN state
+machine (since commit 03cf2b60194f ("AP MLD: Never keep a per-link
+wpa_sm")), so the STA was no longer included in group rekeying, and if
+PMF was optional, WLAN_STA_MFP was cleared based on the RSNE in the
+frame, after which an Open System Authentication frame removed the
+driver STA entry and added it back as not associated.
+
+With the previous commit, FT authentication for a STA that has a PMF
+association is processed with a separate state machine and the
+Reassociation Request frame is validated before the existing association
+is replaced. Skip the SA Query procedure only in that case and leave
+sta->auth_alg of the existing association unchanged until then.
+
+A Reassociation Request frame from a STA that used FT protocol to
+associate and did not complete a new FT authentication exchange is now
+subject to SA Query as with any other AKM. check_sa_query_need() for
+drivers that implement the MLME is not changed.
+
+Fixes: 8f4617c6c426 ("Do not use SA Query procedure if reassociation is part of FT")
+Assisted-by: Claude:claude-mythos-5-2
+Signed-off-by: Laurenz Kruty <oss-security@proofnet.de>
+(cherry picked from commit 8254a37a0162a2d09ad65c2f4efeeead601f0f37)
+---
+ src/ap/ieee802_11.c | 22 ++++++++++++++--------
+ 1 file changed, 14 insertions(+), 8 deletions(-)
+
+diff --git a/src/ap/ieee802_11.c b/src/ap/ieee802_11.c
+index fbfa330b5..7e359b57a 100644
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -5246,8 +5246,9 @@ static void handle_auth(struct hostapd_data *hapd,
+ #endif /* CONFIG_WEP */
+ #ifdef CONFIG_IEEE80211R_AP
+ 	case WLAN_AUTH_FT:
+-		sta->auth_alg = WLAN_AUTH_FT;
+ 		ft_sm = ap_sta_ft_auth_sm(hapd, sta);
++		if (ft_sm != sta->ft_wpa_sm)
++			sta->auth_alg = WLAN_AUTH_FT;
+ 		if (!ft_sm) {
+ 			wpa_printf(MSG_DEBUG, "FT: Failed to initialize WPA "
+ 				   "state machine");
+@@ -6052,8 +6053,7 @@ static bool check_sa_query(struct hostapd_data *hapd, struct sta_info *sta,
+ 	if (!sta->sa_query_timed_out && sta->sa_query_count > 0)
+ 		ap_check_sa_query_timeout(hapd, sta);
+ 
+-	if (!sta->sa_query_timed_out &&
+-	    (!reassoc || sta->auth_alg != WLAN_AUTH_FT)) {
++	if (!sta->sa_query_timed_out) {
+ 		if (hapd_is_known_sta(hapd, sta, ies, ies_len))
+ 			return false;
+ 
+@@ -8103,6 +8103,7 @@ static void handle_assoc(struct hostapd_data *hapd,
+ 	bool set_beacon = false;
+ 	bool mld_addrs_not_translated = false;
+ 	bool epp_sta = false;
++	bool ft_validated = false;
+ 
+ 	if (len < IEEE80211_HDRLEN + (reassoc ? sizeof(mgmt->u.reassoc_req) :
+ 				      sizeof(mgmt->u.assoc_req))) {
+@@ -8319,14 +8320,19 @@ static void handle_assoc(struct hostapd_data *hapd,
+ #ifdef CONFIG_IEEE80211R_AP
+ 	if (reassoc && wpa_ft_auth_completed(sta->ft_wpa_sm) &&
+ 	    wpa_ft_validate_reassoc(sta->ft_wpa_sm, pos, left) ==
+-	    WLAN_STATUS_SUCCESS &&
+-	    ft_replace_pmf_assoc(hapd, sta) < 0) {
+-		resp = WLAN_STATUS_AP_UNABLE_TO_HANDLE_NEW_STA;
+-		goto fail;
++	    WLAN_STATUS_SUCCESS) {
++		if (ft_replace_pmf_assoc(hapd, sta) < 0) {
++			resp = WLAN_STATUS_AP_UNABLE_TO_HANDLE_NEW_STA;
++			goto fail;
++		}
++		ft_validated = true;
+ 	}
+ #endif /* CONFIG_IEEE80211R_AP */
+ 
+-	if (hapd->conf->wpa &&
++	/* SA Query procedure is not used if the Reassociation Request frame
++	 * is part of FT protocol and the MIC in it has already shown that it
++	 * was sent by the STA that has the existing association. */
++	if (hapd->conf->wpa && !ft_validated &&
+ 	    check_sa_query(hapd, sta, reassoc, pos, left,
+ 			   fc & WLAN_FC_PROTECTED)) {
+ 		resp = WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY;
+-- 
+2.47.3
+
