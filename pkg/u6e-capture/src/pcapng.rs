@@ -127,6 +127,21 @@ pub mod tests {
         }
     }
 
+    /// The packets of `file`, each as its interface's name and its length
+    /// before it was cut.
+    pub fn packets(file: &[u8]) -> Vec<(String, u32)> {
+        let (mut names, mut out) = (Vec::new(), Vec::new());
+        for (kind, b) in blocks(file) {
+            let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+            match kind {
+                IDB => names.push(String::from_utf8(options(&b, 8)[0].1.clone()).unwrap()),
+                EPB => out.push((names[word(0) as usize].clone(), word(16))),
+                _ => {}
+            }
+        }
+        out
+    }
+
     #[test]
     fn blocks_read_back_as_written() {
         let mut file = section("ap1: client 02:00:00:00:00:01");

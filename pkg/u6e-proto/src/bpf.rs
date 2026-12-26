@@ -21,20 +21,25 @@ pub const IND: u16 = 0x40;
 pub const LEN: u16 = 0x80;
 pub const MSH: u16 = 0xa0;
 pub const SUB: u16 = 0x10;
+pub const OR: u16 = 0x40;
 pub const AND: u16 = 0x50;
+pub const LSH: u16 = 0x60;
 pub const JEQ: u16 = 0x10;
 pub const JGT: u16 = 0x20;
 pub const JGE: u16 = 0x30;
 pub const JSET: u16 = 0x40;
-/// A jump compares the accumulator with the index register, not a constant.
+/// A jump or an operation takes the index register, not a constant.
 pub const X: u16 = 0x08;
+/// Copies the accumulator to the index register.
+pub const TAX: u16 = 0x07;
 
 /// What an absolute load at these offsets reads instead of the packet
 /// (SKF_AD_OFF + SKF_AD_*): the interface it came in on, whether the kernel
-/// took a VLAN tag off it, and its packet type (`PACKET_OUTGOING` = 4 for
-/// one the host sent).
+/// took a VLAN tag off it and that tag, and its packet type
+/// (`PACKET_OUTGOING` = 4 for one the host sent).
 pub const IFINDEX: u32 = 0xffff_f000 + 8;
 pub const PKTTYPE: u32 = 0xffff_f000 + 4;
+pub const VLAN_TAG: u32 = 0xffff_f000 + 44;
 pub const VLAN_TAG_PRESENT: u32 = 0xffff_f000 + 48;
 pub const PACKET_OUTGOING: u32 = 4;
 
@@ -83,7 +88,8 @@ pub fn assemble<L: Eq + Hash + Clone + Debug>(prog: &[Ins<L>]) -> Vec<libc::sock
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Meta {
     pub ifindex: u32,
-    pub tagged: bool,
+    /// The VLAN tag the kernel took off it, if it did.
+    pub tag: Option<u16>,
     pub pkttype: u32,
 }
 
@@ -115,7 +121,10 @@ pub fn run(prog: &[libc::sock_filter], pkt: &[u8], meta: Meta) -> u32 {
         match i.code & !0x18 {
             LD_ABS if i.k == IFINDEX && size == 4 => a = meta.ifindex,
             LD_ABS if i.k == PKTTYPE && size == 4 => a = meta.pkttype,
-            LD_ABS if i.k == VLAN_TAG_PRESENT && size == 4 => a = meta.tagged.into(),
+            LD_ABS if i.k == VLAN_TAG_PRESENT && size == 4 => {
+                a = meta.tag.is_some().into();
+            }
+            LD_ABS if i.k == VLAN_TAG && size == 4 => a = meta.tag.unwrap_or(0).into(),
             LD_ABS | LD_IND if size > 0 => {
                 let at = if i.code & IND != 0 { x + i.k } else { i.k };
                 let Some(v) = load(at as usize, size) else {
@@ -131,6 +140,9 @@ pub fn run(prog: &[libc::sock_filter], pkt: &[u8], meta: Meta) -> u32 {
                 x = (v & 0x0f) * 4;
             }
             _ if i.code == ALU | AND => a &= i.k,
+            _ if i.code == ALU | OR | X => a |= x,
+            _ if i.code == ALU | LSH => a <<= i.k,
+            _ if i.code == TAX => x = a,
             _ if i.code == ALU | SUB => a = a.wrapping_sub(i.k),
             _ if i.code & 0x07 == JMP => {
                 let with = if i.code & X != 0 { x } else { i.k };

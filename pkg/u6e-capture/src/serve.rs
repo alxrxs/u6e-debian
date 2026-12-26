@@ -156,6 +156,16 @@ fn how_said(how: CaptureMechanism) -> &'static str {
     }
 }
 
+/// The per-VLAN netdevs among `ports`, each as its BSS's index and its VLAN.
+fn vlans(ports: &BTreeMap<u32, String>) -> Vec<(u32, u16)> {
+    let vlan = |name: &String| {
+        let (bss, vid) = name.split_once('.')?;
+        let (index, _) = ports.iter().find(|(_, n)| *n == bss)?;
+        Some((*index, vid.parse().ok()?))
+    };
+    ports.values().filter_map(vlan).collect()
+}
+
 struct Capture {
     req: CaptureRequest,
     how: CaptureMechanism,
@@ -261,7 +271,8 @@ impl Capture {
         let now: BTreeMap<u32, String> = ports.map(|(n, i)| (*i, n.clone())).collect();
         if now != self.names {
             let idx: Vec<u32> = now.keys().copied().collect();
-            let prog = filter::ports(&idx, self.req.mac, &self.req.filter, self.req.snaplen)
+            let (r, vlans) = (&self.req, vlans(&now));
+            let prog = filter::ports(&idx, &vlans, r.mac, &r.filter, r.snaplen)
                 .map_err(io::Error::other)?;
             self.ports.filter(&prog)?;
             self.names = now;

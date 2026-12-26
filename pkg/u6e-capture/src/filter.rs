@@ -5,9 +5,13 @@
 //! On the Wi-Fi ports a frame is kept once: as it comes in from the client
 //! (its source) or as it goes out to it (its destination). A frame between
 //! two clients of the AP is seen coming in on one port and going out on the
-//! other, and is kept on whichever side the client is. On the mirror netdev
-//! every copy is the client's; a copy is a frame when the client's address
-//! is where a frame has its addresses, else an IP packet.
+//! other, and is kept on whichever side the client is. A per-VLAN netdev's
+//! frame passes its BSS's netdev too, tagged, and is kept on the per-VLAN one
+//! alone. It is told here, as it passes: once sent, a frame loses its tag
+//! below the BSS's netdev in the very buffer a packet socket reads later.
+//!
+//! On the mirror netdev every copy is the client's; a copy is a frame when
+//! the client's address is where a frame has its addresses, else an IP packet.
 //!
 //! The filter: a protocol (ICMP is ICMP and ICMPv6), a port (either end's,
 //! of TCP or UDP; a fragment past the first has none), a host (either
@@ -18,11 +22,11 @@
 use std::net::IpAddr;
 
 use u6e_proto::bpf::{
-    ABS, ALU, AND, B, H, IFINDEX, IND, Ins, JEQ, JGE, JMP, JSET, LD, LDX, MSH, PACKET_OUTGOING,
-    PKTTYPE, RET, W, assemble,
+    ABS, ALU, AND, B, H, IFINDEX, IND, Ins, JEQ, JGE, JMP, JSET, LD, LDX, LSH, MSH, OR,
+    PACKET_OUTGOING, PKTTYPE, RET, TAX, VLAN_TAG, VLAN_TAG_PRESENT, W, X, assemble,
 };
 use u6e_proto::msg::{CaptureFilter, FilterProto};
-use u6e_proto::packet::{ETH_ARP, ETH_IPV4, ETH_IPV6, ICMP, ICMPV6, TCP, UDP};
+use u6e_proto::packet::{ETH_8021Q, ETH_ARP, ETH_IPV4, ETH_IPV6, ICMP, ICMPV6, TCP, UDP};
 
 use Ins::{Jump, Label, Op};
 
@@ -199,11 +203,45 @@ fn body(p: &mut Vec<Ins<L>>, f: &CaptureFilter, l2: bool, keep: L) {
     }
 }
 
-/// The program for the Wi-Fi ports `ports` (their indices): the client
-/// `mac`'s frames, once each, that `f` keeps, cut at `snaplen`; refused
-/// past [`MAX_PORTS`] ports, whose jumps would not reach.
+/// Drops the frames of the per-VLAN netdevs `vlans`, each its BSS's index
+/// and its VLAN, on that BSS; falls through with any other.
+fn leave_to_vlans(p: &mut Vec<Ins<L>>, vlans: &[(u32, u16)]) {
+    if vlans.is_empty() {
+        return;
+    }
+    let [beside, inside, tag, theirs, other] =
+        ["beside", "inside", "tag", "theirs", "other"].map(|l| (l, 0));
+    p.extend([
+        Op(LD | ABS, VLAN_TAG_PRESENT),
+        Jump(JMP | JEQ, 1, beside),
+        Op(LD | H | ABS, 12),
+        Jump(JMP | JEQ, ETH_8021Q.into(), inside),
+        goto(other),
+        Label(inside),
+        Op(LD | H | ABS, 14),
+        goto(tag),
+        Label(beside),
+        Op(LD | ABS, VLAN_TAG),
+        Label(tag),
+        // The interface and the VLAN as one number: a jump per netdev.
+        Op(ALU | AND, 0xfff),
+        Op(TAX, 0),
+        Op(LD | ABS, IFINDEX),
+        Op(ALU | LSH, 12),
+        Op(ALU | OR | X, 0),
+    ]);
+    let key = |&(bss, vid): &(u32, u16)| Jump(JMP | JEQ, bss << 12 | u32::from(vid), theirs);
+    p.extend(vlans.iter().map(key));
+    p.extend([goto(other), Label(theirs), Op(RET, 0), Label(other)]);
+}
+
+/// The program for the Wi-Fi ports `ports` (their indices), `vlans` the
+/// per-VLAN netdevs among them (each its BSS's index and its VLAN): the
+/// client `mac`'s frames, once each, that `f` keeps, cut at `snaplen`;
+/// refused past [`MAX_PORTS`] ports, whose jumps would not reach.
 pub fn ports(
     ports: &[u32],
+    vlans: &[(u32, u16)],
     mac: [u8; 6],
     f: &CaptureFilter,
     snaplen: u16,
@@ -214,7 +252,9 @@ pub fn ports(
             ports.len()
         ));
     }
-    let mut p = vec![Op(LD | ABS, IFINDEX)];
+    let mut p = Vec::new();
+    leave_to_vlans(&mut p, vlans);
+    p.push(Op(LD | ABS, IFINDEX));
     for i in ports {
         p.push(Jump(JMP | JEQ, *i, ("port", 0)));
     }
@@ -333,7 +373,7 @@ pub mod tests {
     fn incoming(ifindex: u32) -> Meta {
         Meta {
             ifindex,
-            tagged: false,
+            tag: None,
             pkttype: 0,
         }
     }
@@ -341,14 +381,14 @@ pub mod tests {
     fn outgoing(ifindex: u32) -> Meta {
         Meta {
             ifindex,
-            tagged: false,
+            tag: None,
             pkttype: PACKET_OUTGOING,
         }
     }
 
     #[test]
     fn a_frame_is_kept_once_on_the_clients_side() {
-        let prog = ports(&[10, 11], CLIENT, &CaptureFilter::default(), 128).unwrap();
+        let prog = ports(&[10, 11], &[], CLIENT, &CaptureFilter::default(), 128).unwrap();
         let up = eth(OTHER, CLIENT, 0x0800, &ipv4(6, A, B, &ports_l4(5000, 443)));
         let down = eth(CLIENT, OTHER, 0x0800, &ipv4(6, B, A, &ports_l4(443, 5000)));
         assert_eq!(run(&prog, &up, incoming(10)), 128);
@@ -366,13 +406,67 @@ pub mod tests {
     }
 
     #[test]
+    fn a_bss_leaves_a_frame_to_the_vlan_netdev_over_it() {
+        // BSS 10 with VLAN 42's netdev, 11, and 43's, 12; BSS 20 with 42's.
+        let vlans = [(10, 42), (10, 43), (20, 42)];
+        let f = CaptureFilter::default();
+        let prog = ports(&[10, 11, 12, 20, 21], &vlans, CLIENT, &f, 128).unwrap();
+        let packet = ipv4(6, A, B, &ports_l4(5000, 443));
+        let up = eth(OTHER, CLIENT, 0x0800, &packet);
+        let down = eth(CLIENT, OTHER, 0x0800, &packet);
+        let tagged = |tci: u16, m: Meta| Meta {
+            tag: Some(tci),
+            ..m
+        };
+        // The tag taken off the frame, with a priority, or still in it.
+        let inside = |tci: u16| {
+            let inner = [&tci.to_be_bytes(), &[0x08, 0x00][..], &packet].concat();
+            eth(CLIENT, OTHER, 0x8100, &inner)
+        };
+        for (bss, vid, kept) in [
+            (10, 42, 0),
+            (10, 43, 0),
+            (20, 42, 0),
+            // No netdev of that VLAN is over the BSS: only it has the frame.
+            (20, 43, 128),
+            (10, 44, 128),
+            (10, 0, 128),
+        ] {
+            for tci in [vid, 0xe000 | vid] {
+                let what = format!("BSS {bss}, tag {tci:#x}");
+                assert_eq!(run(&prog, &up, tagged(tci, incoming(bss))), kept, "{what}");
+                assert_eq!(
+                    run(&prog, &down, tagged(tci, outgoing(bss))),
+                    kept,
+                    "{what}"
+                );
+                assert_eq!(run(&prog, &inside(tci), outgoing(bss)), kept, "{what}");
+            }
+        }
+        // The VLANs' netdevs have it untagged, as a BSS has its own clients'.
+        for i in [10, 11, 12, 20, 21] {
+            assert_eq!(run(&prog, &up, incoming(i)), 128, "{i}");
+            assert_eq!(run(&prog, &down, outgoing(i)), 128, "{i}");
+        }
+    }
+
+    #[test]
     fn a_program_names_at_most_max_ports_and_reaches_the_last() {
         let all: Vec<u32> = (1..=MAX_PORTS as u32).collect();
-        let prog = ports(&all, CLIENT, &CaptureFilter::default(), 128).unwrap();
+        let prog = ports(&all, &[], CLIENT, &CaptureFilter::default(), 128).unwrap();
         let up = eth(OTHER, CLIENT, 0x0800, &ipv4(6, A, B, &ports_l4(5000, 443)));
         assert_eq!(run(&prog, &up, incoming(MAX_PORTS as u32)), 128);
+        // All but one of them a VLAN's netdev over that one.
+        let vlans: Vec<(u32, u16)> = (1..MAX_PORTS as u16).map(|v| (1, v)).collect();
+        let prog = ports(&all, &vlans, CLIENT, &CaptureFilter::default(), 128).unwrap();
+        assert_eq!(run(&prog, &up, incoming(MAX_PORTS as u32)), 128);
+        let last = Meta {
+            tag: Some(MAX_PORTS as u16 - 1),
+            ..incoming(1)
+        };
+        assert_eq!(run(&prog, &up, last), 0);
         let more: Vec<u32> = (1..=MAX_PORTS as u32 + 1).collect();
-        let e = ports(&more, CLIENT, &CaptureFilter::default(), 128).unwrap_err();
+        let e = ports(&more, &[], CLIENT, &CaptureFilter::default(), 128).unwrap_err();
         assert!(e.starts_with("129 Wi-Fi ports"), "{e}");
     }
 
@@ -438,7 +532,7 @@ pub mod tests {
             (filter(Some(FilterProto::Tcp), Some(80), v4a), [false; 6]),
         ];
         for (i, (f, want)) in cases.iter().enumerate() {
-            let prog = ports(&[10], CLIENT, f, 96).unwrap();
+            let prog = ports(&[10], &[], CLIENT, f, 96).unwrap();
             for (j, pkt) in all.iter().enumerate() {
                 let kept = run(&prog, pkt, incoming(10));
                 assert_eq!(kept == 96, want[j], "filter {i} ({f:?}), packet {j}");
@@ -453,7 +547,7 @@ pub mod tests {
         frag[6] = 0x00;
         frag[7] = 0x10;
         let pkt = eth(OTHER, CLIENT, 0x0800, &frag);
-        let prog = ports(&[10], CLIENT, &filter(None, Some(53), None), 64).unwrap();
+        let prog = ports(&[10], &[], CLIENT, &filter(None, Some(53), None), 64).unwrap();
         assert_eq!(run(&prog, &pkt, incoming(10)), 0);
         // The first fragment carries them.
         let mut first = ipv4(17, A, B, &ports_l4(5353, 53));

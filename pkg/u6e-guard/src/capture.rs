@@ -188,7 +188,7 @@ mod tests {
     fn run_tagged(prog: &[libc::sock_filter], pkt: &[u8], ifindex: u32, tagged: bool) -> u32 {
         let meta = Meta {
             ifindex,
-            tagged,
+            tag: tagged.then_some(42),
             pkttype: 0,
         };
         u6e_proto::bpf::run(prog, pkt, meta)

@@ -29,6 +29,8 @@ Every other sandbox setting is at its most restrictive. `ProcSubset=all` stays b
 
 The capture reads the client's frames on the Wi-Fi ports (its BSS and per-VLAN interfaces, looked at again every 2 s so a new per-VLAN interface is read within that), each frame once: as it comes in from the client, or as it goes out to it. A frame between two clients of the access point is kept on whichever side the client is.
 
+A per-VLAN interface is an 802.1Q interface over its BSS's, so its frames pass both. They are kept on the per-VLAN one alone, untagged; the BSS's own are those of a client with no VLAN interface, and those of a new per-VLAN interface until it is read. The kernel's filter tells them apart as they pass, because a frame sent loses its tag below the BSS's interface in the very buffer the capture reads later: a BSS's copy of a tagged frame can be damaged. The per-VLAN interface's copy cannot, since the kernel puts the tag in a buffer of its own.
+
 Traffic between two clients of one BSS never reaches the host (the radio and the NSS forward it), so no capture holds it. The radios capture nothing on the air: there is no monitor interface, because one cuts an associated client's traffic while it exists.
 
 ## Taking the flows from the offload
@@ -85,6 +87,6 @@ A capture ends at its deadline, at its size limit, when the agent shuts its side
 
 `cargo test -p u6e-capture` runs the filter programs (through the BPF interpreter in `u6e-proto`), the pcapng writer and the offload's restore logic offline.
 
-The `live` tests run a capture against a real kernel and nftables in a network namespace of the test's own, with veth pairs for a BSS port and a per-VLAN port. They check that the client's frames are captured once each and another client's not, that only the client's are marked, and that the flows are given back however the capture ends. They need `CAP_SYS_ADMIN`, `CAP_NET_ADMIN`, `ip` and `nft`; without them they say so and pass.
+The `live` tests run a capture against a real kernel and nftables in a network namespace of the test's own, with veth pairs for a BSS port and a per-VLAN port. They check that the client's frames are captured once each (also with 802.1Q interfaces over a BSS's, one of them made during the capture) and another client's not, that only the client's are marked, and that the flows are given back however the capture ends. They need `CAP_SYS_ADMIN`, `CAP_NET_ADMIN`, `ip` and `nft`; without them they say so and pass.
 
 `test/helper-units.sh` checks the unit's sandbox on a real systemd; see [Testing](../../docs/testing.md).

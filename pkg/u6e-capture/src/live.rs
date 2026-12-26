@@ -25,7 +25,7 @@ use u6e_proto::testing::{TestDir, in_netns, ip, raw, send};
 use crate::filter::tests::{CLIENT, OTHER, eth, ipv4, ports_l4};
 use crate::offload::tests::{STOP, ap, pending, read};
 use crate::offload::{Paths, TABLE};
-use crate::pcapng::tests::blocks;
+use crate::pcapng::tests::{blocks, packets};
 use crate::pcapng::{EPB, IDB, SHB};
 use crate::serve::{self, Config};
 
@@ -225,6 +225,70 @@ fn a_clients_frames_both_ways_are_captured_once_and_only_its_flows_leave_the_off
             let text = String::from_utf8_lossy(&out.stdout);
             assert_eq!(text.lines().count(), 3, "{text}");
         }
+    });
+}
+
+/// A BSS's netdev has the frames of the 802.1Q netdevs over it too, theirs
+/// tagged: coming in and going out, the tag beside the frame (veth) or in it
+/// (dummy, as an AP's radio).
+#[test]
+fn a_frame_of_a_vlan_netdev_is_not_captured_from_its_bss_too() {
+    on_an_ap(|| {
+        ip("link add wlan24 type dummy");
+        ip("link set wlan24 up");
+        let vlan = |bss: &str, vid: u16| {
+            ip(&format!(
+                "link add link {bss} name {bss}.{vid} type vlan id {vid}"
+            ));
+            ip(&format!("link set {bss}.{vid} up"));
+        };
+        vlan("wlan5", 43);
+        vlan("wlan24", 43);
+        let t = TestDir::new();
+        let p = scratch_ap(&t);
+        let (mut agent, h) = start(&p, &request(60));
+        let _ = first(&mut agent);
+        // Each frame is told by its length, `n` without a tag.
+        let packet = |n: usize| ipv4(6, [192, 0, 2, 10], [198, 51, 100, 7], &vec![0; n - 34]);
+        let up = |n| eth(OTHER, CLIENT, 0x0800, &packet(n));
+        let down = |n| eth(CLIENT, OTHER, 0x0800, &packet(n));
+        let up_in = |vid: u16, n| {
+            let inner = [&vid.to_be_bytes(), &[0x08, 0x00][..], &packet(n)].concat();
+            eth(OTHER, CLIENT, 0x8100, &inner)
+        };
+        send(&raw("c5"), &up_in(43, 100));
+        send(&raw("wlan5.43"), &down(101));
+        send(&raw("wlan24.43"), &down(102));
+        // A client on the BSS itself.
+        send(&raw("c5"), &up(103));
+        send(&raw("wlan5"), &down(104));
+        // It moves to a VLAN whose netdev comes during the capture.
+        send(&raw("c5"), &up_in(44, 105));
+        vlan("wlan5", 44);
+        thread::sleep(Duration::from_millis(2500));
+        send(&raw("c5"), &up_in(44, 106));
+        send(&raw("wlan5.44"), &down(107));
+        thread::sleep(Duration::from_millis(300));
+        agent.shutdown(Shutdown::Write).unwrap();
+        let msgs = read_all(&mut agent);
+        h.join().unwrap().unwrap();
+        let (f, _) = file(&msgs);
+        let mut got = packets(&f);
+        got.sort_by_key(|(_, n)| *n);
+        assert_eq!(
+            got,
+            [
+                ("wlan5.43", 100),
+                ("wlan5.43", 101),
+                ("wlan24.43", 102),
+                ("wlan5", 103),
+                ("wlan5", 104),
+                ("wlan5", 105),
+                ("wlan5.44", 106),
+                ("wlan5.44", 107),
+            ]
+            .map(|(name, n)| (name.to_owned(), n))
+        );
     });
 }
 
