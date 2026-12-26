@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zefir Kurtisi <zefir.kurtisi@westermo.com>
+Date: Wed, 28 Oct 2026 10:47:15 +0100
+Subject: [PATCH] AP: Do not mark STA authorized before its TK is set (EAP)
+
+mac80211 transmits Data frames to a STA in AUTHORIZED state without
+encryption if no pairwise key is configured for it, unless a key had
+been configured for that STA entry before (WLAN_STA_USES_ENCRYPTION).
+hostapd could mark the STA authorized in the driver before its TK was
+configured, which could result in unprotected Data frames being sent to
+the STA during (re)association.
+
+With IEEE 802.1X, the EAPOL portValid variable survives a reassociation
+without a preceding Authentication frame since WPA_PTK does not go
+through INITIALIZE, so the EAPOL authenticator authorized the port again
+as soon as EAP or PMKSA caching succeeded, before the new 4-way
+handshake. Clear portValid, and keyDone along with it, in
+ieee802_1x_new_station(), matching a newly allocated EAPOL state
+machine. Clearing portValid earlier, while AUTH_PAE is still
+AUTHENTICATED, would make AUTH_PAE send EAP-Failure and disconnect the
+STA.
+
+Signed-off-by: Zefir Kurtisi <zefir.kurtisi@gmail.com>
+---
+ src/ap/ieee802_1x.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/ap/ieee802_1x.c b/src/ap/ieee802_1x.c
+index c81558ea1..1ea5c896f 100644
+--- a/src/ap/ieee802_1x.c
++++ b/src/ap/ieee802_1x.c
+@@ -1540,6 +1540,20 @@ void ieee802_1x_new_station(struct hostapd_data *hapd, struct sta_info *sta)
+ 	}
+ #endif /* CONFIG_FILS */
+ 
++	/*
++	 * With WPA, the port becomes valid only after the 4-way handshake of
++	 * this association. On reassociation, portValid and keyDone may still
++	 * be set from the previous association. A stale portValid would
++	 * authorize the port as soon as EAP or PMKSA caching succeeds, before
++	 * the new TK is configured; with portValid cleared, a stale keyDone
++	 * would make AUTH_PAE fail the PMKSA caching case. Start from the same
++	 * state as a new EAPOL state machine.
++	 */
++	if (hapd->conf->wpa) {
++		sta->eapol_sm->portValid = false;
++		sta->eapol_sm->keyDone = false;
++	}
++
+ 	pmksa = wpa_auth_sta_get_pmksa(sta->wpa_sm);
+ 	if (pmksa && ieee802_1x_pmksa_expires_soon(sta->eapol_sm, pmksa)) {
+ 		hostapd_logger(hapd, sta->addr, HOSTAPD_MODULE_IEEE8021X,
+-- 
+2.47.3
+

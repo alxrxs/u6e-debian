@@ -10,7 +10,7 @@ The hostapd package the images run: a pinned upstream development snapshot, buil
 |---|---|
 | Upstream source | hostap `main` at commit `5b156e272a0266ca6be0f394192bad42b0ff176c` (newer than the 2.12 release: AP-side Wi-Fi QoS Management) |
 | Packaging | Debian's `wpa` 2.11-2 (experimental), fetched from snapshot.debian.org and checked against its SHA-256 |
-| Package version | `2:2.13~git20261001-0+u6e45` |
+| Package version | `2:2.13~git20261001-0+u6e46` |
 | Build profile | `pkg.wpa.nogui noudeb nodoc`, `nocheck`, without hostapd's testing options |
 | Extra features | `pkg/hostapd/hostapd.config`: RADIUS over TLS, proxy ARP, `prune_roamed_sta`, PASN, DPP 3, EAP-TEAP, PMKSA privacy, taxonomy, encrypted association, 802.11be, NAN USD, SQLite, epoll, syslog debug, robust AV |
 | Features of Debian's configuration | OWE, SAE-PK, Hotspot 2.0 and Interworking, among others |
@@ -24,7 +24,7 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 
 ## The patches
 
-70 patches in `pkg/hostapd/`, applied in the order `build.sh` lists them. 64 are ours, written for upstream submission; each patch's message says what and why. Four are upstream commits newer than the pinned snapshot, and two (`ft-first-sta-group-init` and its test) are Pyry Kontio's from the hostap list.
+73 patches in `pkg/hostapd/`, applied in the order `build.sh` lists them. 66 are ours, written for upstream submission; each patch's message says what and why. Five are upstream commits newer than the pinned snapshot, and two (`ft-first-sta-group-init` and its test) are Pyry Kontio's from the hostap list.
 
 **Radio and discovery**
 
@@ -94,6 +94,9 @@ To build a new package, change `REV`, `UP` and `VER` in `pkg/hostapd/build.sh`; 
 | `group-rekey-overlap` | A group rekey that starts while a client still has the previous one to answer sends that client the new keys, and an answer to the older message no longer counts for them; a key that is in use is not overwritten |
 | `vlan-igtk` | All VLANs of a BSS use one IGTK, as they already do one BIGTK, so every client can verify a group addressed Management frame, such as a Deauthentication frame for all. A client can forge such frames to clients in other VLANs of its BSS, as it can to any client of a BSS without VLANs |
 | `mgmt-group-keys-delay` | A new IGTK and BIGTK are used five seconds after they were sent, when each client has either confirmed them or been disconnected, instead of before any client in a VLAN has them. A rekey of a transmitted BSS includes the nontransmitted ones, whose clients need its BIGTK. A client that joins within those seconds cannot verify Beacon frames until they are over |
+| `eap-authorized-after-tk` (upstream 58c3c78de) | A client that returns with cached keys is authorized only once its new pairwise key is set, and is no longer disconnected for a state left from its last association |
+| `radius-abandoned-exchange` | A login that a client broke off leaves nothing behind: its RADIUS State attribute no longer goes out with the client's next login, which FreeRADIUS rejects |
+| `eap-restart-new-assoc` | A client that associates again in the middle of its login gets a new EAP request at once, not the old one's next retransmission up to 20 s later |
 | `gtk-rekey-defer` | Upstream commit 6be3d1e31: a group rekey that a client asks for runs after its request has been handled, not within it, where it could free the client's state while still in use |
 | `wpa-deny-ptk0-ptk-valid` | A PTK0 rekey is refused only for a client that has a pairwise key, not one that has just (re)associated |
 | `assoc-resp-implicit-ack` | A Class 3 frame completes an association whose response lost its acknowledgement |

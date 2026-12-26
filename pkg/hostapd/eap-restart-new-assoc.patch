@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Sat, 26 Dec 2026 22:27:05 +0200
+Subject: [PATCH] AP: Restart EAP when a STA associates again during EAP
+ authentication
+
+If a STA associated again while its previous EAP authentication was still
+in progress, hostapd continued with that one. It set reAuthenticate, which
+the Authenticator PAE state machine looks at only in the AUTHENTICATED
+state. The port being disabled and enabled for the new association goes
+unnoticed as well since the EAPOL state machines run only after that. The
+STA expects an EAP-Request/Identity, but got nothing until the old EAP
+request was retransmitted, which takes 3 seconds or, if that has been done
+already, 6, 12, or 20 seconds. Unless the client itself sends an
+EAPOL-Start, the user sees it associated without a working connection for
+that time or until it gives up on the AP.
+
+Behave as if the STA had sent an EAPOL-Start. This aborts an authentication
+in progress and has the same result as reAuthenticate otherwise. It is
+cleared once the new authentication has started, so EAP is started only
+once. Clear it also on association, so that it does not start EAP after FT,
+FILS, or PMKSA caching.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ src/ap/ieee802_1x.c        |   9 +++-
+ tests/hwsim/test_radius.py | 103 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 110 insertions(+), 2 deletions(-)
+
+diff --git a/src/ap/ieee802_1x.c b/src/ap/ieee802_1x.c
+index 42df40b7b..802f243bc 100644
+--- a/src/ap/ieee802_1x.c
++++ b/src/ap/ieee802_1x.c
+@@ -1495,6 +1495,9 @@ void ieee802_1x_new_station(struct hostapd_data *hapd, struct sta_info *sta)
+ 		hostapd_logger(hapd, sta->addr, HOSTAPD_MODULE_IEEE8021X,
+ 			       HOSTAPD_LEVEL_DEBUG, "restart authentication");
+ 		eapol_auth_restart_sm(sta->eapol_sm);
++		/* A request from the previous association is not to start EAP
++		 * if that is skipped below. */
++		sta->eapol_sm->eapolStart = false;
+ #ifndef CONFIG_NO_RADIUS
+ 		ieee802_1x_forget_radius_exchange(hapd, sta);
+ #endif /* CONFIG_NO_RADIUS */
+@@ -1618,9 +1621,11 @@ void ieee802_1x_new_station(struct hostapd_data *hapd, struct sta_info *sta)
+ 			/*
+ 			 * Force EAPOL state machines to start
+ 			 * re-authentication without having to wait for the
+-			 * Supplicant to send EAPOL-Start.
++			 * Supplicant to send EAPOL-Start. reAuthenticate would
++			 * not be enough for this since it has no effect on an
++			 * authentication that is still in progress.
+ 			 */
+-			sta->eapol_sm->reAuthenticate = true;
++			sta->eapol_sm->eapolStart = true;
+ 		}
+ 		eapol_auth_step(sta->eapol_sm);
+ 	}
+diff --git a/tests/hwsim/test_radius.py b/tests/hwsim/test_radius.py
+index d131e1e87..8ffe74504 100644
+--- a/tests/hwsim/test_radius.py
++++ b/tests/hwsim/test_radius.py
+@@ -20,6 +20,7 @@ import threading
+ import time
+ 
+ import hostapd
++import hwsim_utils
+ from utils import *
+ from test_ap_hs20 import build_dhcp_ack
+ from test_ap_ft import ft_params1, start_ft_eap, connect_ft_eap, roam_ft_eap
+@@ -2085,3 +2086,105 @@ def test_radius_auth_abandoned_fils(dev, apdev):
+             raise Exception("No connection using FILS: " + str(ev))
+         check_same_entry(dev[0], hapd, session)
+         proxy.check_first_requests(3)
++
++def start_eap_and_leave(dev, apdev, proxy, stop):
++    """Leave during the EAP authentication, unnoticed by the AP"""
++    check_radio_disabled_support(dev)
++    params = hostapd.wpa2_eap_params(ssid="radius-auth")
++    params["auth_server_port"] = str(proxy.PORT)
++    hapd = hostapd.add_ap(apdev, params)
++    dev.set("ext_eapol_frame_io", "1")
++    connect(dev, "radius-auth", wait_connect=False)
++    stop(dev, hapd)
++    return hapd, leave_silently(dev, hapd)
++
++def test_radius_auth_new_assoc_during_eap(dev, apdev):
++    """RADIUS authentication and new association during EAP"""
++    with RadiusAuthProxy() as proxy:
++        hapd, session = start_eap_and_leave(dev[0], apdev[0], proxy,
++                                            abandon_eap)
++        dev[0].set("ext_eapol_frame_io", "0")
++        dev[0].request("RECONNECT")
++        ev = dev[0].wait_event(["Associated with"], timeout=10)
++        if ev is None:
++            raise Exception("No new association")
++        start = time.time()
++        ev = hapd.wait_event(["CTRL-EVENT-EAP-STARTED",
++                              "CTRL-EVENT-EAP-RETRANSMIT"], timeout=1)
++        if ev is None or "CTRL-EVENT-EAP-STARTED" not in ev:
++            raise Exception("EAP not started for the new association: " + str(ev))
++        dev[0].wait_connected()
++        duration = time.time() - start
++        logger.info("Connected %.3f s after the association" % duration)
++        # The first EAP retransmission would be after three seconds
++        if duration > 1.5:
++            raise Exception("Connection took too long: %.3f s" % duration)
++        check_same_entry(dev[0], hapd, session)
++        proxy.check_first_requests(2)
++        ev = hapd.wait_event(["EAPOL-4WAY-HS-COMPLETED",
++                              "CTRL-EVENT-EAP-STARTED"], timeout=1)
++        if ev is None or "EAPOL-4WAY-HS-COMPLETED" not in ev:
++            raise Exception("EAP not completed at once: " + str(ev))
++
++def test_radius_auth_late_reply(dev, apdev):
++    """RADIUS reply for an abandoned authentication after a new association"""
++    def stop(dev, hapd):
++        proxy.hold = True
++        send_identity(dev, hapd)
++        for i in range(50):
++            if proxy.held:
++                return
++            time.sleep(0.1)
++        raise Exception("No reply from the RADIUS server")
++
++    with RadiusAuthProxy() as proxy:
++        hapd, session = start_eap_and_leave(dev[0], apdev[0], proxy, stop)
++        dev[0].request("RECONNECT")
++        frame = wait_identity(dev[0])
++        # The Access-Challenge for the first association arrives only now
++        proxy.hold = False
++        time.sleep(0.5)
++        dev[0].set("ext_eapol_frame_io", "0")
++        send_identity(dev[0], hapd, frame)
++        ev = dev[0].wait_event(["CTRL-EVENT-CONNECTED",
++                                "CTRL-EVENT-DISCONNECTED"], timeout=5)
++        proxy.check_first_requests(2)
++        if ev is None or "CTRL-EVENT-CONNECTED" not in ev:
++            raise Exception("No connection: " + str(ev))
++        check_same_entry(dev[0], hapd, session)
++
++        # The first Access-Request is not to be retransmitted, since that would
++        # end in moving to another RADIUS server.
++        time.sleep(4)
++        proxy.check_first_requests(2)
++
++def run_radius_auth_old_entry(dev, apdev, pmksa):
++    check_radio_disabled_support(dev)
++    with RadiusAuthProxy() as proxy:
++        params = hostapd.wpa2_eap_params(ssid="radius-auth")
++        params["auth_server_port"] = str(proxy.PORT)
++        hapd = hostapd.add_ap(apdev, params)
++        connect(dev, "radius-auth")
++        hapd.wait_4way_hs(addr=dev.own_addr())
++        for i in range(2):
++            session = leave_silently(dev, hapd)
++            if not pmksa:
++                dev.request("PMKSA_FLUSH")
++            dev.request("RECONNECT")
++            dev.wait_connected()
++            hapd.wait_4way_hs(addr=dev.own_addr())
++            check_same_entry(dev, hapd, session)
++            ev = dev.wait_event(["CTRL-EVENT-EAP-STARTED",
++                                 "CTRL-EVENT-DISCONNECTED"], timeout=1)
++            if ev is not None:
++                raise Exception("Unexpected event after connection: " + ev)
++            hwsim_utils.test_connectivity(dev, hapd)
++            proxy.check_first_requests(1 if pmksa else i + 2)
++
++def test_radius_auth_new_assoc_old_entry(dev, apdev):
++    """RADIUS authentication for a new association with an old STA entry"""
++    run_radius_auth_old_entry(dev[0], apdev[0], False)
++
++def test_radius_auth_pmksa_old_entry(dev, apdev):
++    """PMKSA caching for a new association with an old STA entry"""
++    run_radius_auth_old_entry(dev[0], apdev[0], True)
+-- 
+2.47.3
+

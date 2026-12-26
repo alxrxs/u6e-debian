@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 REV=5b156e272a0266ca6be0f394192bad42b0ff176c  # hostap main, 2026-10-01
-UP=2.13~git20261001 DEBVER=2.11-2 VER=2:2.13~git20261001-0+u6e45
+UP=2.13~git20261001 DEBVER=2.11-2 VER=2:2.13~git20261001-0+u6e46
 [ ! -e work ] || { echo "work exists; remove it first" >&2; exit 1; }
 mkdir work; mkdir -p out
 git clone -q https://w1.fi/hostap.git work/src
@@ -46,7 +46,8 @@ for p in no-pri-sec-switch-option rnr-6ghz-psd \
 	ft-eap-reauth-test-wait \
 	group-key-link-up group-key-link-up-test group-rekey-sta-freed group-rekey-sta-freed-test \
 	ft-pmf-separate-sm ft-pmf-sa-query gtk-rekey-defer \
-	group-rekey-overlap vlan-igtk mgmt-group-keys-delay; do
+	group-rekey-overlap vlan-igtk mgmt-group-keys-delay \
+	eap-authorized-after-tk radius-abandoned-exchange eap-restart-new-assoc; do
 	cp $p.patch $D/patches/
 	echo $p.patch >> $D/patches/series
 done

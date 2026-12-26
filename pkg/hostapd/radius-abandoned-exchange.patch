@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrei-Alexandru Bleortu <me@andrei-z.com>
+Date: Sat, 26 Dec 2026 22:27:05 +0200
+Subject: [PATCH] RADIUS: Do not continue an abandoned authentication in the
+ next one
+
+The State attribute of the last Access-Challenge is copied to the next
+Access-Request. If the STA abandoned that EAP authentication, e.g., by
+roaming to another AP, and the AP kept the STA entry, the attribute was
+included in the first Access-Request of the next authentication of the STA.
+For a STA that had returned using FT or PMKSA caching, this could be a
+reauthentication much later. RFC 2865 allows the attribute only in a reply
+to the Access-Challenge and FreeRADIUS rejects the request ("Ignoring
+EAP-Identity which contains a State attribute"). As a result, a client with
+correct credentials was disconnected and had to wait before it could try
+again.
+
+Forget the last RADIUS message when the STA associates. In addition, drop
+a pending Access-Request when the STA associates or the authentication is
+aborted. A late Access-Challenge would bring back the same issue and a late
+Access-Accept would change the VLAN and session timeout of the STA. If only
+the reply was ignored, the Access-Request would be retransmitted until the
+RADIUS client moves to another server. FILS with ERP sends its
+Access-Request already before the association, so drop the old state there
+as well. Such an EAP-Initiate/Re-auth message is always the first one of an
+exchange.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ src/ap/ieee802_1x.c        |  32 ++++++-
+ tests/hwsim/test_ap_ft.py  |   3 +-
+ tests/hwsim/test_radius.py | 186 ++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 216 insertions(+), 5 deletions(-)
+
+diff --git a/src/ap/ieee802_1x.c b/src/ap/ieee802_1x.c
+index 1ea5c896f..42df40b7b 100644
+--- a/src/ap/ieee802_1x.c
++++ b/src/ap/ieee802_1x.c
+@@ -791,6 +791,27 @@ int add_sqlite_radius_attr(struct hostapd_data *hapd, struct sta_info *sta,
+ }
+ 
+ 
++/*
++ * Forget the RADIUS exchange of an authentication that will not be continued.
++ * The server would reject the first Access-Request of the next authentication
++ * if that included the State attribute from the last Access-Challenge. A reply
++ * to a pending Access-Request is not to be processed anymore, so do not
++ * retransmit that either.
++ */
++static void ieee802_1x_forget_radius_exchange(struct hostapd_data *hapd,
++					      struct sta_info *sta)
++{
++	struct eapol_state_machine *sm = sta->eapol_sm;
++
++	radius_msg_free(sm->last_recv_radius);
++	sm->last_recv_radius = NULL;
++	if (sm->radius_identifier >= 0) {
++		radius_client_flush_auth(hapd->radius, sta->addr);
++		sm->radius_identifier = -1;
++	}
++}
++
++
+ void ieee802_1x_encapsulate_radius(struct hostapd_data *hapd,
+ 				   struct sta_info *sta,
+ 				   const u8 *eap, size_t len)
+@@ -801,6 +822,10 @@ void ieee802_1x_encapsulate_radius(struct hostapd_data *hapd,
+ 	if (!sm)
+ 		return;
+ 
++	/* ERP does not continue an earlier EAP exchange */
++	if (len > 0 && eap[0] == EAP_CODE_INITIATE)
++		ieee802_1x_forget_radius_exchange(hapd, sta);
++
+ 	ieee802_1x_learn_identity(hapd, sm, eap, len);
+ 
+ 	wpa_printf(MSG_DEBUG, "Encapsulating EAP message into a RADIUS packet");
+@@ -1470,7 +1495,9 @@ void ieee802_1x_new_station(struct hostapd_data *hapd, struct sta_info *sta)
+ 		hostapd_logger(hapd, sta->addr, HOSTAPD_MODULE_IEEE8021X,
+ 			       HOSTAPD_LEVEL_DEBUG, "restart authentication");
+ 		eapol_auth_restart_sm(sta->eapol_sm);
+-
++#ifndef CONFIG_NO_RADIUS
++		ieee802_1x_forget_radius_exchange(hapd, sta);
++#endif /* CONFIG_NO_RADIUS */
+ 	}
+ 
+ #ifdef CONFIG_WPS
+@@ -2305,8 +2332,7 @@ void ieee802_1x_abort_auth(struct hostapd_data *hapd, struct sta_info *sta)
+ 		       HOSTAPD_LEVEL_DEBUG, "aborting authentication");
+ 
+ #ifndef CONFIG_NO_RADIUS
+-	radius_msg_free(sm->last_recv_radius);
+-	sm->last_recv_radius = NULL;
++	ieee802_1x_forget_radius_exchange(hapd, sta);
+ #endif /* CONFIG_NO_RADIUS */
+ 
+ 	if (sm->eap_if->eapTimeout) {
+diff --git a/tests/hwsim/test_ap_ft.py b/tests/hwsim/test_ap_ft.py
+index 67fb98b31..77db2a6aa 100644
+--- a/tests/hwsim/test_ap_ft.py
++++ b/tests/hwsim/test_ap_ft.py
+@@ -1980,7 +1980,7 @@ def wait_sta_4way(hapd, addr, timeout=5):
+             if w in ev and addr in ev:
+                 want.discard(w)
+ 
+-def start_ft_eap(apdev, reauth=(None, None)):
++def start_ft_eap(apdev, reauth=(None, None), extra_params={}):
+     """Two APs of a mobility domain with FT-EAP, PMF, and the given
+     eap_reauth_period values"""
+     aps = []
+@@ -1993,6 +1993,7 @@ def start_ft_eap(apdev, reauth=(None, None)):
+             params["eap_reauth_period"] = str(reauth[i])
+             # Also a STA entry from before a roam is to be tested
+             params["skip_prune_assoc"] = "1"
++        params.update(extra_params)
+         aps.append(hostapd.add_ap(apdev[i], params))
+     return aps
+ 
+diff --git a/tests/hwsim/test_radius.py b/tests/hwsim/test_radius.py
+index de88b0b18..d131e1e87 100644
+--- a/tests/hwsim/test_radius.py
++++ b/tests/hwsim/test_radius.py
+@@ -13,6 +13,7 @@ logger = logging.getLogger()
+ import os
+ import select
+ import signal
++import socket
+ import struct
+ import subprocess
+ import threading
+@@ -21,8 +22,10 @@ import time
+ import hostapd
+ from utils import *
+ from test_ap_hs20 import build_dhcp_ack
+-from test_ap_ft import ft_params1
++from test_ap_ft import ft_params1, start_ft_eap, connect_ft_eap, roam_ft_eap
+ from test_eap_proto import add_message_authenticator_attr, build_message_auth
++from test_eap_proto import EAP_CODE_RESPONSE, EAP_CODE_INITIATE, EAP_TYPE_IDENTITY
++from test_erp import start_erp_as
+ 
+ def connect(dev, ssid, wait_connect=True):
+     dev.connect(ssid, key_mgmt="WPA-EAP", scan_freq="2412",
+@@ -1901,3 +1904,184 @@ def test_radius_eapol_test(dev, apdev, test_params):
+     logger.debug("eapol_test: " + res.decode().strip())
+     if "SUCCESS" not in res.decode().splitlines():
+         raise Exception("eapol_test did not report success")
++
++class RadiusAuthProxy:
++    """Relay between an AP and a RADIUS authentication server that knows the
++    Access-Request messages and can delay the replies"""
++    PORT = 18139
++
++    def __init__(self, server_port=1812):
++        self.ap = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
++        self.ap.bind(("127.0.0.1", self.PORT))
++        self.server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
++        self.server.connect(("127.0.0.1", server_port))
++        self.requests = []
++        self.hold = False
++        self.held = []
++        self.stop = threading.Event()
++        self.thread = threading.Thread(target=self.run)
++
++    def __enter__(self):
++        self.thread.start()
++        return self
++
++    def __exit__(self, type, value, traceback):
++        self.stop.set()
++        self.thread.join()
++        self.ap.close()
++        self.server.close()
++
++    def run(self):
++        addr = None
++        while not self.stop.is_set():
++            ready = select.select([self.ap, self.server], [], [], 0.1)[0]
++            if self.ap in ready:
++                msg, addr = self.ap.recvfrom(4096)
++                self.requests.append(self.parse(msg))
++                self.server.send(msg)
++            if self.server in ready:
++                self.held.append(self.server.recv(4096))
++            while self.held and not self.hold:
++                self.ap.sendto(self.held.pop(0), addr)
++
++    def parse(self, msg):
++        """EAP message and State attribute of a RADIUS message"""
++        eap = b''
++        state = None
++        pos = 20
++        while pos + 2 <= len(msg) and msg[pos + 1] >= 2:
++            value = msg[pos + 2:pos + msg[pos + 1]]
++            if msg[pos] == 79:
++                eap += value
++            elif msg[pos] == 24:
++                state = value
++            pos += msg[pos + 1]
++        logger.info("Access-Request: EAP %s State %s" % (eap.hex(), state))
++        return eap, state
++
++    def check_first_requests(self, count):
++        """Check the Access-Requests that start an authentication"""
++        states = [state for eap, state in self.requests
++                  if eap[0] == EAP_CODE_INITIATE or
++                  (eap[0] == EAP_CODE_RESPONSE and
++                   eap[4] == EAP_TYPE_IDENTITY)]
++        if any(states):
++            raise Exception("New authentication started with an old State attribute")
++        if len(states) != count:
++            raise Exception("Unexpected number of authentications: %d" % len(states))
++
++def wait_eap_response(dev):
++    """Get an EAP-Response that is not sent due to ext_eapol_frame_io=1"""
++    ev = dev.wait_event(["EAPOL-TX"], timeout=5)
++    if ev is None:
++        raise Exception("No EAPOL-TX event")
++    frame = ev.split(' ')[2]
++    raw = binascii.unhexlify(frame)
++    if raw[1] != 0 or raw[4] != EAP_CODE_RESPONSE:
++        raise Exception("Not an EAP-Response: " + frame)
++    return frame, raw[8]
++
++def wait_identity(dev):
++    frame, eap_type = wait_eap_response(dev)
++    if eap_type != EAP_TYPE_IDENTITY:
++        raise Exception("Not an EAP-Response/Identity")
++    return frame
++
++def send_identity(dev, hapd, frame=None):
++    if frame is None:
++        frame = wait_identity(dev)
++    if "OK" not in hapd.request("EAPOL_RX " + dev.own_addr() + " " + frame):
++        raise Exception("EAPOL_RX to hostapd failed")
++
++def abandon_eap(dev, hapd):
++    """Answer only the EAP-Request/Identity and not the first request from the
++    RADIUS server. The STA needs to have ext_eapol_frame_io=1."""
++    send_identity(dev, hapd)
++    if wait_eap_response(dev)[1] == EAP_TYPE_IDENTITY:
++        raise Exception("No EAP-Request from the RADIUS server")
++
++def check_radio_disabled_support(dev):
++    if int(dev.get_driver_status_field("capa.flags"), 0) & 0x20 == 0:
++        raise HwsimSkip("Driver does not support radio_disabled")
++
++def leave_silently(dev, hapd):
++    """Disconnect without the AP noticing it"""
++    session = hapd.get_sta(dev.own_addr())["authMultiSessionId"]
++    dev.set("radio_disabled", "1")
++    dev.request("DISCONNECT")
++    dev.wait_disconnected()
++    dev.set("radio_disabled", "0")
++    dev.dump_monitor()
++    hapd.dump_monitor()
++    return session
++
++def check_same_entry(dev, hapd, session):
++    if hapd.get_sta(dev.own_addr())["authMultiSessionId"] != session:
++        raise Exception("The AP did not keep the STA entry")
++
++def test_radius_auth_abandoned_ft(dev, apdev):
++    """RADIUS State attribute of an abandoned authentication and return using FT"""
++    with RadiusAuthProxy() as proxy:
++        params = {"auth_server_port": str(proxy.PORT), "skip_prune_assoc": "1"}
++        hapd0, hapd1 = start_ft_eap(apdev, extra_params=params)
++        addr = dev[0].own_addr()
++        connect_ft_eap(dev[0], hapd0)
++
++        # Roam away in the middle of an EAP reauthentication and return
++        session = hapd0.get_sta(addr)["authMultiSessionId"]
++        dev[0].dump_monitor()
++        dev[0].set("ext_eapol_frame_io", "1")
++        hapd0.request("EAPOL_REAUTH " + addr)
++        abandon_eap(dev[0], hapd0)
++        roam_ft_eap(dev[0], hapd1)
++        dev[0].set("ext_eapol_frame_io", "0")
++        roam_ft_eap(dev[0], hapd0)
++        check_same_entry(dev[0], hapd0, session)
++
++        # The next EAP authentication has nothing to do with that one
++        dev[0].dump_monitor()
++        hapd0.request("EAPOL_REAUTH " + addr)
++        ev = dev[0].wait_event(["CTRL-EVENT-EAP-SUCCESS",
++                                "CTRL-EVENT-EAP-FAILURE",
++                                "CTRL-EVENT-DISCONNECTED"], timeout=10)
++        proxy.check_first_requests(3)
++        if ev is None or "CTRL-EVENT-EAP-SUCCESS" not in ev:
++            raise Exception("EAP reauthentication failed: " + str(ev))
++
++def test_radius_auth_abandoned_fils(dev, apdev):
++    """RADIUS State attribute of an abandoned authentication and FILS"""
++    check_fils_capa(dev[0])
++    check_erp_capa(dev[0])
++    check_radio_disabled_support(dev[0])
++    start_erp_as()
++    with RadiusAuthProxy(18128) as proxy:
++        params = hostapd.wpa2_eap_params(ssid="fils")
++        params["wpa_key_mgmt"] = "FILS-SHA256"
++        params["auth_server_port"] = str(proxy.PORT)
++        params["erp_domain"] = "example.com"
++        params["fils_realm"] = "example.com"
++        params["disable_pmksa_caching"] = "1"
++        hapd = hostapd.add_ap(apdev[0], params)
++        dev[0].request("ERP_FLUSH")
++        dev[0].connect("fils", key_mgmt="FILS-SHA256", scan_freq="2412",
++                       eap="PSK", identity="psk.user@example.com",
++                       password_hex="0123456789abcdef0123456789abcdef",
++                       erp="1")
++        hapd.wait_sta()
++
++        dev[0].dump_monitor()
++        dev[0].set("ext_eapol_frame_io", "1")
++        hapd.request("EAPOL_REAUTH " + dev[0].own_addr())
++        abandon_eap(dev[0], hapd)
++        session = leave_silently(dev[0], hapd)
++        dev[0].set("ext_eapol_frame_io", "0")
++
++        dev[0].request("RECONNECT")
++        ev = dev[0].wait_event(["CTRL-EVENT-CONNECTED",
++                                "CTRL-EVENT-EAP-STARTED",
++                                "CTRL-EVENT-ASSOC-REJECT",
++                                "CTRL-EVENT-AUTH-REJECT"], timeout=10)
++        if ev is None or "CTRL-EVENT-CONNECTED" not in ev:
++            raise Exception("No connection using FILS: " + str(ev))
++        check_same_entry(dev[0], hapd, session)
++        proxy.check_first_requests(3)
+-- 
+2.47.3
+
