@@ -331,11 +331,17 @@ impl Collect {
             r.declined |= rep_mode & DECLINED;
             return true;
         }
+        // An empty report, the answer when nothing was heard, has no body, or
+        // an all-zero BSSID when it carries the last report's indication.
+        if body.is_empty() {
+            return false;
+        }
         match beacon_entry(body) {
             Some((heard, last)) => {
-                if r.heard.len() < HEARD_MAX {
+                let bss = heard.bssid != [0; 6];
+                if bss && r.heard.len() < HEARD_MAX {
                     r.heard.push(heard);
-                } else {
+                } else if bss {
                     r.more = r.more.saturating_add(1);
                 }
                 r.last = last == Some(true);
@@ -669,6 +675,25 @@ mod tests {
         assert!(!c.whole);
         let b = beacon(c);
         assert_eq!((b.heard.len(), b.unreadable), (1, 3));
+        assert_eq!(b.heard[0].bssid, [2, 0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn an_empty_report_is_no_bss_heard() {
+        let mut c = Collect::new(CLIENT, 1, Measure::Beacon(BeaconMode::Active));
+        c.take(&beacon_event(1, "00", &element(1, b"ssid", Some(0))));
+        // One with no body, as wpa_supplicant's, and one with every fixed
+        // field 0, there for its indication alone.
+        c.take(&beacon_event(1, "00", ""));
+        assert!(!c.whole);
+        let last = format!("{}a40101", "00".repeat(FIXED));
+        c.take(&beacon_event(1, "00", &last));
+        assert!(c.whole);
+        let b = beacon(c);
+        assert_eq!(
+            (b.heard.len(), b.more, b.unreadable, b.last),
+            (1, 0, 0, true)
+        );
         assert_eq!(b.heard[0].bssid, [2, 0, 0, 0, 0, 1]);
     }
 
