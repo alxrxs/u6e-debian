@@ -151,6 +151,10 @@ printf 'kernel.panic_on_oops = 1\n' > $RF/etc/sysctl.d/u6e-panic.conf
 # hostapd's netlink sockets take the default receive buffer, which the burst of
 # link events at Wi-Fi start-up (every BSS, VLAN and bridge port) overruns.
 printf 'net.core.rmem_default = 1048576\n' > $RF/etc/sysctl.d/u6e-netlink.conf
+# The Wi-Fi interfaces only bridge: the access point itself is reached over the
+# management VLAN and needs no address of its own on them. udev applies this to
+# each interface when it appears.
+printf 'net/ipv6/conf/wlan*/disable_ipv6 = 1\n' > $RF/etc/sysctl.d/u6e-wlan.conf
 # pam_env reads it on every login.
 echo LANG=C.UTF-8 > $RF/etc/default/locale
 
